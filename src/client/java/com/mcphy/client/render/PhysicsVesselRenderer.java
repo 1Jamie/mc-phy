@@ -1,0 +1,707 @@
+package com.mcphy.client.render;
+
+import com.mcphy.block.PhysicsHelmBlock;
+import com.mcphy.client.weather.WeatherClientState;
+import com.mcphy.entity.PhysicsVesselEntity;
+import com.mcphy.network.ModPayloads;
+import com.mcphy.physics.HullPocketHelper;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.math.Axis;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.block.MovingBlockRenderState;
+import net.minecraft.client.renderer.entity.EntityRenderer;
+import net.minecraft.client.renderer.entity.EntityRendererProvider;
+import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.core.BlockPos;
+import net.minecraft.data.AtlasIds;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.AbstractBannerBlock;
+import net.minecraft.world.level.block.BannerBlock;
+import net.minecraft.world.level.block.BellBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ChainBlock;
+import net.minecraft.world.level.block.LanternBlock;
+import net.minecraft.world.level.block.WallBannerBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, PhysicsVesselRenderer.VesselRenderState> {
+
+	public PhysicsVesselRenderer(EntityRendererProvider.Context context) {
+		super(context);
+	}
+
+	@Override
+	public VesselRenderState createRenderState() {
+		return new VesselRenderState();
+	}
+
+	@Override
+	public void extractRenderState(PhysicsVesselEntity entity, VesselRenderState state, float partialTick) {
+		super.extractRenderState(entity, state, partialTick);
+		entity.getInterpolatedRotation(partialTick, state.rotation);
+		state.comLocal.set(entity.getComLocal());
+		state.voxels = entity.getVoxels();
+		state.hfOriginX = entity.getHfOriginX();
+		state.hfOriginZ = entity.getHfOriginZ();
+		state.hfSizeX = entity.getHfSizeX();
+		state.hfSizeZ = entity.getHfSizeZ();
+		state.heightfield = entity.getHeightfield();
+		state.entityX = entity.getInterpolatedX(partialTick);
+		state.entityY = entity.getInterpolatedY(partialTick);
+		state.entityZ = entity.getInterpolatedZ(partialTick);
+		state.x = state.entityX;
+		state.y = state.entityY;
+		state.z = state.entityZ;
+		state.seaLevel = entity.getSeaLevel();
+		// Sample lighting & biome above the waterline so wave bobbing across y = seaLevel
+		// doesn't dip the probe into a submerged water block and flicker brightness.
+		state.basePos = BlockPos.containing(
+			state.entityX,
+			Math.max(state.entityY + 0.75, state.seaLevel + 1.0),
+			state.entityZ
+		);
+		Level level = entity.level();
+		int blockLight = level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, state.basePos);
+		int skyLight = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, state.basePos);
+		state.lightCoords = (skyLight << 20) | (blockLight << 4);
+		state.dryColumns = entity.getDryPockets().dryColumns();
+		state.floodFraction = entity.getFloodFraction();
+		state.interiorWaterY = entity.getInteriorWaterY();
+		state.isWreck = entity.isWreck();
+		state.linVel.set(entity.getLinVel());
+		state.angVel.set(entity.getAngVel());
+		state.gameTime = level.getGameTime() + partialTick;
+	}
+
+	@Override
+	public void submit(
+		VesselRenderState state,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		CameraRenderState cameraRenderState
+	) {
+		super.submit(state, poseStack, collector, cameraRenderState);
+
+		Level level = Minecraft.getInstance().level;
+		if (level == null || state.voxels.isEmpty()) {
+			return;
+		}
+
+		// 1. Render rotated vessel voxel grid
+		poseStack.pushPose();
+		poseStack.mulPose(new Matrix4f().rotation(state.rotation));
+		poseStack.translate(-state.comLocal.x - 0.5f, -state.comLocal.y - 0.5f, -state.comLocal.z - 0.5f);
+
+		Quaternionf invRot = new Quaternionf(state.rotation).invert();
+		Vector3f worldUpLocal = new Vector3f(0.0f, 1.0f, 0.0f).rotate(invRot);
+		Quaternionf alignGravity = new Quaternionf().rotationTo(new Vector3f(0.0f, 1.0f, 0.0f), worldUpLocal);
+
+		Vector3f appWindLocal = null;
+		float appWindHoriz = 0.0f;
+		if (WeatherClientState.hasData()) {
+			appWindLocal = new Vector3f(
+				WeatherClientState.getWindX() - state.linVel.x,
+				WeatherClientState.getWindY() - state.linVel.y,
+				WeatherClientState.getWindZ() - state.linVel.z
+			).rotate(invRot);
+			appWindHoriz = (float) Math.hypot(appWindLocal.x, appWindLocal.z);
+		}
+
+		Set<Long> solidSet = new HashSet<>(state.voxels.size() * 2);
+		for (ModPayloads.VoxelEntry v : state.voxels) {
+			if ((v.flags() & 1) != 0) {
+				solidSet.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
+			}
+		}
+
+		for (ModPayloads.VoxelEntry v : state.voxels) {
+			BlockState blockState = Block.stateById(v.blockStateId());
+			if (blockState.isAir()) {
+				continue;
+			}
+			Block blk = blockState.getBlock();
+			if (blk instanceof AbstractBannerBlock bannerBlk) {
+				renderBannerSock(poseStack, collector, state, v, bannerBlk, blockState, alignGravity, worldUpLocal, appWindLocal, appWindHoriz);
+				continue;
+			}
+			poseStack.pushPose();
+			poseStack.translate(v.lx(), v.ly(), v.lz());
+			if (blockState.is(net.minecraft.world.level.block.Blocks.REDSTONE_WIRE)) {
+				int attach = (v.flags() >> PhysicsHelmBlock.WIRE_ATTACH_SHIFT) & 0x7;
+				switch (attach) {
+					case 1 -> poseStack.rotateAround(Axis.XP.rotationDegrees(180.0f), 0.5f, 0.5f, 0.5f);
+					case 2 -> poseStack.rotateAround(Axis.XP.rotationDegrees(-90.0f), 0.5f, 0.5f, 0.5f);
+					case 3 -> poseStack.rotateAround(Axis.XP.rotationDegrees(90.0f), 0.5f, 0.5f, 0.5f);
+					case 4 -> poseStack.rotateAround(Axis.ZP.rotationDegrees(90.0f), 0.5f, 0.5f, 0.5f);
+					case 5 -> poseStack.rotateAround(Axis.ZP.rotationDegrees(-90.0f), 0.5f, 0.5f, 0.5f);
+					default -> {}
+				}
+			} else if ((blk instanceof LanternBlock && blockState.getValue(LanternBlock.HANGING))
+				|| blk instanceof ChainBlock
+				|| blk instanceof BellBlock) {
+				// Always hang plumb with world gravity (-Y); add wind shear when exposed outside dry cabins,
+				// plus subtle angular-velocity lag, and arrest swing against any adjacent solid block.
+				Quaternionf plumbRot = new Quaternionf(alignGravity);
+				boolean sheltered = isVoxelInDryCabin(state.dryColumns, v.lx(), v.ly(), v.lz());
+				if (!sheltered && appWindLocal != null && appWindHoriz > 0.35f) {
+					Vector3f tiltAxis = new Vector3f(appWindLocal).cross(worldUpLocal);
+					if (tiltAxis.lengthSquared() > 1e-5f) {
+						tiltAxis.normalize();
+						// Heavier plumb-bob weight with quadratic wind drag (v^2 / g) so light breezes
+						// only gently sway heavy iron lanterns/bells while gales swing them hard.
+						float windForce = 0.032f * appWindHoriz * appWindHoriz;
+						float baseSwing = (float) Math.toDegrees(Math.atan2(windForce, 9.81f));
+						float osc = (float) Math.sin(state.gameTime * 0.24f + v.lx() * 0.8f + v.lz() * 1.1f)
+							* Math.min(6.0f, baseSwing * 0.22f);
+						float swingRad = (float) Math.toRadians(Math.min(45.0f, baseSwing + osc));
+						plumbRot = new Quaternionf().fromAxisAngleRad(tiltAxis.x, tiltAxis.y, tiltAxis.z, swingRad).mul(alignGravity);
+					}
+				}
+				plumbRot = arrestSwingAgainstWalls(solidSet, v.lx(), v.ly(), v.lz(), plumbRot);
+				poseStack.rotateAround(plumbRot, 0.5f, 1.0f, 0.5f);
+			}
+
+			MovingBlockRenderState mbs = new MovingBlockRenderState();
+			mbs.randomSeedPos = state.basePos;
+			mbs.blockPos = state.basePos;
+			mbs.blockState = blockState;
+			mbs.biome = level.getBiome(state.basePos);
+			mbs.lightEngine = level.getLightEngine();
+
+			collector.submitMovingBlock(poseStack, mbs, state.lightCoords);
+			poseStack.popPose();
+		}
+
+		// 1b. Render interior flood water BEFORE waterMask (order 0 vs order 1) so the
+		// depth-only waterMask doesn't cull our own rising interior water surface, while
+		// still occluding vanilla chunk water behind/above it.
+		if (!state.isWreck && !state.dryColumns.isEmpty()) {
+			if (state.floodFraction > 0.01f) {
+				collector.order(0).submitCustomGeometry(
+					poseStack,
+					RenderTypes.entityTranslucent(TextureAtlas.LOCATION_BLOCKS),
+					(pose, vc) -> renderInteriorFloodWater(pose, vc, state)
+				);
+			}
+			// Only emit vanilla waterMask when outside RegionalWaveRenderer's claimed ocean/lake grid,
+			// so waterMask depth writes never occlude cutout blocks (e.g. redstone wire) below seaLevel.
+			if (!RegionalWaveRenderer.isColumnClaimed((int) Math.floor(state.entityX), (int) Math.floor(state.entityZ))) {
+				collector.order(1).submitCustomGeometry(poseStack, RenderTypes.waterMask(), (pose, vc) ->
+					renderWaterMask(pose, vc, state)
+				);
+			}
+		}
+		poseStack.popPose();
+	}
+
+	private static Quaternionf arrestSwingAgainstWalls(
+		Set<Long> solidSet,
+		int lx,
+		int ly,
+		int lz,
+		Quaternionf plumbRot
+	) {
+		Vector3f downDir = new Vector3f(0.0f, -1.0f, 0.0f).rotate(plumbRot);
+		boolean clamped = false;
+		final float clearance = 0.12f;
+		if (downDir.x > clearance && solidSet.contains(HullPocketHelper.packPos(lx + 1, ly, lz))) {
+			downDir.x = clearance;
+			clamped = true;
+		}
+		if (downDir.x < -clearance && solidSet.contains(HullPocketHelper.packPos(lx - 1, ly, lz))) {
+			downDir.x = -clearance;
+			clamped = true;
+		}
+		if (downDir.z > clearance && solidSet.contains(HullPocketHelper.packPos(lx, ly, lz + 1))) {
+			downDir.z = clearance;
+			clamped = true;
+		}
+		if (downDir.z < -clearance && solidSet.contains(HullPocketHelper.packPos(lx, ly, lz - 1))) {
+			downDir.z = -clearance;
+			clamped = true;
+		}
+		if (!clamped || downDir.lengthSquared() < 1e-5f) {
+			return plumbRot;
+		}
+		downDir.normalize();
+		return new Quaternionf().rotationTo(new Vector3f(0.0f, -1.0f, 0.0f), downDir);
+	}
+
+	private static boolean isVoxelInDryCabin(List<HullPocketHelper.DryColumn> dryColumns, int lx, int ly, int lz) {
+		for (HullPocketHelper.DryColumn col : dryColumns) {
+			if (col.lx() == lx && col.lz() == lz && ly >= col.minDryY() && ly <= col.maxDryY()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static void renderBannerSock(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		VesselRenderState state,
+		ModPayloads.VoxelEntry v,
+		AbstractBannerBlock bannerBlk,
+		BlockState blockState,
+		Quaternionf alignGravity,
+		Vector3f worldUpLocal,
+		Vector3f appWindLocal,
+		float appWindHoriz
+	) {
+		int argb = bannerBlk.getColor().getTextureDiffuseColor();
+		int cr = (argb >> 16) & 0xFF;
+		int cg = (argb >> 8) & 0xFF;
+		int cb = argb & 0xFF;
+
+		boolean isWall = blockState.getBlock() instanceof WallBannerBlock;
+		float pivotY = isWall ? 0.92f : 1.45f;
+
+		poseStack.pushPose();
+		poseStack.translate(v.lx(), v.ly(), v.lz());
+
+		// Draw wooden post (standing) or crossbar
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entitySolid(TextureAtlas.LOCATION_BLOCKS),
+			(pose, vc) -> {
+				TextureAtlasSprite wood = Minecraft.getInstance().getAtlasManager()
+					.getAtlasOrThrow(AtlasIds.BLOCKS)
+					.getSprite(Identifier.withDefaultNamespace("block/oak_planks"));
+				if (!isWall) {
+					emitBox(vc, pose.pose(), pose, 0.44f, 0.0f, 0.44f, 0.56f, 1.50f, 0.56f, wood, 255, 255, 255, state.lightCoords);
+				}
+				emitBox(vc, pose.pose(), pose, 0.22f, pivotY - 0.04f, 0.44f, 0.78f, pivotY + 0.04f, 0.56f, wood, 255, 255, 255, state.lightCoords);
+			}
+		);
+
+		// Rotate cloth from top pivot: world gravity (-Y) + downwind pitch + flutter
+		Quaternionf clothRot = new Quaternionf(alignGravity);
+		if (appWindLocal != null && appWindHoriz > 0.35f) {
+			Vector3f tiltAxis = new Vector3f(appWindLocal).cross(worldUpLocal);
+			if (tiltAxis.lengthSquared() > 1e-5f) {
+				tiltAxis.normalize();
+				float flutter = (float) Math.sin(state.gameTime * 0.42f + v.lx() * 1.3f + v.lz() * 0.9f)
+					* Math.min(8.0f, appWindHoriz * 0.65f);
+				float swingRad = (float) Math.toRadians(Math.min(78.0f, appWindHoriz * 4.2f) + flutter);
+				clothRot = new Quaternionf().fromAxisAngleRad(tiltAxis.x, tiltAxis.y, tiltAxis.z, swingRad).mul(alignGravity);
+			}
+		}
+		poseStack.rotateAround(clothRot, 0.5f, pivotY, 0.5f);
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entitySolid(TextureAtlas.LOCATION_BLOCKS),
+			(pose, vc) -> {
+				TextureAtlasSprite wool = Minecraft.getInstance().getAtlasManager()
+					.getAtlasOrThrow(AtlasIds.BLOCKS)
+					.getSprite(Identifier.withDefaultNamespace("block/white_wool"));
+				emitBox(vc, pose.pose(), pose, 0.24f, pivotY - 1.25f, 0.47f, 0.76f, pivotY - 0.02f, 0.53f, wool, cr, cg, cb, state.lightCoords);
+			}
+		);
+		poseStack.popPose();
+	}
+
+	private static void emitBox(
+		VertexConsumer vc,
+		Matrix4f mat,
+		PoseStack.Pose pose,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		TextureAtlasSprite sprite,
+		int r, int g, int b, int light
+	) {
+		float u0 = sprite.getU0();
+		float u1 = sprite.getU1();
+		float v0 = sprite.getV0();
+		float v1 = sprite.getV1();
+		// +Z
+		vc.addVertex(mat, x0, y0, z1).setColor(r, g, b, 255).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, x1, y0, z1).setColor(r, g, b, 255).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, x1, y1, z1).setColor(r, g, b, 255).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, x0, y1, z1).setColor(r, g, b, 255).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 0, 1);
+		// -Z
+		vc.addVertex(mat, x1, y0, z0).setColor(r, g, b, 255).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, x0, y0, z0).setColor(r, g, b, 255).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, x0, y1, z0).setColor(r, g, b, 255).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, x1, y1, z0).setColor(r, g, b, 255).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 0, -1);
+		// +X
+		vc.addVertex(mat, x1, y0, z1).setColor(r, g, b, 255).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, x1, y0, z0).setColor(r, g, b, 255).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, x1, y1, z0).setColor(r, g, b, 255).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, x1, y1, z1).setColor(r, g, b, 255).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 1, 0, 0);
+		// -X
+		vc.addVertex(mat, x0, y0, z0).setColor(r, g, b, 255).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, x0, y0, z1).setColor(r, g, b, 255).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, x0, y1, z1).setColor(r, g, b, 255).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, x0, y1, z0).setColor(r, g, b, 255).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, -1, 0, 0);
+		// +Y
+		vc.addVertex(mat, x0, y1, z1).setColor(r, g, b, 255).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x1, y1, z1).setColor(r, g, b, 255).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x1, y1, z0).setColor(r, g, b, 255).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x0, y1, z0).setColor(r, g, b, 255).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		// -Y
+		vc.addVertex(mat, x0, y0, z0).setColor(r, g, b, 255).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, x1, y0, z0).setColor(r, g, b, 255).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, x1, y0, z1).setColor(r, g, b, 255).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, x0, y0, z1).setColor(r, g, b, 255).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, -1, 0);
+	}
+
+	private static void renderWaterMask(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		VesselRenderState state
+	) {
+		Set<Long> solid = new HashSet<>(state.voxels.size());
+		Set<Long> solidSet = new HashSet<>(state.voxels.size() * 2);
+		for (ModPayloads.VoxelEntry v : state.voxels) {
+			if ((v.flags() & 1) != 0) {
+				solidSet.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
+			}
+		}
+
+		for (ModPayloads.VoxelEntry v : state.voxels) {
+			if ((v.flags() & 1) != 0) {
+				solid.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
+			}
+		}
+
+		// Place the horizontal waterMask plane just 2cm above world seaLevel so rays
+		// looking down into the dry floor occlude vanilla water, while rays looking
+		// outward through an open wall hole above seaLevel pass cleanly over it.
+		Quaternionf invRot = new Quaternionf(state.rotation).invert();
+		Vector3f upLocal = new Vector3f(0.0f, 1.0f, 0.0f).rotate(invRot);
+		float maskRelY = (float) ((state.seaLevel + 0.002f) - state.entityY);
+		Vector3f centerLocal = new Vector3f(0.0f, maskRelY, 0.0f)
+			.rotate(invRot)
+			.add(state.comLocal.x + 0.5f, state.comLocal.y + 0.5f, state.comLocal.z + 0.5f);
+		float invUpY = Math.abs(upLocal.y) > 0.15f ? (1.0f / upLocal.y) : (1.0f / 0.15f);
+
+		Matrix4f mat = pose.pose();
+		final float eps = 0.01f;
+		for (HullPocketHelper.DryColumn col : state.dryColumns) {
+			// Only overlap into solid wall blocks; keep 0.0 flush at open holes/windows
+			int midY = col.minDryY();
+			boolean solidMx = solid.contains(HullPocketHelper.packPos(col.lx() - 1, midY, col.lz()));
+			boolean solidPx = solid.contains(HullPocketHelper.packPos(col.lx() + 1, midY, col.lz()));
+			boolean solidMz = solid.contains(HullPocketHelper.packPos(col.lx(), midY, col.lz() - 1));
+			boolean solidPz = solid.contains(HullPocketHelper.packPos(col.lx(), midY, col.lz() + 1));
+
+			float x0 = col.lx() - (solidMx ? eps : 0.0f);
+			float x1 = col.lx() + 1.0f + (solidPx ? eps : 0.0f);
+			float z0 = col.lz() - (solidMz ? eps : 0.0f);
+			float z1 = col.lz() + 1.0f + (solidPz ? eps : 0.0f);
+
+			float y00 = clampColumnY(centerLocal, upLocal, invUpY, x0, z0, col);
+			float y01 = clampColumnY(centerLocal, upLocal, invUpY, x0, z1, col);
+			float y11 = clampColumnY(centerLocal, upLocal, invUpY, x1, z1, col);
+			float y10 = clampColumnY(centerLocal, upLocal, invUpY, x1, z0, col);
+
+			addDoubleSidedQuad(vc, mat, x0, y00, z0, x0, y01, z1, x1, y11, z1, x1, y10, z0);
+
+			// Side skirts ONLY against solid wall blocks; only overlap downward into solid floor/blocks,
+			// never down into an open hole below a wall block.
+			for (int y = col.minDryY(); y <= col.maxDryY(); y++) {
+				float sy0 = y;
+				float sy1 = (y == col.maxDryY()) ? (y + 0.98f) : (y + 1.0f);
+				if (solid.contains(HullPocketHelper.packPos(col.lx(), y, col.lz() - 1))) {
+					float d = (y == col.minDryY() || solid.contains(HullPocketHelper.packPos(col.lx(), y - 1, col.lz() - 1))) ? eps : 0.0f;
+					addDoubleSidedQuad(vc, mat, x0, sy0 - d, z0, x0, sy1, z0, x1, sy1, z0, x1, sy0 - d, z0);
+				}
+				if (solid.contains(HullPocketHelper.packPos(col.lx(), y, col.lz() + 1))) {
+					float d = (y == col.minDryY() || solid.contains(HullPocketHelper.packPos(col.lx(), y - 1, col.lz() + 1))) ? eps : 0.0f;
+					addDoubleSidedQuad(vc, mat, x1, sy0 - d, z1, x1, sy1, z1, x0, sy1, z1, x0, sy0 - d, z1);
+				}
+				if (solid.contains(HullPocketHelper.packPos(col.lx() - 1, y, col.lz()))) {
+					float d = (y == col.minDryY() || solid.contains(HullPocketHelper.packPos(col.lx() - 1, y - 1, col.lz()))) ? eps : 0.0f;
+					addDoubleSidedQuad(vc, mat, x0, sy0 - d, z1, x0, sy1, z1, x0, sy1, z0, x0, sy0 - d, z0);
+				}
+				if (solid.contains(HullPocketHelper.packPos(col.lx() + 1, y, col.lz()))) {
+					float d = (y == col.minDryY() || solid.contains(HullPocketHelper.packPos(col.lx() + 1, y - 1, col.lz()))) ? eps : 0.0f;
+					addDoubleSidedQuad(vc, mat, x1, sy0 - d, z0, x1, sy1, z0, x1, sy1, z1, x1, sy0 - d, z1);
+				}
+			}
+		}
+	}
+
+	private static final Identifier WATER_STILL_ID = Identifier.withDefaultNamespace("block/water_still");
+
+	private static void renderInteriorFloodWater(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		VesselRenderState state
+	) {
+		TextureAtlasSprite sprite = Minecraft.getInstance()
+			.getAtlasManager()
+			.getAtlasOrThrow(AtlasIds.BLOCKS)
+			.getSprite(WATER_STILL_ID);
+		float u0 = sprite.getU0();
+		float u1 = sprite.getU1();
+		float v0 = sprite.getV0();
+		float v1 = sprite.getV1();
+
+		// Project the world-horizontal interior water plane (plus subtle slosh tilt from angular velocity)
+		// into the vessel's local block frame so it stays level with the horizon and aligns with outside water.
+		Quaternionf invRot = new Quaternionf(state.rotation).invert();
+		float sloshX = Math.max(-0.22f, Math.min(0.22f, -state.angVel.z * 0.04f));
+		float sloshZ = Math.max(-0.22f, Math.min(0.22f, state.angVel.x * 0.04f));
+		Vector3f upLocal = new Vector3f(sloshX, 1.0f, sloshZ).normalize().rotate(invRot);
+
+		float waterRelY = (float) (state.interiorWaterY - state.entityY);
+		Vector3f centerLocal = new Vector3f(0.0f, waterRelY, 0.0f)
+			.rotate(invRot)
+			.add(state.comLocal.x + 0.5f, state.comLocal.y + 0.5f, state.comLocal.z + 0.5f);
+
+		Set<Long> solid = new HashSet<>(state.voxels.size());
+		Set<Long> solidSet = new HashSet<>(state.voxels.size() * 2);
+		for (ModPayloads.VoxelEntry v : state.voxels) {
+			if ((v.flags() & 1) != 0) {
+				solidSet.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
+			}
+		}
+
+		for (ModPayloads.VoxelEntry v : state.voxels) {
+			if ((v.flags() & 1) != 0) {
+				solid.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
+			}
+		}
+		Set<Long> dryColSet = new HashSet<>(state.dryColumns.size());
+		for (HullPocketHelper.DryColumn c : state.dryColumns) {
+			dryColSet.add(HullPocketHelper.packXZ(c.lx(), c.lz()));
+		}
+
+		float seaRelY = (float) (state.seaLevel - state.entityY);
+		Vector3f seaCenterLocal = new Vector3f(0.0f, seaRelY, 0.0f)
+			.rotate(invRot)
+			.add(state.comLocal.x + 0.5f, state.comLocal.y + 0.5f, state.comLocal.z + 0.5f);
+		Vector3f seaUpLocal = new Vector3f(0.0f, 1.0f, 0.0f).rotate(invRot);
+		float invSeaUpY = Math.abs(seaUpLocal.y) > 0.15f ? (1.0f / seaUpLocal.y) : (1.0f / 0.15f);
+
+		float invUpY = Math.abs(upLocal.y) > 0.15f ? (1.0f / upLocal.y) : (1.0f / 0.15f);
+		Matrix4f mat = pose.pose();
+		for (HullPocketHelper.DryColumn col : state.dryColumns) {
+			float x0 = col.lx();
+			float x1 = col.lx() + 1.0f;
+			float z0 = col.lz();
+			float z1 = col.lz() + 1.0f;
+
+			float y00 = clampColumnY(centerLocal, upLocal, invUpY, x0, z0, col);
+			float y01 = clampColumnY(centerLocal, upLocal, invUpY, x0, z1, col);
+			float y11 = clampColumnY(centerLocal, upLocal, invUpY, x1, z1, col);
+			float y10 = clampColumnY(centerLocal, upLocal, invUpY, x1, z0, col);
+
+			if (y00 < col.minDryY() && y01 < col.minDryY() && y11 < col.minDryY() && y10 < col.minDryY()) {
+				continue;
+			}
+
+			vc.addVertex(mat, x0, y00, z0).setColor(63, 118, 228, 195).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, upLocal.x, upLocal.y, upLocal.z);
+			vc.addVertex(mat, x0, y01, z1).setColor(63, 118, 228, 195).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, upLocal.x, upLocal.y, upLocal.z);
+			vc.addVertex(mat, x1, y11, z1).setColor(63, 118, 228, 195).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, upLocal.x, upLocal.y, upLocal.z);
+			vc.addVertex(mat, x1, y10, z0).setColor(63, 118, 228, 195).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, upLocal.x, upLocal.y, upLocal.z);
+
+			// Fill any vertical step between interior water and exterior seaLevel at open-hole edges
+			// with a single-sided inward-facing water-edge quad (plus a 3mm-offset outward face)
+			// so rocking/filling never shows an invisible gap or coplanar Z-fighting.
+			int holeY = col.minDryY();
+			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx(), col.lz() - 1))
+				&& !solid.contains(HullPocketHelper.packPos(col.lx(), holeY, col.lz() - 1))) {
+				float sy0 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z0, col);
+				float sy1 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z0, col);
+				addWaterEdgeQuad(vc, mat, pose, x0, y00, z0, x0, sy0, z0, x1, sy1, z0, x1, y10, z0, 0.0f, 0.003f, u0, u1, v0, v1, state.lightCoords);
+			}
+			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx(), col.lz() + 1))
+				&& !solid.contains(HullPocketHelper.packPos(col.lx(), holeY, col.lz() + 1))) {
+				float sy1 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z1, col);
+				float sy0 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z1, col);
+				addWaterEdgeQuad(vc, mat, pose, x1, y11, z1, x1, sy1, z1, x0, sy0, z1, x0, y01, z1, 0.0f, -0.003f, u0, u1, v0, v1, state.lightCoords);
+			}
+			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx() - 1, col.lz()))
+				&& !solid.contains(HullPocketHelper.packPos(col.lx() - 1, holeY, col.lz()))) {
+				float sy1 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z1, col);
+				float sy0 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z0, col);
+				addWaterEdgeQuad(vc, mat, pose, x0, y01, z1, x0, sy1, z1, x0, sy0, z0, x0, y00, z0, 0.003f, 0.0f, u0, u1, v0, v1, state.lightCoords);
+			}
+			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx() + 1, col.lz()))
+				&& !solid.contains(HullPocketHelper.packPos(col.lx() + 1, holeY, col.lz()))) {
+				float sy0 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z0, col);
+				float sy1 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z1, col);
+				addWaterEdgeQuad(vc, mat, pose, x1, y10, z0, x1, sy0, z0, x1, sy1, z1, x1, y11, z1, -0.003f, 0.0f, u0, u1, v0, v1, state.lightCoords);
+			}
+		}
+	}
+
+	private static void addWaterEdgeQuad(
+		VertexConsumer vc,
+		Matrix4f mat,
+		PoseStack.Pose pose,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		float x2, float y2, float z2,
+		float x3, float y3, float z3,
+		float offX, float offZ,
+		float u0, float u1, float v0, float v1,
+		int lightCoords
+	) {
+		if (Math.abs(y1 - y0) < 0.005f && Math.abs(y2 - y3) < 0.005f) {
+			return;
+		}
+		// Inward-facing quad (shifted 3mm inward) + outward-facing quad (at 0mm) to avoid coplanar Z-fighting
+		vc.addVertex(mat, x0 + offX, y0, z0 + offZ).setColor(63, 118, 228, 195).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+		vc.addVertex(mat, x1 + offX, y1, z1 + offZ).setColor(63, 118, 228, 195).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+		vc.addVertex(mat, x2 + offX, y2, z2 + offZ).setColor(63, 118, 228, 195).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+		vc.addVertex(mat, x3 + offX, y3, z3 + offZ).setColor(63, 118, 228, 195).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+
+		vc.addVertex(mat, x3, y3, z3).setColor(63, 118, 228, 195).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+		vc.addVertex(mat, x2, y2, z2).setColor(63, 118, 228, 195).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+		vc.addVertex(mat, x1, y1, z1).setColor(63, 118, 228, 195).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+		vc.addVertex(mat, x0, y0, z0).setColor(63, 118, 228, 195).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+	}
+
+	private static float clampColumnY(
+		Vector3f center,
+		Vector3f normal,
+		float invNormalY,
+		float x,
+		float z,
+		HullPocketHelper.DryColumn col
+	) {
+		float y = center.y - ((x - center.x) * normal.x + (z - center.z) * normal.z) * invNormalY;
+		return Math.max(col.minDryY(), Math.min(y, col.maxDryY() + 0.98f));
+	}
+
+	private static void addDoubleSidedQuad(
+		VertexConsumer vc,
+		Matrix4f mat,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		float x2, float y2, float z2,
+		float x3, float y3, float z3
+	) {
+		vc.addVertex(mat, x0, y0, z0).setColor(0, 0, 0, 0);
+		vc.addVertex(mat, x1, y1, z1).setColor(0, 0, 0, 0);
+		vc.addVertex(mat, x2, y2, z2).setColor(0, 0, 0, 0);
+		vc.addVertex(mat, x3, y3, z3).setColor(0, 0, 0, 0);
+
+		vc.addVertex(mat, x3, y3, z3).setColor(0, 0, 0, 0);
+		vc.addVertex(mat, x2, y2, z2).setColor(0, 0, 0, 0);
+		vc.addVertex(mat, x1, y1, z1).setColor(0, 0, 0, 0);
+		vc.addVertex(mat, x0, y0, z0).setColor(0, 0, 0, 0);
+	}
+
+	private static void renderWaterMesh(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		VesselRenderState state
+	) {
+		TextureAtlasSprite sprite = Minecraft.getInstance()
+			.getAtlasManager()
+			.getAtlasOrThrow(AtlasIds.BLOCKS)
+			.getSprite(WATER_STILL_ID);
+		float u0 = sprite.getU0();
+		float u1 = sprite.getU1();
+		float v0 = sprite.getV0();
+		float v1 = sprite.getV1();
+
+		Matrix4f mat = pose.pose();
+		int sx = state.hfSizeX;
+		int sz = state.hfSizeZ;
+		float[] hf = state.heightfield;
+		float sea = state.seaLevel;
+
+		Set<Long> dryLocalCols = new HashSet<>(state.dryColumns.size());
+		for (HullPocketHelper.DryColumn col : state.dryColumns) {
+			dryLocalCols.add(HullPocketHelper.packXZ(col.lx(), col.lz()));
+		}
+
+		Quaternionf invRot = new Quaternionf(state.rotation).invert();
+		Vector3f probe = new Vector3f();
+
+		for (int x = 0; x < sx - 1; x++) {
+			for (int z = 0; z < sz - 1; z++) {
+				int worldX = state.hfOriginX + x;
+				int worldZ = state.hfOriginZ + z;
+
+				// Transform cell center into vessel's rotated local frame so dry pockets
+				// are clipped cleanly regardless of ship yaw/pitch/roll.
+				probe.set(
+					(float) (worldX + 0.5 - state.entityX),
+					0.0f,
+					(float) (worldZ + 0.5 - state.entityZ)
+				).rotate(invRot).add(state.comLocal.x + 0.5f, 0.0f, state.comLocal.z + 0.5f);
+				int lx = (int) Math.floor(probe.x);
+				int lz = (int) Math.floor(probe.z);
+				if (dryLocalCols.contains(HullPocketHelper.packXZ(lx, lz))) {
+					continue;
+				}
+
+				float d00 = hf[x * sz + z] - sea;
+				float d10 = hf[(x + 1) * sz + z] - sea;
+				float d11 = hf[(x + 1) * sz + (z + 1)] - sea;
+				float d01 = hf[x * sz + (z + 1)] - sea;
+
+				float maxAbsDisp = Math.max(
+					Math.max(Math.abs(d00), Math.abs(d10)),
+					Math.max(Math.abs(d11), Math.abs(d01))
+				);
+				if (maxAbsDisp < 0.015f) {
+					continue;
+				}
+
+				int alpha = Math.min(165, (int) ((maxAbsDisp - 0.015f) * 700.0f));
+				if (alpha <= 6) {
+					continue;
+				}
+
+				float wx0 = (float) (worldX - state.entityX);
+				float wx1 = wx0 + 1.0f;
+				float wz0 = (float) (worldZ - state.entityZ);
+				float wz1 = wz0 + 1.0f;
+				float wy00 = (float) (sea + d00 - state.entityY) + 0.01f;
+				float wy10 = (float) (sea + d10 - state.entityY) + 0.01f;
+				float wy11 = (float) (sea + d11 - state.entityY) + 0.01f;
+				float wy01 = (float) (sea + d01 - state.entityY) + 0.01f;
+
+				vc.addVertex(mat, wx0, wy00, wz0).setColor(72, 136, 238, alpha).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(mat, wx0, wy01, wz1).setColor(72, 136, 238, alpha).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(mat, wx1, wy11, wz1).setColor(72, 136, 238, alpha).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(mat, wx1, wy10, wz0).setColor(72, 136, 238, alpha).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, 0.0f, 1.0f, 0.0f);
+			}
+		}
+	}
+
+	public static class VesselRenderState extends EntityRenderState {
+		public final Quaternionf rotation = new Quaternionf();
+		public final Vector3f comLocal = new Vector3f();
+		public List<ModPayloads.VoxelEntry> voxels = List.of();
+		public int hfOriginX;
+		public int hfOriginZ;
+		public int hfSizeX;
+		public int hfSizeZ;
+		public float[] heightfield = new float[0];
+		public double entityX;
+		public double entityY;
+		public double entityZ;
+		public BlockPos basePos = BlockPos.ZERO;
+		public List<HullPocketHelper.DryColumn> dryColumns = List.of();
+		public float floodFraction;
+		public float interiorWaterY;
+		public float seaLevel = 62.8889f;
+		public boolean isWreck;
+		public final Vector3f linVel = new Vector3f();
+		public final Vector3f angVel = new Vector3f();
+		public float gameTime;
+	}
+}

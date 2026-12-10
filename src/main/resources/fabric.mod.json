@@ -1,0 +1,33 @@
+{
+	"schemaVersion": 1,
+	"id": "mc-phy",
+	"version": "${version}",
+	"name": "MC-Phy",
+	"description": "Off-heap Rust rigid-body & shallow-water physics mod for Minecraft via Java FFM.",
+	"authors": [
+		"autumn"
+	],
+	"license": "MIT",
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"com.mcphy.McPhyMod"
+		],
+		"client": [
+			"com.mcphy.client.McPhyClientMod"
+		]
+	},
+	"mixins": [
+		"mc-phy.mixins.json",
+		{
+			"config": "mc-phy.client.mixins.json",
+			"environment": "client"
+		}
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

@@ -1,0 +1,274 @@
+package com.mcphy.client.render;
+
+import com.mcphy.client.weather.WeatherClientState;
+import com.mcphy.network.ModPayloads;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.data.AtlasIds;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
+
+import java.util.List;
+
+/**
+ * Renders storm-coupled volumetric cloud decks driven by WeatherClientState's active
+ * Cyclone, SquallLine, and Doldrums cells so players can spot approaching squall fronts,
+ * cyclone spiral bands, and calm eyes from miles across the ocean.
+ */
+public final class StormCloudRenderer {
+	private static final Identifier CLOUD_TEX_ID = Identifier.withDefaultNamespace("block/white_concrete");
+	private static final int GRID_RADIUS = 44; // 88x88 cells -> 1760x1760 block cloud deck
+	private static final float CELL_SIZE = 20.0f;
+	private static final float BASE_CLOUD_Y = 192.0f;
+
+	private static long lastFrameNanos = 0L;
+	private static double cloudDriftX = 0.0;
+	private static double cloudDriftZ = 0.0;
+
+	private StormCloudRenderer() {
+	}
+
+	public static void initialize() {
+		LevelRenderEvents.COLLECT_SUBMITS.register(StormCloudRenderer::onCollectSubmits);
+	}
+
+	private static void onCollectSubmits(LevelRenderContext context) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.level == null || mc.player == null || !WeatherClientState.hasData()) {
+			return;
+		}
+		Vec3 cam = context.levelState().cameraRenderState.pos;
+		PoseStack poseStack = context.poseStack();
+		poseStack.pushPose();
+		poseStack.translate(-cam.x, -cam.y, -cam.z);
+
+		context.submitNodeCollector().order(0).submitCustomGeometry(
+			poseStack,
+			RenderTypes.translucentMovingBlock(),
+			(pose, vc) -> renderClouds(mc, pose, vc, (float) cam.x, (float) cam.y, (float) cam.z)
+		);
+
+		poseStack.popPose();
+	}
+
+	private static void renderClouds(
+		Minecraft mc,
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		float camX,
+		float camY,
+		float camZ
+	) {
+		TextureAtlasSprite sprite = mc.getAtlasManager()
+			.getAtlasOrThrow(AtlasIds.BLOCKS)
+			.getSprite(CLOUD_TEX_ID);
+		float u0 = sprite.getU0();
+		float u1 = sprite.getU1();
+		float v0 = sprite.getV0();
+		float v1 = sprite.getV1();
+
+		long nowNanos = System.nanoTime();
+		float frameDt = lastFrameNanos == 0L ? 0.016f : Math.min(0.05f, Math.max(0.0f, (nowNanos - lastFrameNanos) / 1_000_000_000.0f));
+		lastFrameNanos = nowNanos;
+		cloudDriftX += WeatherClientState.getWindX() * 0.14 * frameDt;
+		cloudDriftZ += WeatherClientState.getWindZ() * 0.14 * frameDt;
+
+		float timeSec = (mc.level.getGameTime() % 240000L) / 20.0f;
+		float sunFactor = Math.max(0.24f, 1.0f - mc.level.getSkyDarken() * 0.068f);
+		float flash = WeatherClientState.getSkyFlash() * 0.45f;
+
+		List<ModPayloads.StormCellInfo> cells = WeatherClientState.getCells();
+		int originCellX = (int) Math.floor(camX / CELL_SIZE) - GRID_RADIUS;
+		int originCellZ = (int) Math.floor(camZ / CELL_SIZE) - GRID_RADIUS;
+		int size = GRID_RADIUS * 2;
+		int vSize = size + 1;
+
+		float[] density = new float[vSize * vSize];
+		float[] storminess = new float[vSize * vSize];
+		float driftX = (float) cloudDriftX;
+		float driftZ = (float) cloudDriftZ;
+
+		for (int vx = 0; vx < vSize; vx++) {
+			float wx = (originCellX + vx) * CELL_SIZE;
+			for (int vz = 0; vz < vSize; vz++) {
+				float wz = (originCellZ + vz) * CELL_SIZE;
+
+				// Fair-weather scattered cumulus noise + fine cloud detail octave (same drift frame)
+				float sx = (wx - driftX) * 0.0085f;
+				float sz = (wz - driftZ) * 0.0085f;
+				float n1 = valueNoise(sx, sz);
+				float n2 = valueNoise(sx * 2.3f + 17.3f, sz * 2.3f - 9.1f);
+				float n3 = valueNoise(sx * 4.7f - 31.7f, sz * 4.7f + 13.4f);
+				float baseCloud = Math.max(0.0f, (n1 * 0.62f + n2 * 0.26f + n3 * 0.12f) - 0.50f) * 2.1f;
+				float d = Math.min(0.70f, baseCloud);
+				float st = 0.0f;
+
+				for (ModPayloads.StormCellInfo c : cells) {
+					float cx = c.centerX();
+					float cz = c.centerZ();
+					if (c.kind() == 0) {
+						// Doldrums: clears clouds for calm sunny skies
+						float dist = (float) Math.hypot(wx - cx, wz - cz);
+						float clear = 1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.1f, dist);
+						d *= (1.0f - clear * 0.88f);
+					} else if (c.kind() == 1) {
+						// SquallLine: dense oriented wall-cloud band + leading anvil shelf
+						float vLen = (float) Math.hypot(c.velX(), c.velZ());
+						float dirX = vLen > 1e-4f ? c.velX() / vLen : 1.0f;
+						float dirZ = vLen > 1e-4f ? c.velZ() / vLen : 0.0f;
+						float perpX = -dirZ;
+						float perpZ = dirX;
+						float relX = wx - cx;
+						float relZ = wz - cz;
+						float alongFront = relX * perpX + relZ * perpZ;
+						float acrossFront = relX * dirX + relZ * dirZ;
+						float clampedAlong = Math.max(-c.halfLength(), Math.min(c.halfLength(), alongFront));
+						float segDist = (float) Math.hypot(alongFront - clampedAlong, acrossFront);
+						float anvilAhead = (acrossFront > 0.0f && acrossFront < c.radius() * 1.6f)
+							? (1.0f - acrossFront / (c.radius() * 1.6f)) * (1.0f - smoothstep(c.halfLength() * 0.7f, c.halfLength() + c.radius(), Math.abs(alongFront))) * 0.55f
+							: 0.0f;
+						float wall = (1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.35f, segDist)) * Math.min(1.25f, c.intensity());
+						float squallD = Math.min(1.0f, Math.max(wall, anvilAhead) * (0.82f + 0.18f * n2));
+						if (squallD > d) {
+							d = squallD;
+						}
+						st = Math.max(st, Math.min(1.0f, wall * 1.1f));
+					} else if (c.kind() == 2) {
+						// Cyclone: clear calm eye + dense spiral eyewall & outer rainbands
+						float dx = wx - cx;
+						float dz = wz - cz;
+						float r = (float) Math.hypot(dx, dz);
+						if (r < c.radius() * 1.45f) {
+							float theta = (float) Math.atan2(dz, dx);
+							float spiral = 0.5f + 0.5f * (float) Math.sin(3.0f * theta - r * 0.032f + timeSec * 0.22f);
+							float eyeClear = smoothstep(c.radius() * 0.10f, c.radius() * 0.24f, r);
+							float envelope = 1.0f - smoothstep(c.radius() * 0.45f, c.radius() * 1.45f, r);
+							float cycD = envelope * eyeClear * (0.65f + 0.35f * spiral) * Math.min(1.2f, c.intensity());
+							cycD = Math.min(1.0f, cycD);
+							if (cycD > d) {
+								d = cycD;
+							}
+							st = Math.max(st, Math.min(1.0f, envelope * eyeClear * c.intensity()));
+						}
+					}
+				}
+				int idx = vx * vSize + vz;
+				density[idx] = d;
+				storminess[idx] = st;
+			}
+		}
+
+		float maxCloudDist = GRID_RADIUS * CELL_SIZE * 0.98f;
+		float fadeStart = maxCloudDist * 0.88f;
+
+		Matrix4f mat = pose.pose();
+		int fullLight = LightCoordsUtil.pack(15, 15);
+		for (int gx = 0; gx < size; gx++) {
+			float x0 = (originCellX + gx) * CELL_SIZE;
+			float x1 = x0 + CELL_SIZE;
+			for (int gz = 0; gz < size; gz++) {
+				int i00 = gx * vSize + gz;
+				int i01 = gx * vSize + (gz + 1);
+				int i11 = (gx + 1) * vSize + (gz + 1);
+				int i10 = (gx + 1) * vSize + gz;
+
+				float d00 = density[i00], d01 = density[i01], d11 = density[i11], d10 = density[i10];
+				if (d00 <= 0.08f && d01 <= 0.08f && d11 <= 0.08f && d10 <= 0.08f) {
+					continue;
+				}
+				float z0 = (originCellZ + gz) * CELL_SIZE;
+				float z1 = z0 + CELL_SIZE;
+
+				float f00 = 1.0f - smoothstep(fadeStart, maxCloudDist, (float) Math.hypot(x0 - camX, z0 - camZ));
+				float f01 = 1.0f - smoothstep(fadeStart, maxCloudDist, (float) Math.hypot(x0 - camX, z1 - camZ));
+				float f11 = 1.0f - smoothstep(fadeStart, maxCloudDist, (float) Math.hypot(x1 - camX, z1 - camZ));
+				float f10 = 1.0f - smoothstep(fadeStart, maxCloudDist, (float) Math.hypot(x1 - camX, z0 - camZ));
+				if (f00 <= 0.005f && f01 <= 0.005f && f11 <= 0.005f && f10 <= 0.005f) {
+					continue;
+				}
+
+				float st00 = storminess[i00], st01 = storminess[i01], st11 = storminess[i11], st10 = storminess[i10];
+				float y0_00 = BASE_CLOUD_Y - st00 * 14.0f;
+				float y0_01 = BASE_CLOUD_Y - st01 * 14.0f;
+				float y0_11 = BASE_CLOUD_Y - st11 * 14.0f;
+				float y0_10 = BASE_CLOUD_Y - st10 * 14.0f;
+
+				float y1_00 = y0_00 + 3.5f + d00 * 8.5f + st00 * 5.0f;
+				float y1_01 = y0_01 + 3.5f + d01 * 8.5f + st01 * 5.0f;
+				float y1_11 = y0_11 + 3.5f + d11 * 8.5f + st11 * 5.0f;
+				float y1_10 = y0_10 + 3.5f + d10 * 8.5f + st10 * 5.0f;
+
+				// Bottom face (shared corner vertices -> zero grid cuts, smooth radial horizon fade)
+				emitCloudVertex(vc, mat, pose, x0, y0_00, z0, u0, v0, d00, st00, sunFactor, flash, f00, true, fullLight, 0, -1, 0);
+				emitCloudVertex(vc, mat, pose, x1, y0_10, z0, u1, v0, d10, st10, sunFactor, flash, f10, true, fullLight, 0, -1, 0);
+				emitCloudVertex(vc, mat, pose, x1, y0_11, z1, u1, v1, d11, st11, sunFactor, flash, f11, true, fullLight, 0, -1, 0);
+				emitCloudVertex(vc, mat, pose, x0, y0_01, z1, u0, v1, d01, st01, sunFactor, flash, f01, true, fullLight, 0, -1, 0);
+
+				// Top face when camera is high (airships)
+				if (camY > BASE_CLOUD_Y - 22.0f) {
+					emitCloudVertex(vc, mat, pose, x0, y1_00, z0, u0, v0, d00, st00, sunFactor, flash, f00, false, fullLight, 0, 1, 0);
+					emitCloudVertex(vc, mat, pose, x0, y1_01, z1, u0, v1, d01, st01, sunFactor, flash, f01, false, fullLight, 0, 1, 0);
+					emitCloudVertex(vc, mat, pose, x1, y1_11, z1, u1, v1, d11, st11, sunFactor, flash, f11, false, fullLight, 0, 1, 0);
+					emitCloudVertex(vc, mat, pose, x1, y1_10, z0, u1, v0, d10, st10, sunFactor, flash, f10, false, fullLight, 0, 1, 0);
+				}
+			}
+		}
+	}
+
+	private static void emitCloudVertex(
+		VertexConsumer vc,
+		Matrix4f mat,
+		PoseStack.Pose pose,
+		float x, float y, float z,
+		float u, float v,
+		float d, float st,
+		float sunFactor, float flash, float edgeFade,
+		boolean bottom, int light,
+		float nx, float ny, float nz
+	) {
+		int r = (int) Math.min(255, ((248 - st * 172) * sunFactor) + flash * 160);
+		int g = (int) Math.min(255, ((250 - st * 168) * sunFactor) + flash * 165);
+		int b = (int) Math.min(255, ((255 - st * 155) * sunFactor) + flash * 185);
+		if (bottom) {
+			r = (int) (r * (0.86f - st * 0.16f));
+			g = (int) (g * (0.86f - st * 0.16f));
+			b = (int) (b * (0.89f - st * 0.14f));
+		}
+		int alpha = (int) Math.max(0, Math.min(242, smoothstep(0.08f, 0.45f, d) * (165 + d * 80) * edgeFade));
+		vc.addVertex(mat, x, y, z).setColor(r, g, b, alpha).setUv(u, v).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, nx, ny, nz);
+	}
+
+	private static float smoothstep(float edge0, float edge1, float x) {
+		float t = Math.max(0.0f, Math.min(1.0f, (x - edge0) / (edge1 - edge0)));
+		return t * t * (3.0f - 2.0f * t);
+	}
+
+	private static float hashNoise(int x, int z) {
+		int h = x * 374761393 + z * 668265263;
+		h = (h ^ (h >>> 13)) * 1274126177;
+		h ^= h >>> 16;
+		return (h & 0xFFFF) / 65535.0f;
+	}
+
+	private static float valueNoise(float x, float z) {
+		int x0 = (int) Math.floor(x);
+		int z0 = (int) Math.floor(z);
+		float tx = x - x0;
+		float tz = z - z0;
+		tx = tx * tx * (3.0f - 2.0f * tx);
+		tz = tz * tz * (3.0f - 2.0f * tz);
+		float a = hashNoise(x0, z0);
+		float b = hashNoise(x0 + 1, z0);
+		float c = hashNoise(x0, z0 + 1);
+		float d = hashNoise(x0 + 1, z0 + 1);
+		return (a + (b - a) * tx) + ((c + (d - c) * tx) - (a + (b - a) * tx)) * tz;
+	}
+}

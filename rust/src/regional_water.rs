@@ -1,0 +1,1943 @@
+use crate::weather::WeatherSystem;
+use glam::{Vec2, Vec3Swizzles};
+use ndshape::{RuntimeShape, Shape};
+
+pub const REGIONAL_SIZE: usize = 96;
+pub const COARSE_SIZE: usize = 64;
+pub const COARSE_STEP: i32 = 4;
+pub const MACRO_SIZE: usize = 64;
+pub const MACRO_STEP: i32 = 16;
+/// Deep-water phase/group wave speed (m/s) matched identically across all 3 LOD tiers
+/// to eliminate impedance-mismatch reflections at Macro->Coarse and Coarse->Fine seams.
+pub const DEEP_WAVE_SPEED: f32 = 7.5;
+pub const DEEP_C2: f32 = DEEP_WAVE_SPEED * DEEP_WAVE_SPEED;
+
+/// Deterministic world-space ocean wave field shared by every LOD tier.
+#[derive(Clone, Copy)]
+pub struct AmbientWave {
+    pub mean_sea: f32,
+    pub swell_amp: f32,
+    pub chop_weight: f32,
+    pub k_macro: Vec2,
+    pub k1: Vec2,
+    pub k2: Vec2,
+    pub k3: Vec2,
+    pub phase_anchor: Vec2,
+    pub phase_macro: f32,
+    pub phase_1: f32,
+    pub phase_2: f32,
+    pub phase_3: f32,
+}
+
+impl AmbientWave {
+    #[inline]
+    fn rel_p(&self, p: Vec2) -> Vec2 {
+        p - self.phase_anchor
+    }
+
+    pub fn macro_offset(&self, p: Vec2) -> f32 {
+        let rp = self.rel_p(p);
+        self.swell_amp * 0.45 * (self.k_macro.dot(rp) - self.phase_macro).sin()
+    }
+
+    pub fn macro_h(&self, p: Vec2) -> f32 {
+        self.mean_sea + self.macro_offset(p)
+    }
+
+    pub fn mid_offset(&self, p: Vec2) -> f32 {
+        let rp = self.rel_p(p);
+        mid_wave_offset_phased(rp, self.swell_amp * 0.75, self.k1, self.k2, self.phase_1, self.phase_2)
+    }
+
+    pub fn mid_h(&self, p: Vec2) -> f32 {
+        self.macro_h(p) + self.mid_offset(p)
+    }
+
+    pub fn chop_offset(&self, p: Vec2) -> f32 {
+        let rp = self.rel_p(p);
+        (self.k3.dot(rp) - self.phase_3).sin() * self.swell_amp * self.chop_weight * 0.45
+    }
+
+    pub fn fine_h(&self, p: Vec2) -> f32 {
+        self.mid_h(p) + self.chop_offset(p)
+    }
+
+    /// Linear shallow-water characteristic flux `q = ((h - mean_sea) * c / dx) * k_hat`
+    /// for a waveband so boundary/sponge forcing injects both elevation and momentum.
+    #[inline]
+    pub fn macro_flux(&self, p: Vec2, dx: f32) -> Vec2 {
+        let k_len = self.k_macro.length();
+        if k_len <= 1e-6 {
+            return Vec2::ZERO;
+        }
+        let eta = self.macro_offset(p);
+        (self.k_macro / k_len) * (eta * DEEP_WAVE_SPEED / dx)
+    }
+
+    #[inline]
+    pub fn mid_flux(&self, p: Vec2, dx: f32) -> Vec2 {
+        let rp = self.rel_p(p);
+        let w1 = (self.k1.dot(rp) - self.phase_1).sin();
+        let w2 = (self.k2.dot(rp) - self.phase_2).sin();
+        let amp = self.swell_amp * 0.75;
+        let k1_hat = self.k1.normalize_or_zero();
+        let k2_hat = self.k2.normalize_or_zero();
+        let q1 = k1_hat * (amp * 0.68 * w1 * DEEP_WAVE_SPEED / dx);
+        let q2 = k2_hat * (amp * 0.32 * w2 * DEEP_WAVE_SPEED / dx);
+        self.macro_flux(p, dx) + q1 + q2
+    }
+
+    #[inline]
+    pub fn fine_flux(&self, p: Vec2, dx: f32) -> Vec2 {
+        let rp = self.rel_p(p);
+        let w3 = (self.k3.dot(rp) - self.phase_3).sin();
+        let k3_hat = self.k3.normalize_or_zero();
+        let q3 = k3_hat * (w3 * self.swell_amp * self.chop_weight * 0.45 * DEEP_WAVE_SPEED / dx);
+        self.mid_flux(p, dx) + q3
+    }
+}
+
+pub struct RegionalWaveGrid {
+    pub origin_x: i32,
+    pub origin_z: i32,
+    pub size_x: u16,
+    pub size_z: u16,
+    pub shape: RuntimeShape<u32, 2>,
+    pub h: Vec<f32>,
+    pub qx: Vec<f32>,
+    pub qz: Vec<f32>,
+    pub bed_y: Vec<f32>,
+    /// Per-cell resting surface elevation (supports mountain lakes, rivers, and sea level).
+    pub base_surface_y: Vec<f32>,
+    /// 0 = outside basin / untouched vanilla, 1 = shore_mask (transient wash/pools),
+    /// 2 = enclosed lake/pond, 3 = open ocean, 4 = river
+    pub cell_role: Vec<u8>,
+    pub land_dist: Vec<u8>,
+    pub lake_fetch: Vec<f32>,
+    pub river_flow_x: Vec<f32>,
+    pub river_flow_z: Vec<f32>,
+    pub coarse_origin_x: i32,
+    pub coarse_origin_z: i32,
+    pub coarse_shape: RuntimeShape<u32, 2>,
+    pub coarse_h: Vec<f32>,
+    pub coarse_qx: Vec<f32>,
+    pub coarse_qz: Vec<f32>,
+    pub coarse_bed_y: Vec<f32>,
+    pub coarse_base_surface_y: Vec<f32>,
+    pub coarse_body_mask: Vec<u8>,
+    /// Tier-0 map-scale macro ocean grid (64x64 cells @ 16x16 blocks = 1024x1024 blocks / 64x64 chunks)
+    pub macro_origin_x: i32,
+    pub macro_origin_z: i32,
+    pub macro_shape: RuntimeShape<u32, 2>,
+    pub macro_h: Vec<f32>,
+    pub macro_qx: Vec<f32>,
+    pub macro_qz: Vec<f32>,
+    pub macro_bed_y: Vec<f32>,
+    pub macro_body_mask: Vec<u8>,
+    pub initialized: bool,
+    pub seeded: bool,
+    pub phase_initialized: bool,
+    pub phase_anchor: Vec2,
+    pub phase_macro: f32,
+    pub phase_1: f32,
+    pub phase_2: f32,
+    pub phase_3: f32,
+    pub ambient: Option<AmbientWave>,
+}
+
+impl Default for RegionalWaveGrid {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegionalWaveGrid {
+    pub fn new() -> Self {
+        let size = REGIONAL_SIZE as u16;
+        let shape = RuntimeShape::<u32, 2>::new([size as u32, size as u32]);
+        let len = shape.usize();
+        let cshape = RuntimeShape::<u32, 2>::new([COARSE_SIZE as u32, COARSE_SIZE as u32]);
+        let clen = cshape.usize();
+        let mshape = RuntimeShape::<u32, 2>::new([MACRO_SIZE as u32, MACRO_SIZE as u32]);
+        let mlen = mshape.usize();
+        Self {
+            origin_x: -(REGIONAL_SIZE as i32 / 2),
+            origin_z: -(REGIONAL_SIZE as i32 / 2),
+            size_x: size,
+            size_z: size,
+            shape,
+            h: vec![62.8889; len],
+            qx: vec![0.0; len],
+            qz: vec![0.0; len],
+            bed_y: vec![54.0; len],
+            base_surface_y: vec![62.8889; len],
+            cell_role: vec![3; len],
+            land_dist: vec![14; len],
+            lake_fetch: vec![0.08; len],
+            river_flow_x: vec![0.0; len],
+            river_flow_z: vec![0.0; len],
+            coarse_origin_x: -((COARSE_SIZE as i32 * COARSE_STEP) / 2),
+            coarse_origin_z: -((COARSE_SIZE as i32 * COARSE_STEP) / 2),
+            coarse_shape: cshape,
+            coarse_h: vec![62.8889; clen],
+            coarse_qx: vec![0.0; clen],
+            coarse_qz: vec![0.0; clen],
+            coarse_bed_y: vec![54.0; clen],
+            coarse_base_surface_y: vec![62.8889; clen],
+            coarse_body_mask: vec![2; clen],
+            macro_origin_x: -((MACRO_SIZE as i32 * MACRO_STEP) / 2),
+            macro_origin_z: -((MACRO_SIZE as i32 * MACRO_STEP) / 2),
+            macro_shape: mshape,
+            macro_h: vec![62.8889; mlen],
+            macro_qx: vec![0.0; mlen],
+            macro_qz: vec![0.0; mlen],
+            macro_bed_y: vec![54.0; mlen],
+            macro_body_mask: vec![2; mlen],
+            initialized: false,
+            seeded: false,
+            phase_initialized: false,
+            phase_anchor: Vec2::ZERO,
+            phase_macro: 0.0,
+            phase_1: 0.0,
+            phase_2: 0.0,
+            phase_3: 0.0,
+            ambient: None,
+        }
+    }
+
+    pub fn update_bed(
+        &mut self,
+        new_ox: i32,
+        new_oz: i32,
+        new_bed: &[f32],
+        new_coarse_bed: Option<&[f32]>,
+        sea_level: f32,
+    ) {
+        self.update_bed_with_water(
+            new_ox,
+            new_oz,
+            new_bed,
+            None,
+            new_coarse_bed,
+            None,
+            sea_level,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_bed_with_water(
+        &mut self,
+        new_ox: i32,
+        new_oz: i32,
+        new_bed: &[f32],
+        water_present: Option<&[u8]>,
+        new_coarse_bed: Option<&[f32]>,
+        coarse_water_present: Option<&[u8]>,
+        sea_level: f32,
+    ) {
+        self.update_basin_fields(
+            new_ox,
+            new_oz,
+            new_bed,
+            None,
+            None,
+            water_present,
+            new_coarse_bed,
+            coarse_water_present,
+            sea_level,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_basin_fields(
+        &mut self,
+        new_ox: i32,
+        new_oz: i32,
+        new_bed: &[f32],
+        new_base_surface: Option<&[f32]>,
+        new_cell_role: Option<&[u8]>,
+        water_present: Option<&[u8]>,
+        new_coarse_bed: Option<&[f32]>,
+        coarse_water_present: Option<&[u8]>,
+        sea_level: f32,
+    ) {
+        self.update_basin_fields_with_coarse(
+            new_ox,
+            new_oz,
+            new_bed,
+            new_base_surface,
+            new_cell_role,
+            water_present,
+            None,
+            new_coarse_bed,
+            None,
+            coarse_water_present,
+            sea_level,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_basin_fields_with_coarse(
+        &mut self,
+        new_ox: i32,
+        new_oz: i32,
+        new_bed: &[f32],
+        new_base_surface: Option<&[f32]>,
+        new_cell_role: Option<&[u8]>,
+        water_present: Option<&[u8]>,
+        new_coarse_origin: Option<(i32, i32)>,
+        new_coarse_bed: Option<&[f32]>,
+        new_coarse_base_surface: Option<&[f32]>,
+        coarse_water_present: Option<&[u8]>,
+        sea_level: f32,
+    ) {
+        let len = self.shape.usize();
+        if new_bed.len() != len {
+            return;
+        }
+        let clen = self.coarse_shape.usize();
+        let center_x = new_ox + (REGIONAL_SIZE as i32 / 2);
+        let center_z = new_oz + (REGIONAL_SIZE as i32 / 2);
+        let (new_cox, new_coz) = new_coarse_origin.unwrap_or_else(|| {
+            (
+                (center_x - (COARSE_SIZE as i32 * COARSE_STEP) / 2).div_euclid(16) * 16,
+                (center_z - (COARSE_SIZE as i32 * COARSE_STEP) / 2).div_euclid(16) * 16,
+            )
+        });
+
+        let new_anchor = Vec2::new(center_x as f32, center_z as f32);
+        if !self.phase_initialized {
+            self.phase_anchor = new_anchor;
+            self.phase_initialized = true;
+        } else if (new_anchor - self.phase_anchor).length_squared() > 0.0 {
+            let delta = new_anchor - self.phase_anchor;
+            if let Some(mut a) = self.ambient {
+                let tau = std::f32::consts::TAU;
+                self.phase_macro = (self.phase_macro - a.k_macro.dot(delta)).rem_euclid(tau);
+                self.phase_1 = (self.phase_1 - a.k1.dot(delta)).rem_euclid(tau);
+                self.phase_2 = (self.phase_2 - a.k2.dot(delta)).rem_euclid(tau);
+                self.phase_3 = (self.phase_3 - a.k3.dot(delta)).rem_euclid(tau);
+                a.phase_anchor = new_anchor;
+                a.phase_macro = self.phase_macro;
+                a.phase_1 = self.phase_1;
+                a.phase_2 = self.phase_2;
+                a.phase_3 = self.phase_3;
+                self.ambient = Some(a);
+            }
+            self.phase_anchor = new_anchor;
+        }
+
+        if !self.initialized {
+            self.origin_x = new_ox;
+            self.origin_z = new_oz;
+            self.bed_y.copy_from_slice(new_bed);
+            if let Some(bs) = new_base_surface {
+                if bs.len() == len {
+                    self.base_surface_y.copy_from_slice(bs);
+                }
+            } else {
+                self.base_surface_y.fill(sea_level);
+            }
+            if let Some(cr) = new_cell_role {
+                if cr.len() == len {
+                    self.cell_role.copy_from_slice(cr);
+                }
+            } else {
+                self.classify_bodies(water_present, sea_level);
+            }
+            for i in 0..len {
+                self.h[i] = if self.cell_role[i] >= 2 {
+                    self.base_surface_y[i].max(self.bed_y[i])
+                } else {
+                    self.bed_y[i]
+                };
+            }
+            self.coarse_origin_x = new_cox;
+            self.coarse_origin_z = new_coz;
+            if let Some(cbed) = new_coarse_bed {
+                if cbed.len() == clen {
+                    self.coarse_bed_y.copy_from_slice(cbed);
+                }
+            } else {
+                self.coarse_bed_y.fill(sea_level - 4.0);
+            }
+            if let Some(cbs) = new_coarse_base_surface {
+                if cbs.len() == clen {
+                    self.coarse_base_surface_y.copy_from_slice(cbs);
+                } else {
+                    self.coarse_base_surface_y.fill(sea_level);
+                }
+            } else {
+                self.coarse_base_surface_y.fill(sea_level);
+            }
+            for i in 0..clen {
+                let chas_w = coarse_water_present.is_some_and(|w| w[i] != 0)
+                    || (coarse_water_present.is_none() && self.coarse_bed_y[i] < sea_level - 0.1);
+                let cis_ocean = coarse_water_present.is_some_and(|w| w[i] == 2)
+                    || (coarse_water_present.is_none() && chas_w);
+                self.coarse_body_mask[i] = if cis_ocean {
+                    2
+                } else if chas_w {
+                    1
+                } else {
+                    0
+                };
+                let cbase = if cis_ocean {
+                    sea_level
+                } else {
+                    self.coarse_base_surface_y[i]
+                };
+                self.coarse_h[i] = if chas_w {
+                    cbase.max(self.coarse_bed_y[i])
+                } else {
+                    self.coarse_bed_y[i]
+                };
+            }
+            self.recompute_basin_derived_fields();
+            self.initialized = true;
+            return;
+        }
+
+        let dx = new_ox - self.origin_x;
+        let dz = new_oz - self.origin_z;
+        if dx != 0 || dz != 0 {
+            let sx = self.size_x as i32;
+            let sz = self.size_z as i32;
+            // Default newly scrolled-in cells to new_bed (dry) so inland ground never floods on scroll
+            let mut next_h = new_bed.to_vec();
+            let mut next_qx = vec![0.0f32; len];
+            let mut next_qz = vec![0.0f32; len];
+
+            for nx in 0..sx {
+                let ox = nx + dx;
+                if ox < 0 || ox >= sx {
+                    continue;
+                }
+                for nz in 0..sz {
+                    let oz = nz + dz;
+                    if oz < 0 || oz >= sz {
+                        continue;
+                    }
+                    let nidx = self.fine_idx((nx as u32) as usize, (nz as u32) as usize);
+                    let oidx = self.fine_idx((ox as u32) as usize, (oz as u32) as usize);
+                    next_h[nidx] = self.h[oidx];
+                    next_qx[nidx] = self.qx[oidx];
+                    next_qz[nidx] = self.qz[oidx];
+                }
+            }
+            self.h = next_h;
+            self.qx = next_qx;
+            self.qz = next_qz;
+            self.origin_x = new_ox;
+            self.origin_z = new_oz;
+        }
+
+        self.bed_y.copy_from_slice(new_bed);
+        if let Some(bs) = new_base_surface {
+            if bs.len() == len {
+                self.base_surface_y.copy_from_slice(bs);
+            }
+        } else {
+            self.base_surface_y.fill(sea_level);
+        }
+        if let Some(cr) = new_cell_role {
+            if cr.len() == len {
+                self.cell_role.copy_from_slice(cr);
+            }
+        } else {
+            self.classify_bodies(water_present, sea_level);
+        }
+        for i in 0..len {
+            let role = self.cell_role[i];
+            if role == 0 {
+                self.h[i] = self.bed_y[i];
+                self.qx[i] = 0.0;
+                self.qz[i] = 0.0;
+            } else if role >= 2 && self.h[i] <= self.bed_y[i] + 0.005 {
+                self.h[i] = self.base_surface_y[i].max(self.bed_y[i]);
+            } else {
+                self.h[i] = self.h[i].max(self.bed_y[i]);
+            }
+        }
+        self.soften_beach_ramp();
+        self.recompute_basin_derived_fields();
+        // Newly scrolled-in fine ocean cells inherit the continuous world wave field
+        if let Some(a) = self.ambient {
+            let fsx = self.size_x as i32;
+            let fsz = self.size_z as i32;
+            for nx in 0..fsx {
+                for nz in 0..fsz {
+                    let ox = nx + dx;
+                    let oz = nz + dz;
+                    if ox >= 0 && ox < fsx && oz >= 0 && oz < fsz {
+                        continue;
+                    }
+                    let idx = self.fine_idx((nx as u32) as usize, (nz as u32) as usize);
+                    if self.cell_role[idx] == 3 && self.bed_y[idx] < a.mean_sea {
+                        let p = Vec2::new((self.origin_x + nx) as f32, (self.origin_z + nz) as f32);
+                        self.h[idx] = a.fine_h(p).max(self.bed_y[idx]);
+                        let q = a.fine_flux(p, 1.0);
+                        self.qx[idx] = q.x;
+                        self.qz[idx] = q.y;
+                    }
+                }
+            }
+        }
+
+        let cdx = (new_cox - self.coarse_origin_x) / COARSE_STEP;
+        let cdz = (new_coz - self.coarse_origin_z) / COARSE_STEP;
+        if cdx != 0 || cdz != 0 {
+            let cs = COARSE_SIZE as i32;
+            let mut next_ch = if let Some(cbed) = new_coarse_bed {
+                cbed.to_vec()
+            } else {
+                vec![sea_level - 4.0; clen]
+            };
+            let mut next_cqx = vec![0.0f32; clen];
+            let mut next_cqz = vec![0.0f32; clen];
+            for nx in 0..cs {
+                let ox = nx + cdx;
+                if ox < 0 || ox >= cs {
+                    continue;
+                }
+                for nz in 0..cs {
+                    let oz = nz + cdz;
+                    if oz < 0 || oz >= cs {
+                        continue;
+                    }
+                    let nidx = Self::coarse_idx((nx as u32) as usize, (nz as u32) as usize);
+                    let oidx = Self::coarse_idx((ox as u32) as usize, (oz as u32) as usize);
+                    next_ch[nidx] = self.coarse_h[oidx];
+                    next_cqx[nidx] = self.coarse_qx[oidx];
+                    next_cqz[nidx] = self.coarse_qz[oidx];
+                }
+            }
+            self.coarse_h = next_ch;
+            self.coarse_qx = next_cqx;
+            self.coarse_qz = next_cqz;
+            self.coarse_origin_x = new_cox;
+            self.coarse_origin_z = new_coz;
+        }
+        if let Some(cbed) = new_coarse_bed {
+            if cbed.len() == clen {
+                self.coarse_bed_y.copy_from_slice(cbed);
+            }
+        }
+        if let Some(cbs) = new_coarse_base_surface {
+            if cbs.len() == clen {
+                self.coarse_base_surface_y.copy_from_slice(cbs);
+            }
+        } else {
+            self.coarse_base_surface_y.fill(sea_level);
+        }
+        for i in 0..clen {
+            let chas_w = coarse_water_present.is_some_and(|w| w[i] != 0)
+                || (coarse_water_present.is_none() && self.coarse_bed_y[i] < sea_level - 0.1);
+            let cis_ocean = coarse_water_present.is_some_and(|w| w[i] == 2)
+                || (coarse_water_present.is_none() && chas_w);
+            self.coarse_body_mask[i] = if cis_ocean {
+                2
+            } else if chas_w {
+                1
+            } else {
+                0
+            };
+            let cbase = if cis_ocean {
+                sea_level
+            } else {
+                self.coarse_base_surface_y[i]
+            };
+            if chas_w && self.coarse_h[i] <= self.coarse_bed_y[i] + 0.005 {
+                self.coarse_h[i] = cbase.max(self.coarse_bed_y[i]);
+            } else if !chas_w {
+                self.coarse_h[i] = self.coarse_bed_y[i];
+                self.coarse_qx[i] = 0.0;
+                self.coarse_qz[i] = 0.0;
+            }
+        }
+        // Newly scrolled-in mid cells inherit the continuous world wave field, not flat sea level
+        if let Some(a) = self.ambient {
+            let cs = COARSE_SIZE as i32;
+            let half = (COARSE_STEP as f32) * 0.5;
+            for nx in 0..cs {
+                for nz in 0..cs {
+                    let ox = nx + cdx;
+                    let oz = nz + cdz;
+                    if ox >= 0 && ox < cs && oz >= 0 && oz < cs {
+                        continue;
+                    }
+                    let idx = Self::coarse_idx((nx as u32) as usize, (nz as u32) as usize);
+                    if self.coarse_body_mask[idx] == 2 && self.coarse_bed_y[idx] < a.mean_sea {
+                        let p = Vec2::new(
+                            (self.coarse_origin_x + nx * COARSE_STEP) as f32 + half,
+                            (self.coarse_origin_z + nz * COARSE_STEP) as f32 + half,
+                        );
+                        self.coarse_h[idx] = a.mid_h(p).max(self.coarse_bed_y[idx]);
+                        let q = a.mid_flux(p, COARSE_STEP as f32);
+                        self.coarse_qx[idx] = q.x;
+                        self.coarse_qz[idx] = q.y;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Classifies connected water bodies via 4-neighbor BFS when Java does not pass `cell_role`:
+    /// - `3`: open ocean (touches edge or >=180 cells or `water_present == 2`)
+    /// - `2`: enclosed pond/lake (`24..179` cells)
+    /// - `1`: `shore_mask` (dry cells within 20 blocks of `2`/`3` and `bed_y <= base + 3.0`)
+    /// - `0`: outside basin / tiny puddle
+    fn classify_bodies(&mut self, water_present: Option<&[u8]>, sea_level: f32) {
+        let sx = self.size_x as usize;
+        let sz = self.size_z as usize;
+        let len = sx * sz;
+        self.cell_role.fill(0);
+        let mut visited = vec![false; len];
+        let mut queue = Vec::with_capacity(256);
+
+        let is_water = |i: usize| -> bool {
+            if let Some(wp) = water_present {
+                wp[i] != 0
+            } else {
+                self.bed_y[i] < sea_level - 0.1
+            }
+        };
+
+        for start in 0..len {
+            if visited[start] || !is_water(start) {
+                continue;
+            }
+            visited[start] = true;
+            queue.clear();
+            queue.push(start);
+            let mut touches_edge = false;
+            let mut has_ocean_biome = false;
+            let mut head = 0;
+
+            while head < queue.len() {
+                let u = queue[head];
+                head += 1;
+                if let Some(wp) = water_present {
+                    if wp[u] == 2 {
+                        has_ocean_biome = true;
+                    }
+                }
+                let ux = u / sz;
+                let uz = u % sz;
+                if ux == 0 || ux + 1 == sx || uz == 0 || uz + 1 == sz {
+                    touches_edge = true;
+                }
+                let neighbors = [
+                    if ux > 0 {
+                        Some((ux - 1) * sz + uz)
+                    } else {
+                        None
+                    },
+                    if ux + 1 < sx {
+                        Some((ux + 1) * sz + uz)
+                    } else {
+                        None
+                    },
+                    if uz > 0 {
+                        Some(ux * sz + (uz - 1))
+                    } else {
+                        None
+                    },
+                    if uz + 1 < sz {
+                        Some(ux * sz + (uz + 1))
+                    } else {
+                        None
+                    },
+                ];
+                for v in neighbors.into_iter().flatten() {
+                    if !visited[v] && is_water(v) {
+                        visited[v] = true;
+                        queue.push(v);
+                    }
+                }
+            }
+
+            let cls = if water_present.is_some() {
+                if has_ocean_biome {
+                    3
+                } else if queue.len() >= 24 {
+                    2
+                } else {
+                    0
+                }
+            } else if touches_edge || queue.len() >= 180 {
+                3
+            } else if queue.len() >= 24 {
+                2
+            } else {
+                0
+            };
+            for &cell in &queue {
+                self.cell_role[cell] = cls;
+            }
+        }
+
+        // Expand shore_mask (role = 1) onto dry land up to 20 blocks from active water
+        let mut shore_q: Vec<(usize, u8)> = Vec::new();
+        for i in 0..len {
+            if self.cell_role[i] >= 2 {
+                shore_q.push((i, 0));
+            }
+        }
+        let mut sh_head = 0;
+        while sh_head < shore_q.len() {
+            let (u, dist) = shore_q[sh_head];
+            sh_head += 1;
+            if dist >= 20 {
+                continue;
+            }
+            let ux = u / sz;
+            let uz = u % sz;
+            let base = self.base_surface_y[u];
+            let neighbors = [
+                if ux > 0 {
+                    Some((ux - 1) * sz + uz)
+                } else {
+                    None
+                },
+                if ux + 1 < sx {
+                    Some((ux + 1) * sz + uz)
+                } else {
+                    None
+                },
+                if uz > 0 {
+                    Some(ux * sz + (uz - 1))
+                } else {
+                    None
+                },
+                if uz + 1 < sz {
+                    Some(ux * sz + (uz + 1))
+                } else {
+                    None
+                },
+            ];
+            for v in neighbors.into_iter().flatten() {
+                if self.cell_role[v] == 0 && !is_water(v) && self.bed_y[v] <= base + 3.0 {
+                    self.cell_role[v] = 1;
+                    self.base_surface_y[v] = base;
+                    shore_q.push((v, dist + 1));
+                }
+            }
+        }
+    }
+
+    /// Smooths submerged shallow `role == 3` shelf steps (`base - 1.5 <= bed < base`)
+    /// so waves shoal smoothly without sinking dry `role == 1` sand below solid block tops.
+    fn soften_beach_ramp(&mut self) {
+        let sx = self.size_x as u32;
+        let sz = self.size_z as u32;
+        let orig_bed = self.bed_y.clone();
+        for x in 1..(sx - 1) {
+            for z in 1..(sz - 1) {
+                let idx = self.fine_idx((x) as usize, (z) as usize);
+                if self.cell_role[idx] != 3 {
+                    continue;
+                }
+                let base = self.base_surface_y[idx];
+                let b = orig_bed[idx];
+                if b >= base || b < base - 1.5 {
+                    continue;
+                }
+                let mut sum = b * 2.0;
+                let mut wsum = 2.0f32;
+                let nbrs = [
+                    self.fine_idx((x - 1) as usize, (z) as usize),
+                    self.fine_idx((x + 1) as usize, (z) as usize),
+                    self.fine_idx((x) as usize, (z - 1) as usize),
+                    self.fine_idx((x) as usize, (z + 1) as usize),
+                ];
+                for nidx in nbrs {
+                    if self.cell_role[nidx] == 3 && orig_bed[nidx] < base {
+                        sum += orig_bed[nidx];
+                        wsum += 1.0;
+                    }
+                }
+                self.bed_y[idx] = (sum / wsum).min(base - 0.05);
+            }
+        }
+    }
+
+    /// Computes derived basin fields on the 96x96 Fine grid:
+    /// - `land_dist`: distance (0..=14) from `role <= 1` land/shore for harbor wave shadows
+    /// - `lake_fetch`: fetch scale (0.03..=0.35) for `role == 2`, clamped to 0.35 if touching grid edge
+    /// - `river_flow_x/z`: downstream unit vector on `role == 4` toward ocean (`role == 3`) or channel tangent
+    fn recompute_basin_derived_fields(&mut self) {
+        let sx = self.size_x as u32;
+        let sz = self.size_z as u32;
+        let len = self.shape.usize();
+
+        // 1. land_dist BFS
+        self.land_dist.fill(14);
+        let mut q: Vec<u32> = Vec::with_capacity(512);
+        for x in 0..sx {
+            for z in 0..sz {
+                let idx = self.fine_idx((x) as usize, (z) as usize);
+                if self.cell_role[idx] <= 1 {
+                    self.land_dist[idx] = 0;
+                    q.push(x * sz + z);
+                }
+            }
+        }
+        let mut head = 0;
+        while head < q.len() {
+            let packed = q[head];
+            head += 1;
+            let ux = packed / sz;
+            let uz = packed % sz;
+            let uidx = self.fine_idx((ux) as usize, (uz) as usize);
+            let d = self.land_dist[uidx];
+            if d >= 14 {
+                continue;
+            }
+            let nbrs = [
+                if ux > 0 { Some((ux - 1, uz)) } else { None },
+                if ux + 1 < sx { Some((ux + 1, uz)) } else { None },
+                if uz > 0 { Some((ux, uz - 1)) } else { None },
+                if uz + 1 < sz { Some((ux, uz + 1)) } else { None },
+            ];
+            for (nx, nz) in nbrs.into_iter().flatten() {
+                let nidx = self.fine_idx((nx) as usize, (nz) as usize);
+                if self.land_dist[nidx] > d + 1 {
+                    self.land_dist[nidx] = d + 1;
+                    q.push(nx * sz + nz);
+                }
+            }
+        }
+
+        // 2. lake_fetch BFS over role == 2
+        self.lake_fetch.fill(0.08);
+        let mut visited = vec![false; len];
+        let mut comp: Vec<usize> = Vec::with_capacity(256);
+        for x in 0..sx {
+            for z in 0..sz {
+                let start_idx = self.fine_idx((x) as usize, (z) as usize);
+                if visited[start_idx] || self.cell_role[start_idx] != 2 {
+                    continue;
+                }
+                visited[start_idx] = true;
+                q.clear();
+                comp.clear();
+                q.push(x * sz + z);
+                comp.push(start_idx);
+                let mut touches_edge = false;
+                let mut qhead = 0;
+                while qhead < q.len() {
+                    let packed = q[qhead];
+                    qhead += 1;
+                    let ux = packed / sz;
+                    let uz = packed % sz;
+                    if ux == 0 || ux + 1 == sx || uz == 0 || uz + 1 == sz {
+                        touches_edge = true;
+                    }
+                    let nbrs = [
+                        if ux > 0 { Some((ux - 1, uz)) } else { None },
+                        if ux + 1 < sx { Some((ux + 1, uz)) } else { None },
+                        if uz > 0 { Some((ux, uz - 1)) } else { None },
+                        if uz + 1 < sz { Some((ux, uz + 1)) } else { None },
+                    ];
+                    for (nx, nz) in nbrs.into_iter().flatten() {
+                        let nidx = self.fine_idx((nx) as usize, (nz) as usize);
+                        if !visited[nidx] && self.cell_role[nidx] == 2 {
+                            visited[nidx] = true;
+                            q.push(nx * sz + nz);
+                            comp.push(nidx);
+                        }
+                    }
+                }
+                let fetch = if touches_edge {
+                    0.35
+                } else {
+                    0.03 + 0.32 * ((comp.len() as f32 - 24.0) / 376.0).clamp(0.0, 1.0)
+                };
+                for &cidx in &comp {
+                    self.lake_fetch[cidx] = fetch;
+                }
+            }
+        }
+
+        // 3. river_flow_x/z via BFS distance-to-ocean on role == 4
+        self.river_flow_x.fill(0.0);
+        self.river_flow_z.fill(0.0);
+        let mut ocean_dist = vec![u16::MAX; len];
+        q.clear();
+        for x in 0..sx {
+            for z in 0..sz {
+                let idx = self.fine_idx((x) as usize, (z) as usize);
+                if self.cell_role[idx] == 3 {
+                    ocean_dist[idx] = 0;
+                    q.push(x * sz + z);
+                }
+            }
+        }
+        let mut rhead = 0;
+        while rhead < q.len() {
+            let packed = q[rhead];
+            rhead += 1;
+            let ux = packed / sz;
+            let uz = packed % sz;
+            let uidx = self.fine_idx((ux) as usize, (uz) as usize);
+            let d = ocean_dist[uidx];
+            let nbrs = [
+                if ux > 0 { Some((ux - 1, uz)) } else { None },
+                if ux + 1 < sx { Some((ux + 1, uz)) } else { None },
+                if uz > 0 { Some((ux, uz - 1)) } else { None },
+                if uz + 1 < sz { Some((ux, uz + 1)) } else { None },
+            ];
+            for (nx, nz) in nbrs.into_iter().flatten() {
+                let nidx = self.fine_idx((nx) as usize, (nz) as usize);
+                if self.cell_role[nidx] == 4 && ocean_dist[nidx] > d.saturating_add(1) {
+                    ocean_dist[nidx] = d + 1;
+                    q.push(nx * sz + nz);
+                }
+            }
+        }
+        for x in 1..(sx - 1) {
+            for z in 1..(sz - 1) {
+                let idx = self.fine_idx((x) as usize, (z) as usize);
+                if self.cell_role[idx] != 4 {
+                    continue;
+                }
+                let imx = self.fine_idx((x - 1) as usize, (z) as usize);
+                let ipx = self.fine_idx((x + 1) as usize, (z) as usize);
+                let imz = self.fine_idx((x) as usize, (z - 1) as usize);
+                let ipz = self.fine_idx((x) as usize, (z + 1) as usize);
+                let mut fx = 0.0f32;
+                let mut fz = 0.0f32;
+                if ocean_dist[idx] < u16::MAX {
+                    let cur = ocean_dist[idx] as f32;
+                    let dmx = if ocean_dist[imx] < u16::MAX { ocean_dist[imx] as f32 } else { cur };
+                    let dpx = if ocean_dist[ipx] < u16::MAX { ocean_dist[ipx] as f32 } else { cur };
+                    let dmz = if ocean_dist[imz] < u16::MAX { ocean_dist[imz] as f32 } else { cur };
+                    let dpz = if ocean_dist[ipz] < u16::MAX { ocean_dist[ipz] as f32 } else { cur };
+                    fx = dmx - dpx;
+                    fz = dmz - dpz;
+                }
+                if fx * fx + fz * fz < 1e-4 {
+                    // No ocean mouth in view: flow tangent to channel banks (perpendicular to land_dist grad)
+                    let lx = (self.land_dist[ipx] as f32) - (self.land_dist[imx] as f32);
+                    let lz = (self.land_dist[ipz] as f32) - (self.land_dist[imz] as f32);
+                    fx = -lz;
+                    fz = lx;
+                    if fx + fz * 0.3 < 0.0 {
+                        fx = -fx;
+                        fz = -fz;
+                    }
+                }
+                let v = Vec2::new(fx, fz).normalize_or_zero();
+                self.river_flow_x[idx] = v.x;
+                self.river_flow_z[idx] = v.y;
+            }
+        }
+    }
+
+    pub fn modify_water(&mut self, world_x: f32, world_z: f32, delta_volume: f32) -> f32 {
+        if !self.initialized {
+            return 0.0;
+        }
+        let gx = (world_x.floor() as i32) - self.origin_x;
+        let gz = (world_z.floor() as i32) - self.origin_z;
+        if gx < 0 || gz < 0 || gx >= self.size_x as i32 || gz >= self.size_z as i32 {
+            return 0.0;
+        }
+        let idx = self.fine_idx((gx as u32) as usize, (gz as u32) as usize);
+        if self.cell_role[idx] == 0 {
+            return 0.0;
+        }
+        let bed = self.bed_y[idx];
+        let old_h = self.h[idx].max(bed);
+        let new_h = (old_h + delta_volume).max(bed);
+        self.h[idx] = new_h;
+        new_h - old_h
+    }
+
+    pub fn sample_height(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
+        if !self.initialized {
+            return fallback;
+        }
+        let gx = (world_x.floor() as i32) - self.origin_x;
+        let gz = (world_z.floor() as i32) - self.origin_z;
+        if gx >= 0 && gz >= 0 && gx < self.size_x as i32 && gz < self.size_z as i32 {
+            let idx = self.fine_idx((gx as u32) as usize, (gz as u32) as usize);
+            return self.h[idx].max(self.bed_y[idx]);
+        }
+        let cx = (world_x.floor() as i32 - self.coarse_origin_x).div_euclid(COARSE_STEP);
+        let cz = (world_z.floor() as i32 - self.coarse_origin_z).div_euclid(COARSE_STEP);
+        if cx >= 0 && cz >= 0 && cx < COARSE_SIZE as i32 && cz < COARSE_SIZE as i32 {
+            let cidx = Self::coarse_idx((cx as u32) as usize, (cz as u32) as usize);
+            return self.coarse_h[cidx].max(self.coarse_bed_y[cidx]);
+        }
+        fallback
+    }
+
+    /// Samples only actively wet water surface height (returns `fallback` on dry land/beaches/roofs).
+    pub fn sample_wet_height(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
+        if !self.initialized {
+            return fallback;
+        }
+        let gx = (world_x.floor() as i32) - self.origin_x;
+        let gz = (world_z.floor() as i32) - self.origin_z;
+        if gx >= 0 && gz >= 0 && gx < self.size_x as i32 && gz < self.size_z as i32 {
+            let idx = self.fine_idx((gx as u32) as usize, (gz as u32) as usize);
+            if self.cell_role[idx] != 0 && self.h[idx] > self.bed_y[idx] + 0.005 {
+                return self.h[idx];
+            }
+            return fallback;
+        }
+        let cx = (world_x.floor() as i32 - self.coarse_origin_x).div_euclid(COARSE_STEP);
+        let cz = (world_z.floor() as i32 - self.coarse_origin_z).div_euclid(COARSE_STEP);
+        if cx >= 0 && cz >= 0 && cx < COARSE_SIZE as i32 && cz < COARSE_SIZE as i32 {
+            let cidx = Self::coarse_idx((cx as u32) as usize, (cz as u32) as usize);
+            if self.coarse_h[cidx] > self.coarse_bed_y[cidx] + 0.005 {
+                return self.coarse_h[cidx];
+            }
+            return fallback;
+        }
+        fallback
+    }
+
+    pub fn update_macro_bed(
+        &mut self,
+        new_mox: i32,
+        new_moz: i32,
+        new_macro_bed: &[f32],
+        macro_water: &[u8],
+        sea_level: f32,
+    ) {
+        let mlen = self.macro_shape.usize();
+        if new_macro_bed.len() != mlen || macro_water.len() != mlen {
+            return;
+        }
+        let mdx = (new_mox - self.macro_origin_x) / MACRO_STEP;
+        let mdz = (new_moz - self.macro_origin_z) / MACRO_STEP;
+        if mdx != 0 || mdz != 0 {
+            let ms = MACRO_SIZE as i32;
+            let mut next_mh = new_macro_bed.to_vec();
+            let mut next_mqx = vec![0.0f32; mlen];
+            let mut next_mqz = vec![0.0f32; mlen];
+            for nx in 0..ms {
+                let ox = nx + mdx;
+                if ox < 0 || ox >= ms {
+                    continue;
+                }
+                for nz in 0..ms {
+                    let oz = nz + mdz;
+                    if oz < 0 || oz >= ms {
+                        continue;
+                    }
+                    let nidx = Self::macro_idx((nx as u32) as usize, (nz as u32) as usize);
+                    let oidx = Self::macro_idx((ox as u32) as usize, (oz as u32) as usize);
+                    next_mh[nidx] = self.macro_h[oidx];
+                    next_mqx[nidx] = self.macro_qx[oidx];
+                    next_mqz[nidx] = self.macro_qz[oidx];
+                }
+            }
+            self.macro_h = next_mh;
+            self.macro_qx = next_mqx;
+            self.macro_qz = next_mqz;
+            self.macro_origin_x = new_mox;
+            self.macro_origin_z = new_moz;
+        }
+        self.macro_bed_y.copy_from_slice(new_macro_bed);
+        for (i, &mw) in macro_water.iter().enumerate().take(mlen) {
+            let is_ocean = mw == 2;
+            self.macro_body_mask[i] = if is_ocean { 2 } else { 0 };
+            if is_ocean && self.macro_h[i] <= self.macro_bed_y[i] + 0.005 {
+                self.macro_h[i] = sea_level.max(self.macro_bed_y[i]);
+            } else if !is_ocean {
+                self.macro_h[i] = self.macro_bed_y[i];
+                self.macro_qx[i] = 0.0;
+                self.macro_qz[i] = 0.0;
+            }
+        }
+        if let Some(a) = self.ambient {
+            let ms = MACRO_SIZE as i32;
+            let half = (MACRO_STEP as f32) * 0.5;
+            for nx in 0..ms {
+                for nz in 0..ms {
+                    let ox = nx + mdx;
+                    let oz = nz + mdz;
+                    if ox >= 0 && ox < ms && oz >= 0 && oz < ms {
+                        continue;
+                    }
+                    let idx = Self::macro_idx((nx as u32) as usize, (nz as u32) as usize);
+                    if self.macro_body_mask[idx] == 2 {
+                        let p = Vec2::new(
+                            (self.macro_origin_x + nx * MACRO_STEP) as f32 + half,
+                            (self.macro_origin_z + nz * MACRO_STEP) as f32 + half,
+                        );
+                        self.macro_h[idx] = a.macro_h(p).max(self.macro_bed_y[idx]);
+                        let q = a.macro_flux(p, MACRO_STEP as f32);
+                        self.macro_qx[idx] = q.x;
+                        self.macro_qz[idx] = q.y;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn sample_macro_bilinear(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
+        if !self.initialized {
+            return fallback;
+        }
+        let step = MACRO_STEP as f32;
+        let fx = (world_x - self.macro_origin_x as f32 - step * 0.5) / step;
+        let fz = (world_z - self.macro_origin_z as f32 - step * 0.5) / step;
+        let ms = MACRO_SIZE as i32;
+        let x0 = (fx.floor() as i32).clamp(0, ms - 2);
+        let z0 = (fz.floor() as i32).clamp(0, ms - 2);
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+
+        let i00 = Self::macro_idx((x0 as u32) as usize, (z0 as u32) as usize);
+        let i10 = Self::macro_idx(((x0 + 1) as u32) as usize, (z0 as u32) as usize);
+        let i01 = Self::macro_idx((x0 as u32) as usize, ((z0 + 1) as u32) as usize);
+        let i11 = Self::macro_idx((x0 + 1) as usize, (z0 + 1) as usize);
+
+        let h00 = self.macro_h[i00].max(self.macro_bed_y[i00]);
+        let h10 = self.macro_h[i10].max(self.macro_bed_y[i10]);
+        let h01 = self.macro_h[i01].max(self.macro_bed_y[i01]);
+        let h11 = self.macro_h[i11].max(self.macro_bed_y[i11]);
+
+        let hx0 = h00 + (h10 - h00) * tx;
+        let hx1 = h01 + (h11 - h01) * tx;
+        hx0 + (hx1 - hx0) * tz
+    }
+
+    pub fn sample_coarse_bilinear(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
+        if !self.initialized {
+            return fallback;
+        }
+        let step = COARSE_STEP as f32;
+        let fx = (world_x - self.coarse_origin_x as f32 - step * 0.5) / step;
+        let fz = (world_z - self.coarse_origin_z as f32 - step * 0.5) / step;
+        let cs = COARSE_SIZE as i32;
+        let x0 = (fx.floor() as i32).clamp(0, cs - 2);
+        let z0 = (fz.floor() as i32).clamp(0, cs - 2);
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+
+        let i00 = Self::coarse_idx((x0 as u32) as usize, (z0 as u32) as usize);
+        let i10 = Self::coarse_idx(((x0 + 1) as u32) as usize, (z0 as u32) as usize);
+        let i01 = Self::coarse_idx((x0 as u32) as usize, ((z0 + 1) as u32) as usize);
+        let i11 = Self::coarse_idx((x0 + 1) as usize, (z0 + 1) as usize);
+
+        let h00 = self.coarse_h[i00].max(self.coarse_bed_y[i00]);
+        let h10 = self.coarse_h[i10].max(self.coarse_bed_y[i10]);
+        let h01 = self.coarse_h[i01].max(self.coarse_bed_y[i01]);
+        let h11 = self.coarse_h[i11].max(self.coarse_bed_y[i11]);
+
+        let hx0 = h00 + (h10 - h00) * tx;
+        let hx1 = h01 + (h11 - h01) * tx;
+        hx0 + (hx1 - hx0) * tz
+    }
+
+    #[inline]
+    pub fn fine_idx(&self, x: usize, z: usize) -> usize {
+        x * (self.size_z as usize) + z
+    }
+
+    #[inline]
+    pub fn coarse_idx(x: usize, z: usize) -> usize {
+        x * COARSE_SIZE + z
+    }
+
+    #[inline]
+    pub fn macro_idx(x: usize, z: usize) -> usize {
+        x * MACRO_SIZE + z
+    }
+
+    pub fn contains_fine(&self, world_x: i32, world_z: i32) -> bool {
+        let gx = world_x - self.origin_x;
+        let gz = world_z - self.origin_z;
+        gx >= 0 && gz >= 0 && gx < self.size_x as i32 && gz < self.size_z as i32
+    }
+
+    pub fn substep(
+        &mut self,
+        sub_dt: f32,
+        sea_level: f32,
+        weather: &WeatherSystem,
+        _sim_time: f32,
+    ) {
+        if !self.initialized {
+            self.h.fill(sea_level);
+            self.initialized = true;
+        }
+
+        let center_x = self.origin_x + (REGIONAL_SIZE as i32 / 2);
+        let center_z = self.origin_z + (REGIONAL_SIZE as i32 / 2);
+        let center_sample = weather.sample_regional_forcing(Vec2::new(center_x as f32, center_z as f32), sea_level);
+        let rain_level = center_sample.rain;
+        let thunder_level = center_sample.thunder;
+        let raw_wind = center_sample.wind_3d.xz();
+        let wind_dir = if raw_wind.length_squared() > 1e-4 {
+            raw_wind.normalize()
+        } else {
+            Vec2::new(weather.base_wind_angle.cos(), weather.base_wind_angle.sin())
+        };
+
+        // Storm surge raises mean sea level (including inverse-barometer low pressure lift);
+        // storm swell drives larger multi-frequency waves.
+        let pressure_surge = ((1013.25 - center_sample.pressure_hpa).max(0.0)) * 0.012;
+        let surge = rain_level * 0.14 + thunder_level * 0.35 + pressure_surge;
+        let swell_amp = 0.08 + rain_level * 0.35 + thunder_level * 0.85;
+        let chop_weight = 0.12 + thunder_level * 0.24;
+        let mean_sea = sea_level + surge;
+
+        let sx = self.size_x as u32;
+        let sz = self.size_z as u32;
+        let base_damping = 0.99997f32;
+        let perp = Vec2::new(wind_dir.y, -wind_dir.x);
+        // Spectral LOD wavebands matched to each tier's Nyquist limit, with dispersion
+        // omega = DEEP_WAVE_SPEED * |k| so analytical wave speed matches the PDE exactly.
+        let k_macro = wind_dir * 0.06;
+        let k1 = wind_dir * 0.22;
+        let k2 = perp * 0.14 + wind_dir * 0.30;
+        let k3 = -perp * 0.24 + wind_dir * 0.48;
+        if !self.phase_initialized {
+            self.phase_anchor = Vec2::new(center_x as f32, center_z as f32);
+            self.phase_initialized = true;
+        }
+        let tau = std::f32::consts::TAU;
+        self.phase_macro = (self.phase_macro + DEEP_WAVE_SPEED * k_macro.length() * sub_dt).rem_euclid(tau);
+        self.phase_1 = (self.phase_1 + DEEP_WAVE_SPEED * k1.length() * sub_dt).rem_euclid(tau);
+        self.phase_2 = (self.phase_2 + DEEP_WAVE_SPEED * k2.length() * sub_dt).rem_euclid(tau);
+        self.phase_3 = (self.phase_3 + DEEP_WAVE_SPEED * k3.length() * sub_dt).rem_euclid(tau);
+
+        // Single continuous world-space wave field shared by all three tiers. New / re-created /
+        // scrolled grid cells are seeded from it so flying around never "spawns" fresh waves.
+        let ambient = AmbientWave {
+            mean_sea,
+            swell_amp,
+            chop_weight,
+            k_macro,
+            k1,
+            k2,
+            k3,
+            phase_anchor: self.phase_anchor,
+            phase_macro: self.phase_macro,
+            phase_1: self.phase_1,
+            phase_2: self.phase_2,
+            phase_3: self.phase_3,
+        };
+        self.ambient = Some(ambient);
+        if !self.seeded {
+            self.seeded = true;
+            let mhalf = (MACRO_STEP as f32) * 0.5;
+            for x in 0..MACRO_SIZE as i32 {
+                for z in 0..MACRO_SIZE as i32 {
+                    let idx = Self::macro_idx((x as u32) as usize, (z as u32) as usize);
+                    if self.macro_body_mask[idx] == 2 {
+                        let p = Vec2::new(
+                            (self.macro_origin_x + x * MACRO_STEP) as f32 + mhalf,
+                            (self.macro_origin_z + z * MACRO_STEP) as f32 + mhalf,
+                        );
+                        self.macro_h[idx] = ambient.macro_h(p).max(self.macro_bed_y[idx]);
+                        let q = ambient.macro_flux(p, MACRO_STEP as f32);
+                        self.macro_qx[idx] = q.x;
+                        self.macro_qz[idx] = q.y;
+                    }
+                }
+            }
+            let chalf = (COARSE_STEP as f32) * 0.5;
+            for x in 0..COARSE_SIZE as i32 {
+                for z in 0..COARSE_SIZE as i32 {
+                    let idx = Self::coarse_idx((x as u32) as usize, (z as u32) as usize);
+                    if self.coarse_body_mask[idx] == 2 && self.coarse_bed_y[idx] < mean_sea {
+                        let p = Vec2::new(
+                            (self.coarse_origin_x + x * COARSE_STEP) as f32 + chalf,
+                            (self.coarse_origin_z + z * COARSE_STEP) as f32 + chalf,
+                        );
+                        self.coarse_h[idx] = ambient.mid_h(p).max(self.coarse_bed_y[idx]);
+                        let q = ambient.mid_flux(p, COARSE_STEP as f32);
+                        self.coarse_qx[idx] = q.x;
+                        self.coarse_qz[idx] = q.y;
+                    }
+                }
+            }
+            for x in 0..sx {
+                for z in 0..sz {
+                    let idx = self.fine_idx((x) as usize, (z) as usize);
+                    if self.cell_role[idx] == 3 && self.bed_y[idx] < mean_sea {
+                        let p = Vec2::new(
+                            (self.origin_x + x as i32) as f32,
+                            (self.origin_z + z as i32) as f32,
+                        );
+                        self.h[idx] = ambient.fine_h(p).max(self.bed_y[idx]);
+                        let q = ambient.fine_flux(p, 1.0);
+                        self.qx[idx] = q.x;
+                        self.qz[idx] = q.y;
+                    }
+                }
+            }
+        }
+
+        // 0A. Step 64x64 Tier-0 map-scale macro ocean (16x16m cells = 1024x1024 blocks / 64x64 chunks)
+        let ms = MACRO_SIZE as u32;
+        let macro_c2 = DEEP_C2 / ((MACRO_STEP * MACRO_STEP) as f32);
+        for x in 0..(ms - 1) {
+            for z in 0..(ms - 1) {
+                let idx = Self::macro_idx((x) as usize, (z) as usize);
+                let idx_px = Self::macro_idx((x + 1) as usize, (z) as usize);
+                let idx_pz = Self::macro_idx((x) as usize, (z + 1) as usize);
+
+                if self.macro_body_mask[idx] == 0 || self.macro_body_mask[idx_px] == 0 {
+                    self.macro_qx[idx] = 0.0;
+                } else {
+                    let dh_dx = self.macro_h[idx_px] - self.macro_h[idx];
+                    self.macro_qx[idx] =
+                        (self.macro_qx[idx] - sub_dt * macro_c2 * dh_dx) * base_damping;
+                }
+
+                if self.macro_body_mask[idx] == 0 || self.macro_body_mask[idx_pz] == 0 {
+                    self.macro_qz[idx] = 0.0;
+                } else {
+                    let dh_dz = self.macro_h[idx_pz] - self.macro_h[idx];
+                    self.macro_qz[idx] =
+                        (self.macro_qz[idx] - sub_dt * macro_c2 * dh_dz) * base_damping;
+                }
+            }
+        }
+
+        let half_mstep = (MACRO_STEP as f32) * 0.5;
+        for x in 0..ms {
+            for z in 0..ms {
+                let idx = Self::macro_idx((x) as usize, (z) as usize);
+                let edge_dist = x.min(ms - 1 - x).min(z).min(ms - 1 - z);
+                let wx = (self.macro_origin_x + x as i32 * MACRO_STEP) as f32 + half_mstep;
+                let wz = (self.macro_origin_z + z as i32 * MACRO_STEP) as f32 + half_mstep;
+                let p = Vec2::new(wx, wz);
+
+                if self.macro_body_mask[idx] == 0 {
+                    self.macro_h[idx] = self.macro_bed_y[idx];
+                    self.macro_qx[idx] = 0.0;
+                    self.macro_qz[idx] = 0.0;
+                } else if edge_dist <= 1 {
+                    let cell_w = weather.sample_regional_forcing(p, sea_level);
+                    let cell_surge = ((1013.25 - cell_w.pressure_hpa).max(0.0)) * 0.012
+                        + (cell_w.rain - rain_level) * 0.12
+                        + (cell_w.thunder - thunder_level) * 0.30;
+                    let target = ambient.macro_h(p) + cell_surge;
+                    let target_q = ambient.macro_flux(p, MACRO_STEP as f32);
+                    self.macro_h[idx] = target.max(self.macro_bed_y[idx]);
+                    self.macro_qx[idx] = target_q.x;
+                    self.macro_qz[idx] = target_q.y;
+                } else {
+                    let idx_mx = Self::macro_idx((x - 1) as usize, (z) as usize);
+                    let idx_mz = Self::macro_idx((x) as usize, (z - 1) as usize);
+                    let div_q = (self.macro_qx[idx] - self.macro_qx[idx_mx])
+                        + (self.macro_qz[idx] - self.macro_qz[idx_mz]);
+                    let mut h_new = self.macro_h[idx] - sub_dt * div_q;
+                    if self.macro_body_mask[idx] == 2 {
+                        let cell_w = weather.sample_regional_forcing(p, sea_level);
+                        let cell_surge = ((1013.25 - cell_w.pressure_hpa).max(0.0)) * 0.012
+                            + (cell_w.rain - rain_level) * 0.12
+                            + (cell_w.thunder - thunder_level) * 0.30;
+                        let local_amp_scale = ((0.08 + cell_w.rain * 0.35 + cell_w.thunder * 0.85)
+                            / swell_amp.max(0.08))
+                        .clamp(0.4, 2.2);
+                        let target = mean_sea
+                            + ambient.macro_offset(p) * local_amp_scale
+                            + cell_surge;
+                        let target_q = ambient.macro_flux(p, MACRO_STEP as f32) * local_amp_scale;
+                        let rate = if edge_dist <= 4 {
+                            (0.16 * (5 - edge_dist) as f32 * sub_dt * 8.0).min(0.55)
+                        } else {
+                            (0.35 * sub_dt).min(0.12)
+                        };
+                        h_new += (target - h_new) * rate;
+                        self.macro_qx[idx] += (target_q.x - self.macro_qx[idx]) * rate;
+                        self.macro_qz[idx] += (target_q.y - self.macro_qz[idx]) * rate;
+                    }
+                    let bed = self.macro_bed_y[idx];
+                    let cap = (mean_sea + 3.2).max(bed);
+                    self.macro_h[idx] = h_new.max(bed).min(cap);
+                }
+            }
+        }
+
+        // 0B. Step 64x64 Tier-1 mid-range coastal grid (4x4m cells = 256x256 blocks / 16x16 chunks),
+        // nested directly into the 1024x1024 macro ocean at its outer boundary.
+        let cs = COARSE_SIZE as u32;
+        let coarse_inv_dx2 = 1.0 / ((COARSE_STEP * COARSE_STEP) as f32);
+        for x in 0..(cs - 1) {
+            for z in 0..(cs - 1) {
+                let idx = Self::coarse_idx((x) as usize, (z) as usize);
+                let idx_px = Self::coarse_idx((x + 1) as usize, (z) as usize);
+                let idx_pz = Self::coarse_idx((x) as usize, (z + 1) as usize);
+
+                if self.coarse_body_mask[idx] == 0 || self.coarse_body_mask[idx_px] == 0 {
+                    self.coarse_qx[idx] = 0.0;
+                } else {
+                    let bar_x = self.coarse_bed_y[idx].max(self.coarse_bed_y[idx_px]);
+                    let depth_x = (self.coarse_h[idx].max(self.coarse_h[idx_px]) - bar_x).max(0.0);
+                    if depth_x <= 0.01 {
+                        self.coarse_qx[idx] = 0.0;
+                    } else {
+                        let dh_dx = self.coarse_h[idx_px] - self.coarse_h[idx];
+                        let c2_phys = 4.0 + (DEEP_C2 - 4.0) * ((depth_x - 0.05) / 3.95).clamp(0.0, 1.0);
+                        let coarse_c2 = c2_phys * coarse_inv_dx2;
+                        let damp = if depth_x < 1.5 { 0.990 + 0.010 * (depth_x / (depth_x + 0.45)).clamp(0.0, 1.0) } else { 1.0 };
+                        self.coarse_qx[idx] = (self.coarse_qx[idx] - sub_dt * coarse_c2 * dh_dx)
+                            * base_damping
+                            * damp;
+                    }
+                }
+
+                if self.coarse_body_mask[idx] == 0 || self.coarse_body_mask[idx_pz] == 0 {
+                    self.coarse_qz[idx] = 0.0;
+                } else {
+                    let bar_z = self.coarse_bed_y[idx].max(self.coarse_bed_y[idx_pz]);
+                    let depth_z = (self.coarse_h[idx].max(self.coarse_h[idx_pz]) - bar_z).max(0.0);
+                    if depth_z <= 0.01 {
+                        self.coarse_qz[idx] = 0.0;
+                    } else {
+                        let dh_dz = self.coarse_h[idx_pz] - self.coarse_h[idx];
+                        let c2_phys = 4.0 + (DEEP_C2 - 4.0) * ((depth_z - 0.05) / 3.95).clamp(0.0, 1.0);
+                        let coarse_c2 = c2_phys * coarse_inv_dx2;
+                        let damp = if depth_z < 1.5 { 0.990 + 0.010 * (depth_z / (depth_z + 0.45)).clamp(0.0, 1.0) } else { 1.0 };
+                        self.coarse_qz[idx] = (self.coarse_qz[idx] - sub_dt * coarse_c2 * dh_dz)
+                            * base_damping
+                            * damp;
+                    }
+                }
+            }
+        }
+
+        let half_step = (COARSE_STEP as f32) * 0.5;
+        for x in 0..cs {
+            for z in 0..cs {
+                let idx = Self::coarse_idx((x) as usize, (z) as usize);
+                let edge_dist = x.min(cs - 1 - x).min(z).min(cs - 1 - z);
+                let wx = (self.coarse_origin_x + x as i32 * COARSE_STEP) as f32 + half_step;
+                let wz = (self.coarse_origin_z + z as i32 * COARSE_STEP) as f32 + half_step;
+                let p = Vec2::new(wx, wz);
+
+                if self.coarse_body_mask[idx] == 0 {
+                    self.coarse_h[idx] = self.coarse_bed_y[idx];
+                    self.coarse_qx[idx] = 0.0;
+                    self.coarse_qz[idx] = 0.0;
+                } else if edge_dist <= 1 {
+                    if self.coarse_body_mask[idx] == 2 && self.coarse_bed_y[idx] < mean_sea {
+                        let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
+                        let mid_wave = ambient.mid_offset(p);
+                        let target_q = ambient.mid_flux(p, COARSE_STEP as f32);
+                        self.coarse_h[idx] = (macro_h + mid_wave).max(self.coarse_bed_y[idx]);
+                        self.coarse_qx[idx] = target_q.x;
+                        self.coarse_qz[idx] = target_q.y;
+                    } else {
+                        let cbase = self.coarse_base_surface_y[idx];
+                        self.coarse_h[idx] = cbase.max(self.coarse_bed_y[idx]);
+                        self.coarse_qx[idx] = 0.0;
+                        self.coarse_qz[idx] = 0.0;
+                    }
+                } else {
+                    let idx_mx = Self::coarse_idx((x - 1) as usize, (z) as usize);
+                    let idx_mz = Self::coarse_idx((x) as usize, (z - 1) as usize);
+                    let div_q = (self.coarse_qx[idx] - self.coarse_qx[idx_mx])
+                        + (self.coarse_qz[idx] - self.coarse_qz[idx_mz]);
+                    let mut h_new = self.coarse_h[idx] - sub_dt * div_q;
+                    if edge_dist <= 4
+                        && self.coarse_body_mask[idx] == 2
+                        && self.coarse_bed_y[idx] < mean_sea
+                    {
+                        let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
+                        let mid_wave = ambient.mid_offset(p);
+                        let target_q = ambient.mid_flux(p, COARSE_STEP as f32);
+                        let sponge = 0.16 * (5 - edge_dist) as f32;
+                        let rate = (sponge * sub_dt * 8.0).min(0.55);
+                        h_new += ((macro_h + mid_wave) - h_new) * rate;
+                        self.coarse_qx[idx] += (target_q.x - self.coarse_qx[idx]) * rate;
+                        self.coarse_qz[idx] += (target_q.y - self.coarse_qz[idx]) * rate;
+                    } else if self.coarse_body_mask[idx] == 2
+                        && self.coarse_bed_y[idx] < mean_sea - 2.0
+                    {
+                        // Deep mid-tier gently maintains the ~28m & ~19m rolling wave trains
+                        // with coupled (h, q) while shallow shelves (< 2m) stay purely PDE-driven.
+                        let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
+                        let mid_wave = ambient.mid_offset(p);
+                        let target_q = ambient.mid_flux(p, COARSE_STEP as f32);
+                        let rate = (0.35 * sub_dt).min(0.12);
+                        h_new += ((macro_h + mid_wave) - h_new) * rate;
+                        self.coarse_qx[idx] += (target_q.x - self.coarse_qx[idx]) * rate;
+                        self.coarse_qz[idx] += (target_q.y - self.coarse_qz[idx]) * rate;
+                    } else if self.coarse_body_mask[idx] == 1 {
+                        // Enclosed lakes/rivers in coarse tier: restore toward own base_surface_y, zero surge
+                        let cbase = self.coarse_base_surface_y[idx];
+                        h_new += (cbase - h_new) * (0.45 * sub_dt).min(0.15);
+                    }
+                    let bed = self.coarse_bed_y[idx];
+                    let cap_base = if self.coarse_body_mask[idx] == 2 {
+                        mean_sea
+                    } else {
+                        self.coarse_base_surface_y[idx]
+                    };
+                    let cap = (cap_base + 3.2).max(bed);
+                    self.coarse_h[idx] = h_new.max(bed).min(cap);
+                }
+            }
+        }
+
+        // 1. Update fine 96x96 horizontal fluxes with depth-dependent shoaling wave speed + wet-upwind check
+        for x in 0..(sx - 1) {
+            for z in 0..(sz - 1) {
+                let idx = self.fine_idx((x) as usize, (z) as usize);
+                let idx_px = self.fine_idx((x + 1) as usize, (z) as usize);
+                let idx_pz = self.fine_idx((x) as usize, (z + 1) as usize);
+
+                // X flux: zero-flux wall at role == 0; depth-clamped outflow on wet/dry shore transitions
+                if self.cell_role[idx] == 0 || self.cell_role[idx_px] == 0 {
+                    self.qx[idx] = 0.0;
+                } else {
+                    let bar_x = self.bed_y[idx].max(self.bed_y[idx_px]);
+                    let top_x = self.h[idx].max(self.h[idx_px]);
+                    let depth_x = (top_x - bar_x).max(0.0);
+                    let wet_a_x = self.h[idx] > self.bed_y[idx] + 0.002;
+                    let wet_b_x = self.h[idx_px] > self.bed_y[idx_px] + 0.002;
+                    if depth_x <= 0.004 || (!wet_a_x && !wet_b_x) {
+                        self.qx[idx] = 0.0;
+                    } else {
+                        let dh_dx = self.h[idx_px] - self.h[idx];
+                        let upwind_wet = if dh_dx < 0.0 { wet_a_x } else { wet_b_x };
+                        if !upwind_wet {
+                            self.qx[idx] = 0.0;
+                        } else {
+                            let c2 = 4.0 + (DEEP_C2 - 4.0) * ((depth_x - 0.05) / 3.95).clamp(0.0, 1.0);
+                            // Calibrated for 80 substeps/sec: gentle shelf friction so waves roll
+                            // across shallow sandbars and lap onto the beach instead of dying at the shelf edge.
+                            let shoal_damp =
+                                if depth_x < 1.5 { 0.990 + 0.010 * (depth_x / (depth_x + 0.45)).clamp(0.0, 1.0) } else { 1.0 };
+                            let mut q =
+                                (self.qx[idx] - sub_dt * c2 * dh_dx) * base_damping * shoal_damp;
+                            let avail = if q >= 0.0 {
+                                (self.h[idx] - self.bed_y[idx]).max(0.0)
+                            } else {
+                                (self.h[idx_px] - self.bed_y[idx_px]).max(0.0)
+                            };
+                            let max_q = (0.40 * avail) / sub_dt.max(1e-4);
+                            q = q.clamp(-max_q, max_q);
+                            self.qx[idx] = q;
+                        }
+                    }
+                }
+
+                // Z flux
+                if self.cell_role[idx] == 0 || self.cell_role[idx_pz] == 0 {
+                    self.qz[idx] = 0.0;
+                } else {
+                    let bar_z = self.bed_y[idx].max(self.bed_y[idx_pz]);
+                    let top_z = self.h[idx].max(self.h[idx_pz]);
+                    let depth_z = (top_z - bar_z).max(0.0);
+                    let wet_a_z = self.h[idx] > self.bed_y[idx] + 0.002;
+                    let wet_b_z = self.h[idx_pz] > self.bed_y[idx_pz] + 0.002;
+                    if depth_z <= 0.004 || (!wet_a_z && !wet_b_z) {
+                        self.qz[idx] = 0.0;
+                    } else {
+                        let dh_dz = self.h[idx_pz] - self.h[idx];
+                        let upwind_wet = if dh_dz < 0.0 { wet_a_z } else { wet_b_z };
+                        if !upwind_wet {
+                            self.qz[idx] = 0.0;
+                        } else {
+                            let c2 = 4.0 + (DEEP_C2 - 4.0) * ((depth_z - 0.05) / 3.95).clamp(0.0, 1.0);
+                            let shoal_damp =
+                                if depth_z < 1.5 { 0.990 + 0.010 * (depth_z / (depth_z + 0.45)).clamp(0.0, 1.0) } else { 1.0 };
+                            let mut q =
+                                (self.qz[idx] - sub_dt * c2 * dh_dz) * base_damping * shoal_damp;
+                            let avail = if q >= 0.0 {
+                                (self.h[idx] - self.bed_y[idx]).max(0.0)
+                            } else {
+                                (self.h[idx_pz] - self.bed_y[idx_pz]).max(0.0)
+                            };
+                            let max_q = (0.40 * avail) / sub_dt.max(1e-4);
+                            q = q.clamp(-max_q, max_q);
+                            self.qz[idx] = q;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Continuity update on fine 96x96 grid, nested directly into macro ocean height at its border
+        for x in 0..sx {
+            for z in 0..sz {
+                let idx = self.fine_idx((x) as usize, (z) as usize);
+                let edge_dist = x.min(sx - 1 - x).min(z).min(sz - 1 - z);
+
+                let wx = (self.origin_x + x as i32) as f32;
+                let wz = (self.origin_z + z as i32) as f32;
+                let p = Vec2::new(wx, wz);
+
+                let role = self.cell_role[idx];
+                let base_y = self.base_surface_y[idx];
+                let local_mean = base_y + surge;
+
+                if role == 0 {
+                    self.h[idx] = self.bed_y[idx];
+                    self.qx[idx] = 0.0;
+                    self.qz[idx] = 0.0;
+                } else if edge_dist <= 1 {
+                    if role == 3 && self.bed_y[idx] < local_mean {
+                        let macro_h = self.sample_coarse_bilinear(wx, wz, local_mean) + ambient.chop_offset(p);
+                        let target_q = ambient.fine_flux(p, 1.0);
+                        self.h[idx] = macro_h.max(self.bed_y[idx]);
+                        self.qx[idx] = target_q.x;
+                        self.qz[idx] = target_q.y;
+                    } else if role == 2 || role == 4 {
+                        self.h[idx] = base_y.max(self.bed_y[idx]);
+                        self.qx[idx] = 0.0;
+                        self.qz[idx] = 0.0;
+                    } else {
+                        self.h[idx] = self.bed_y[idx];
+                        self.qx[idx] = 0.0;
+                        self.qz[idx] = 0.0;
+                    }
+                } else {
+                    let idx_mx = self.fine_idx((x - 1) as usize, (z) as usize);
+                    let idx_mz = self.fine_idx((x) as usize, (z - 1) as usize);
+                    let div_q = (self.qx[idx] - self.qx[idx_mx]) + (self.qz[idx] - self.qz[idx_mz]);
+                    let mut h_new = self.h[idx] - sub_dt * div_q;
+
+                    // One-way macro->fine nesting: the outer 5-cell sponge of the fine grid
+                    // relaxes (h, q) smoothly to the coarse ocean + fine chop so incoming swells
+                    // enter cleanly and outgoing waves don't reflect off the boundary.
+                    if edge_dist <= 5 && role == 3 && self.bed_y[idx] < local_mean {
+                        let macro_h = self.sample_coarse_bilinear(wx, wz, local_mean) + ambient.chop_offset(p);
+                        let target_q = ambient.fine_flux(p, 1.0);
+                        let sponge = 0.16 * (6 - edge_dist) as f32;
+                        let rate = (sponge * sub_dt * 8.0).min(0.55);
+                        h_new += (macro_h - h_new) * rate;
+                        self.qx[idx] += (target_q.x - self.qx[idx]) * rate;
+                        self.qz[idx] += (target_q.y - self.qz[idx]) * rate;
+                    } else if role == 3 && self.bed_y[idx] < base_y - 2.0 {
+                        // Deep open ocean gently couples (h, q) far from land; within 4..14 blocks
+                        // of islands/breakwaters/shores it stays PDE-driven for real wave shadows.
+                        let harbor_w = ((self.land_dist[idx] as f32 - 4.0) / 10.0).clamp(0.0, 1.0);
+                        if harbor_w > 0.001 {
+                            let depth_w = ((base_y - self.bed_y[idx]) - 2.0).max(0.0);
+                            let w = (depth_w / 2.5).clamp(0.0, 1.0) * harbor_w;
+                            let target = ambient.fine_h(p);
+                            let target_q = ambient.fine_flux(p, 1.0);
+                            let rate = (w * 0.65 * sub_dt).min(0.12);
+                            h_new += (target - h_new) * rate;
+                            self.qx[idx] += (target_q.x - self.qx[idx]) * rate;
+                            self.qz[idx] += (target_q.y - self.qz[idx]) * rate;
+                        }
+                    } else if role == 2 && self.bed_y[idx] < base_y - 0.5 {
+                        // Enclosed pond/lake: fetch-scaled wind ripples, zero storm surge
+                        let rp = p - self.phase_anchor;
+                        let target = swell_target_phased(
+                            rp,
+                            base_y,
+                            swell_amp * self.lake_fetch[idx],
+                            chop_weight,
+                            k1 * 1.6,
+                            k2 * 1.6,
+                            k3 * 1.6,
+                            self.phase_1,
+                            self.phase_2,
+                            self.phase_3,
+                        );
+                        h_new += (target - h_new) * (0.30 * sub_dt).min(0.10);
+                    } else if role == 4 {
+                        // River: ripples advected along downstream flow; absorbs ocean swells at estuary
+                        let rp = p - self.phase_anchor;
+                        let flow = Vec2::new(self.river_flow_x[idx], self.river_flow_z[idx]);
+                        let k_river = if flow.length_squared() > 0.1 { flow * 0.65 } else { k1 * 2.2 };
+                        let ripple_amp = 0.02 + rain_level * 0.03 + thunder_level * 0.03;
+                        let target = base_y + ripple_amp * (k_river.dot(rp) - self.phase_1 * 1.5).sin();
+                        h_new += (target - h_new) * (0.60 * sub_dt).min(0.18);
+                    }
+
+                    // Shallow-water wave breaking dissipation: steep crests in shallow water
+                    // break instead of bouncing back out to sea as choppy standing waves.
+                    let bed = self.bed_y[idx];
+                    let depth = (h_new - bed).max(0.0);
+                    if role == 3 && depth > 0.05 && depth < 1.8 {
+                        let crest = (h_new - local_mean).max(0.0);
+                        let break_limit = 0.55 * depth;
+                        if crest > break_limit {
+                            h_new -= (crest - break_limit) * (1.8 * sub_dt).min(0.25);
+                        }
+                    }
+
+                    // Gentle evaporation/infiltration on ultra-thin overland films after storm passes
+                    let final_depth = (h_new - bed).max(0.0);
+                    if role == 1 && final_depth > 0.0 && final_depth < 0.05 && rain_level < 0.2 {
+                        h_new -= (0.03 * sub_dt).min(final_depth);
+                    }
+                    let cap = (local_mean + 3.2).max(bed);
+                    self.h[idx] = h_new.max(bed).min(cap);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn mid_wave_offset_phased(
+    rp: Vec2,
+    amp: f32,
+    k1: Vec2,
+    k2: Vec2,
+    phase_1: f32,
+    phase_2: f32,
+) -> f32 {
+    let w1 = (k1.dot(rp) - phase_1).sin();
+    let w2 = (k2.dot(rp) - phase_2).sin();
+    let raw = 0.68 * w1 + 0.32 * w2;
+    let norm = (0.5 + 0.5 * raw).clamp(0.0, 1.0);
+    amp * (norm.powf(1.45) * 2.0 - 0.88)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn swell_target_phased(
+    rp: Vec2,
+    mean_sea: f32,
+    swell_amp: f32,
+    chop_weight: f32,
+    k1: Vec2,
+    k2: Vec2,
+    k3: Vec2,
+    phase_1: f32,
+    phase_2: f32,
+    phase_3: f32,
+) -> f32 {
+    let w1 = (k1.dot(rp) - phase_1).sin();
+    let w2 = (k2.dot(rp) - phase_2).sin();
+    let w3 = (k3.dot(rp) - phase_3).sin();
+    let raw = 0.62 * w1 + (0.38 - chop_weight) * w2 + chop_weight * w3;
+    // Gerstner-style crest sharpening: steeper wave crests, flatter troughs
+    let norm = (0.5 + 0.5 * raw).clamp(0.0, 1.0);
+    let skewed = norm.powf(1.45) * 2.0 - 0.88;
+    mean_sea + swell_amp * skewed
+}
+
+/// Manages one or more regional wave grids, merging nearby players/vessels into
+/// connected cluster blobs (with hysteresis) so overlapping regions are never double-simmed.
+pub struct RegionalWaterManager {
+    pub clusters: Vec<RegionalWaveGrid>,
+    pub cluster_centers: Vec<(i32, i32)>,
+}
+
+impl Default for RegionalWaterManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegionalWaterManager {
+    pub fn new() -> Self {
+        Self {
+            clusters: vec![RegionalWaveGrid::new()],
+            cluster_centers: vec![(0, 0)],
+        }
+    }
+
+    pub fn primary_mut(&mut self) -> &mut RegionalWaveGrid {
+        if self.clusters.is_empty() {
+            self.clusters.push(RegionalWaveGrid::new());
+            self.cluster_centers.push((0, 0));
+        }
+        &mut self.clusters[0]
+    }
+
+    /// Groups world anchors (players/vessels) into connected blobs:
+    /// merges anchors within 96 blocks, splits only once > 120 blocks apart.
+    pub fn sync_clusters(&mut self, anchors: &[(i32, i32)]) -> usize {
+        if anchors.is_empty() {
+            return self.clusters.len();
+        }
+        let n = anchors.len();
+        let mut visited = vec![false; n];
+        let mut groups: Vec<(i32, i32)> = Vec::new();
+        let merge_sq: i64 = 96 * 96;
+        let split_sq: i64 = 120 * 120;
+
+        for i in 0..n {
+            if visited[i] {
+                continue;
+            }
+            visited[i] = true;
+            let mut queue = vec![i];
+            let mut sum_x: i64 = 0;
+            let mut sum_z: i64 = 0;
+            let mut count: i64 = 0;
+            let mut head = 0;
+            while head < queue.len() {
+                let u = queue[head];
+                head += 1;
+                sum_x += anchors[u].0 as i64;
+                sum_z += anchors[u].1 as i64;
+                count += 1;
+
+                // Hysteresis: if both anchors currently share a cluster, keep merged up to split_sq
+                let u_cluster = self.find_cluster_for(anchors[u].0, anchors[u].1);
+                for v in 0..n {
+                    if visited[v] {
+                        continue;
+                    }
+                    let dx = (anchors[u].0 - anchors[v].0) as i64;
+                    let dz = (anchors[u].1 - anchors[v].1) as i64;
+                    let d2 = dx * dx + dz * dz;
+                    let thresh = if u_cluster.is_some()
+                        && u_cluster == self.find_cluster_for(anchors[v].0, anchors[v].1)
+                    {
+                        split_sq
+                    } else {
+                        merge_sq
+                    };
+                    if d2 <= thresh {
+                        visited[v] = true;
+                        queue.push(v);
+                    }
+                }
+            }
+            groups.push(((sum_x / count) as i32, (sum_z / count) as i32));
+        }
+
+        // Preserve existing initialized grids closest to each new group centroid
+        let mut next_clusters = Vec::with_capacity(groups.len());
+        let mut old_grids = std::mem::take(&mut self.clusters);
+        for &(gx, gz) in &groups {
+            let mut best_idx = None;
+            let mut best_d2 = i64::MAX;
+            for (idx, grid) in old_grids.iter().enumerate() {
+                let cx = grid.origin_x + (REGIONAL_SIZE as i32 / 2);
+                let cz = grid.origin_z + (REGIONAL_SIZE as i32 / 2);
+                let dx = (cx - gx) as i64;
+                let dz = (cz - gz) as i64;
+                let d2 = dx * dx + dz * dz;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = Some(idx);
+                }
+            }
+            let grid = if let Some(idx) = best_idx {
+                if best_d2 <= (160 * 160) {
+                    old_grids.swap_remove(idx)
+                } else {
+                    RegionalWaveGrid::new()
+                }
+            } else {
+                RegionalWaveGrid::new()
+            };
+            next_clusters.push(grid);
+        }
+
+        self.clusters = next_clusters;
+        self.cluster_centers = groups;
+        self.clusters.len()
+    }
+
+    pub fn find_cluster_for(&self, world_x: i32, world_z: i32) -> Option<usize> {
+        let mut best_idx = None;
+        let mut best_d2 = i64::MAX;
+        for (idx, grid) in self.clusters.iter().enumerate() {
+            if grid.contains_fine(world_x, world_z) {
+                return Some(idx);
+            }
+            let cx = grid.origin_x + (REGIONAL_SIZE as i32 / 2);
+            let cz = grid.origin_z + (REGIONAL_SIZE as i32 / 2);
+            let dx = (cx - world_x) as i64;
+            let dz = (cz - world_z) as i64;
+            let d2 = dx * dx + dz * dz;
+            if d2 <= (128 * 128) && d2 < best_d2 {
+                best_d2 = d2;
+                best_idx = Some(idx);
+            }
+        }
+        best_idx
+    }
+
+    pub fn sample_height(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
+        let ix = world_x.floor() as i32;
+        let iz = world_z.floor() as i32;
+        for grid in &self.clusters {
+            if grid.contains_fine(ix, iz) {
+                return grid.sample_height(world_x, world_z, fallback);
+            }
+        }
+        for grid in &self.clusters {
+            let h = grid.sample_height(world_x, world_z, f32::NAN);
+            if h.is_finite() {
+                return h;
+            }
+        }
+        fallback
+    }
+
+    pub fn sample_wet_height(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
+        let ix = world_x.floor() as i32;
+        let iz = world_z.floor() as i32;
+        for grid in &self.clusters {
+            if grid.contains_fine(ix, iz) {
+                return grid.sample_wet_height(world_x, world_z, fallback);
+            }
+        }
+        for grid in &self.clusters {
+            let h = grid.sample_wet_height(world_x, world_z, f32::NAN);
+            if h.is_finite() {
+                return h;
+            }
+        }
+        fallback
+    }
+
+    pub fn sample_bed_y(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
+        let ix = world_x.floor() as i32;
+        let iz = world_z.floor() as i32;
+        for grid in &self.clusters {
+            if grid.contains_fine(ix, iz) {
+                let gx = (ix - grid.origin_x) as usize;
+                let gz = (iz - grid.origin_z) as usize;
+                return grid.bed_y[grid.fine_idx(gx, gz)];
+            }
+        }
+        fallback
+    }
+
+    /// Returns true if `(world_x, world_z)` is over open ocean on the Macro grid
+    /// (or outside any scanned cluster, defaulting to open ocean).
+    pub fn is_open_ocean(&self, world_x: f32, world_z: f32) -> bool {
+        let ix = world_x.floor() as i32;
+        let iz = world_z.floor() as i32;
+        for grid in &self.clusters {
+            let mx = (ix - grid.macro_origin_x).div_euclid(MACRO_STEP);
+            let mz = (iz - grid.macro_origin_z).div_euclid(MACRO_STEP);
+            if mx >= 0 && mz >= 0 && (mx as usize) < MACRO_SIZE && (mz as usize) < MACRO_SIZE {
+                let idx = RegionalWaveGrid::macro_idx(mx as usize, mz as usize);
+                return grid.macro_body_mask[idx] == 2;
+            }
+        }
+        true
+    }
+
+    pub fn substep(
+        &mut self,
+        sub_dt: f32,
+        sea_level: f32,
+        weather: &WeatherSystem,
+        sim_time: f32,
+    ) {
+        for grid in &mut self.clusters {
+            grid.substep(sub_dt, sea_level, weather, sim_time);
+        }
+    }
+
+    pub fn modify_water(&mut self, world_x: f32, world_z: f32, delta_volume: f32) -> f32 {
+        let ix = world_x.floor() as i32;
+        let iz = world_z.floor() as i32;
+        for grid in &mut self.clusters {
+            if grid.contains_fine(ix, iz) {
+                return grid.modify_water(world_x, world_z, delta_volume);
+            }
+        }
+        0.0
+    }
+}

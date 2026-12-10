@@ -1,0 +1,486 @@
+package com.mcphy.network;
+
+import com.mcphy.McPhyMod;
+import com.mcphy.entity.PhysicsVesselEntity;
+import com.mcphy.sim.PhysicsWorldManager;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+import net.minecraft.world.entity.Entity;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public final class ModPayloads {
+	private ModPayloads() {
+	}
+
+	public record VoxelEntry(short lx, short ly, short lz, int blockStateId, int flags) {
+	}
+
+	public record VesselSyncPayload(
+		int entityId,
+		long bodyId,
+		double x, double y, double z,
+		float qx, float qy, float qz, float qw,
+		float vx, float vy, float vz,
+		float wx, float wy, float wz,
+		float comX, float comY, float comZ,
+		int hfOriginX, int hfOriginZ, int hfSizeX, int hfSizeZ,
+		float[] heightfield,
+		float floodFraction,
+		float interiorWaterY,
+		float seaLevel,
+		boolean isWreck,
+		List<VoxelEntry> voxels
+	) implements CustomPacketPayload {
+		public static final Type<VesselSyncPayload> TYPE = new Type<>(McPhyMod.id("vessel_sync"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, VesselSyncPayload> CODEC =
+			StreamCodec.of(VesselSyncPayload::write, VesselSyncPayload::read);
+
+		private static void write(RegistryFriendlyByteBuf buf, VesselSyncPayload p) {
+			buf.writeVarInt(p.entityId);
+			buf.writeVarLong(p.bodyId);
+			buf.writeDouble(p.x);
+			buf.writeDouble(p.y);
+			buf.writeDouble(p.z);
+			buf.writeFloat(p.qx);
+			buf.writeFloat(p.qy);
+			buf.writeFloat(p.qz);
+			buf.writeFloat(p.qw);
+			buf.writeFloat(p.vx);
+			buf.writeFloat(p.vy);
+			buf.writeFloat(p.vz);
+			buf.writeFloat(p.wx);
+			buf.writeFloat(p.wy);
+			buf.writeFloat(p.wz);
+			buf.writeFloat(p.comX);
+			buf.writeFloat(p.comY);
+			buf.writeFloat(p.comZ);
+			buf.writeInt(p.hfOriginX);
+			buf.writeInt(p.hfOriginZ);
+			buf.writeVarInt(p.hfSizeX);
+			buf.writeVarInt(p.hfSizeZ);
+			buf.writeVarInt(p.heightfield.length);
+			for (float h : p.heightfield) {
+				buf.writeFloat(h);
+			}
+			buf.writeFloat(p.floodFraction);
+			buf.writeFloat(p.interiorWaterY);
+			buf.writeFloat(p.seaLevel);
+			buf.writeBoolean(p.isWreck);
+			buf.writeVarInt(p.voxels.size());
+			for (VoxelEntry v : p.voxels) {
+				buf.writeShort(v.lx);
+				buf.writeShort(v.ly);
+				buf.writeShort(v.lz);
+				buf.writeVarInt(v.blockStateId);
+				buf.writeVarInt(v.flags);
+			}
+		}
+
+		private static VesselSyncPayload read(RegistryFriendlyByteBuf buf) {
+			int entityId = buf.readVarInt();
+			long bodyId = buf.readVarLong();
+			double x = buf.readDouble();
+			double y = buf.readDouble();
+			double z = buf.readDouble();
+			float qx = buf.readFloat();
+			float qy = buf.readFloat();
+			float qz = buf.readFloat();
+			float qw = buf.readFloat();
+			float vx = buf.readFloat();
+			float vy = buf.readFloat();
+			float vz = buf.readFloat();
+			float wx = buf.readFloat();
+			float wy = buf.readFloat();
+			float wz = buf.readFloat();
+			float comX = buf.readFloat();
+			float comY = buf.readFloat();
+			float comZ = buf.readFloat();
+			int hfOriginX = buf.readInt();
+			int hfOriginZ = buf.readInt();
+			int hfSizeX = buf.readVarInt();
+			int hfSizeZ = buf.readVarInt();
+			int hfLen = buf.readVarInt();
+			float[] hf = new float[hfLen];
+			for (int i = 0; i < hfLen; i++) {
+				hf[i] = buf.readFloat();
+			}
+			float floodFraction = buf.readFloat();
+			float interiorWaterY = buf.readFloat();
+			float seaLevel = buf.readFloat();
+			boolean isWreck = buf.readBoolean();
+			int voxelCount = buf.readVarInt();
+			List<VoxelEntry> voxels = new ArrayList<>(voxelCount);
+			for (int i = 0; i < voxelCount; i++) {
+				voxels.add(new VoxelEntry(
+					buf.readShort(),
+					buf.readShort(),
+					buf.readShort(),
+					buf.readVarInt(),
+					buf.readVarInt()
+				));
+			}
+			return new VesselSyncPayload(
+				entityId, bodyId,
+				x, y, z, qx, qy, qz, qw,
+				vx, vy, vz, wx, wy, wz,
+				comX, comY, comZ,
+				hfOriginX, hfOriginZ, hfSizeX, hfSizeZ,
+				hf, floodFraction, interiorWaterY, seaLevel, isWreck, voxels
+			);
+		}
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
+	public record VesselControlPayload(
+		long bodyId,
+		float throttle,
+		float rudder,
+		float verticalLift
+	) implements CustomPacketPayload {
+		public static final Type<VesselControlPayload> TYPE = new Type<>(McPhyMod.id("vessel_control"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, VesselControlPayload> CODEC =
+			StreamCodec.of(
+				(buf, p) -> {
+					buf.writeVarLong(p.bodyId);
+					buf.writeFloat(p.throttle);
+					buf.writeFloat(p.rudder);
+					buf.writeFloat(p.verticalLift);
+				},
+				buf -> new VesselControlPayload(
+					buf.readVarLong(),
+					buf.readFloat(),
+					buf.readFloat(),
+					buf.readFloat()
+				)
+			);
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
+	public record RegionalWavePayload(
+		int originX,
+		int originZ,
+		int sizeX,
+		int sizeZ,
+		int coarseOriginX,
+		int coarseOriginZ,
+		int coarseSize,
+		int macroOriginX,
+		int macroOriginZ,
+		int macroSize,
+		float seaLevel,
+		float[] heights,
+		byte[] wetMask,
+		byte[] claimedMask,
+		float[] coarseHeights,
+		byte[] coarseWetMask,
+		float[] macroHeights,
+		byte[] macroWetMask
+	) implements CustomPacketPayload {
+		public static final Type<RegionalWavePayload> TYPE = new Type<>(McPhyMod.id("regional_waves"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, RegionalWavePayload> CODEC =
+			StreamCodec.of(RegionalWavePayload::write, RegionalWavePayload::read);
+
+		public boolean isWet(int idx) {
+			return (wetMask[idx >> 3] & (1 << (idx & 7))) != 0;
+		}
+
+		public boolean isClaimed(int idx) {
+			return (claimedMask[idx >> 3] & (1 << (idx & 7))) != 0;
+		}
+
+		public boolean isCoarseWet(int idx) {
+			return (coarseWetMask[idx >> 3] & (1 << (idx & 7))) != 0;
+		}
+
+		public boolean isMacroWet(int idx) {
+			return (macroWetMask[idx >> 3] & (1 << (idx & 7))) != 0;
+		}
+
+		private static void write(RegistryFriendlyByteBuf buf, RegionalWavePayload p) {
+			buf.writeInt(p.originX);
+			buf.writeInt(p.originZ);
+			buf.writeVarInt(p.sizeX);
+			buf.writeVarInt(p.sizeZ);
+			buf.writeInt(p.coarseOriginX);
+			buf.writeInt(p.coarseOriginZ);
+			buf.writeVarInt(p.coarseSize);
+			buf.writeInt(p.macroOriginX);
+			buf.writeInt(p.macroOriginZ);
+			buf.writeVarInt(p.macroSize);
+			buf.writeFloat(p.seaLevel);
+
+			buf.writeVarInt(p.heights.length);
+			for (float h : p.heights) {
+				float q = Math.max(-32767.0f, Math.min(32767.0f, (h - p.seaLevel) * 1024.0f));
+				buf.writeShort((short) Math.round(q));
+			}
+			buf.writeVarInt(p.wetMask.length);
+			buf.writeBytes(p.wetMask);
+			buf.writeVarInt(p.claimedMask.length);
+			buf.writeBytes(p.claimedMask);
+
+			buf.writeVarInt(p.coarseHeights.length);
+			for (float ch : p.coarseHeights) {
+				float q = Math.max(-32767.0f, Math.min(32767.0f, (ch - p.seaLevel) * 1024.0f));
+				buf.writeShort((short) Math.round(q));
+			}
+			buf.writeVarInt(p.coarseWetMask.length);
+			buf.writeBytes(p.coarseWetMask);
+
+			buf.writeVarInt(p.macroHeights.length);
+			for (float mh : p.macroHeights) {
+				float q = Math.max(-32767.0f, Math.min(32767.0f, (mh - p.seaLevel) * 1024.0f));
+				buf.writeShort((short) Math.round(q));
+			}
+			buf.writeVarInt(p.macroWetMask.length);
+			buf.writeBytes(p.macroWetMask);
+		}
+
+		private static RegionalWavePayload read(RegistryFriendlyByteBuf buf) {
+			int originX = buf.readInt();
+			int originZ = buf.readInt();
+			int sizeX = buf.readVarInt();
+			int sizeZ = buf.readVarInt();
+			int coarseOriginX = buf.readInt();
+			int coarseOriginZ = buf.readInt();
+			int coarseSize = buf.readVarInt();
+			int macroOriginX = buf.readInt();
+			int macroOriginZ = buf.readInt();
+			int macroSize = buf.readVarInt();
+			float seaLevel = buf.readFloat();
+
+			int len = buf.readVarInt();
+			float[] heights = new float[len];
+			for (int i = 0; i < len; i++) {
+				heights[i] = seaLevel + (buf.readShort() / 1024.0f);
+			}
+			int wmLen = buf.readVarInt();
+			byte[] wetMask = new byte[wmLen];
+			buf.readBytes(wetMask);
+			int cmLen = buf.readVarInt();
+			byte[] claimedMask = new byte[cmLen];
+			buf.readBytes(claimedMask);
+
+			int clen = buf.readVarInt();
+			float[] coarseHeights = new float[clen];
+			for (int i = 0; i < clen; i++) {
+				coarseHeights[i] = seaLevel + (buf.readShort() / 1024.0f);
+			}
+			int cwmLen = buf.readVarInt();
+			byte[] coarseWetMask = new byte[cwmLen];
+			buf.readBytes(coarseWetMask);
+
+			int mlen = buf.readVarInt();
+			float[] macroHeights = new float[mlen];
+			for (int i = 0; i < mlen; i++) {
+				macroHeights[i] = seaLevel + (buf.readShort() / 1024.0f);
+			}
+			int mwmLen = buf.readVarInt();
+			byte[] macroWetMask = new byte[mwmLen];
+			buf.readBytes(macroWetMask);
+
+			return new RegionalWavePayload(
+				originX, originZ, sizeX, sizeZ,
+				coarseOriginX, coarseOriginZ, coarseSize,
+				macroOriginX, macroOriginZ, macroSize,
+				seaLevel, heights, wetMask, claimedMask,
+				coarseHeights, coarseWetMask,
+				macroHeights, macroWetMask
+			);
+		}
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
+	public record StormCellInfo(
+		int id,
+		byte kind,
+		float centerX,
+		float centerZ,
+		float velX,
+		float velZ,
+		float radius,
+		float halfLength,
+		float intensity
+	) {
+	}
+
+	public record WeatherSyncPayload(
+		float windX,
+		float windY,
+		float windZ,
+		float rain,
+		float thunder,
+		float pressureHpa,
+		float pressureTrend,
+		List<StormCellInfo> cells
+	) implements CustomPacketPayload {
+		public static final Type<WeatherSyncPayload> TYPE = new Type<>(McPhyMod.id("weather_sync"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, WeatherSyncPayload> CODEC =
+			StreamCodec.of(WeatherSyncPayload::write, WeatherSyncPayload::read);
+
+		private static void write(RegistryFriendlyByteBuf buf, WeatherSyncPayload p) {
+			buf.writeFloat(p.windX);
+			buf.writeFloat(p.windY);
+			buf.writeFloat(p.windZ);
+			buf.writeFloat(p.rain);
+			buf.writeFloat(p.thunder);
+			buf.writeFloat(p.pressureHpa);
+			buf.writeFloat(p.pressureTrend);
+			buf.writeVarInt(p.cells.size());
+			for (StormCellInfo c : p.cells) {
+				buf.writeVarInt(c.id());
+				buf.writeByte(c.kind());
+				buf.writeFloat(c.centerX());
+				buf.writeFloat(c.centerZ());
+				buf.writeFloat(c.velX());
+				buf.writeFloat(c.velZ());
+				buf.writeFloat(c.radius());
+				buf.writeFloat(c.halfLength());
+				buf.writeFloat(c.intensity());
+			}
+		}
+
+		private static WeatherSyncPayload read(RegistryFriendlyByteBuf buf) {
+			float windX = buf.readFloat();
+			float windY = buf.readFloat();
+			float windZ = buf.readFloat();
+			float rain = buf.readFloat();
+			float thunder = buf.readFloat();
+			float pressureHpa = buf.readFloat();
+			float pressureTrend = buf.readFloat();
+			int count = buf.readVarInt();
+			List<StormCellInfo> cells = new ArrayList<>(Math.min(count, 32));
+			for (int i = 0; i < count; i++) {
+				cells.add(new StormCellInfo(
+					buf.readVarInt(),
+					buf.readByte(),
+					buf.readFloat(),
+					buf.readFloat(),
+					buf.readFloat(),
+					buf.readFloat(),
+					buf.readFloat(),
+					buf.readFloat(),
+					buf.readFloat()
+				));
+			}
+			return new WeatherSyncPayload(windX, windY, windZ, rain, thunder, pressureHpa, pressureTrend, cells);
+		}
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
+	public record TetherEntry(
+		int id,
+		int entityIdA,
+		short lxA,
+		short lyA,
+		short lzA,
+		int entityIdB,
+		short lxB,
+		short lyB,
+		short lzB,
+		float worldBX,
+		float worldBY,
+		float worldBZ,
+		float restLen
+	) {
+	}
+
+	public record TetherSyncPayload(List<TetherEntry> tethers) implements CustomPacketPayload {
+		public static final Type<TetherSyncPayload> TYPE = new Type<>(McPhyMod.id("tether_sync"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, TetherSyncPayload> CODEC =
+			StreamCodec.of(TetherSyncPayload::write, TetherSyncPayload::read);
+
+		private static void write(RegistryFriendlyByteBuf buf, TetherSyncPayload p) {
+			buf.writeVarInt(p.tethers.size());
+			for (TetherEntry t : p.tethers) {
+				buf.writeVarInt(t.id());
+				buf.writeVarInt(t.entityIdA());
+				buf.writeShort(t.lxA());
+				buf.writeShort(t.lyA());
+				buf.writeShort(t.lzA());
+				buf.writeVarInt(t.entityIdB());
+				buf.writeShort(t.lxB());
+				buf.writeShort(t.lyB());
+				buf.writeShort(t.lzB());
+				buf.writeFloat(t.worldBX());
+				buf.writeFloat(t.worldBY());
+				buf.writeFloat(t.worldBZ());
+				buf.writeFloat(t.restLen());
+			}
+		}
+
+		private static TetherSyncPayload read(RegistryFriendlyByteBuf buf) {
+			int count = buf.readVarInt();
+			List<TetherEntry> list = new ArrayList<>(Math.min(count, 128));
+			for (int i = 0; i < count; i++) {
+				list.add(new TetherEntry(
+					buf.readVarInt(),
+					buf.readVarInt(),
+					buf.readShort(),
+					buf.readShort(),
+					buf.readShort(),
+					buf.readVarInt(),
+					buf.readShort(),
+					buf.readShort(),
+					buf.readShort(),
+					buf.readFloat(),
+					buf.readFloat(),
+					buf.readFloat(),
+					buf.readFloat()
+				));
+			}
+			return new TetherSyncPayload(list);
+		}
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
+	public static void initialize() {
+		PayloadTypeRegistry.clientboundPlay().register(VesselSyncPayload.TYPE, VesselSyncPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(RegionalWavePayload.TYPE, RegionalWavePayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(WeatherSyncPayload.TYPE, WeatherSyncPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(TetherSyncPayload.TYPE, TetherSyncPayload.CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(VesselControlPayload.TYPE, VesselControlPayload.CODEC);
+
+		ServerPlayNetworking.registerGlobalReceiver(VesselControlPayload.TYPE, (payload, context) -> {
+			context.server().execute(() -> {
+				Entity vehicle = context.player().getVehicle();
+				if (vehicle instanceof PhysicsVesselEntity vessel && vessel.getBodyId() == payload.bodyId()) {
+					PhysicsWorldManager manager = PhysicsWorldManager.get(context.server());
+					if (manager != null) {
+						manager.applyControl(payload.bodyId(), payload.throttle(), payload.rudder(), payload.verticalLift());
+					}
+				}
+			});
+		});
+	}
+}

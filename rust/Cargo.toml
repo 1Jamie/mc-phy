@@ -1,0 +1,19 @@
+[package]
+name = "mc_phy_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glam = "0.29"          # SIMD Vec3, Quat, Mat3, Affine3A transforms
+rapier3d = "0.22"      # RigidBodySet, Compound voxel colliders, point-force impulses
+ndshape = "0.3"        # Zero-cost 2D/3D flat-array coordinate indexing
+rayon = "1.10"         # Parallel stepping across multiple active assemblies
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUST_DIR="$ROOT_DIR/rust"
+GRADLEW="$ROOT_DIR/gradlew"
+
+VERBOSE=0
+QUIET=0
+
+log() {
+	if [[ "$QUIET" -eq 0 ]]; then
+		printf '[mc-phy] %s\n' "$*"
+	fi
+}
+
+die() {
+	printf '[mc-phy] ERROR: %s\n' "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<'EOF'
+Usage: ./dev [global-flags] <command> [command-flags]
+
+Central development CLI for mc-phy (Rust physics core + Fabric mod).
+
+Global Flags:
+  -v, --verbose       Verbose output (passes --info to Gradle)
+  -q, --quiet         Minimal output
+  -h, --help          Show this help message
+
+Commands:
+  build               Build Rust cdylib and Fabric mod JAR
+    --rust-only         Only build the Rust crate (cargo build --release)
+    --java-only         Only run Gradle assemble/jar
+    --debug             Build Rust in debug profile instead of release
+
+  test                Run test suites (Rust + Java)
+    --rust-only         Only run cargo test
+    --java-only         Only run ./gradlew test
+    --nocapture         Pass --nocapture to cargo test
+
+  client              Launch Minecraft Fabric dev client (./gradlew runClient)
+    --offline           Run Gradle in offline mode
+
+  server              Launch Minecraft Fabric dev server (./gradlew runServer)
+    --offline           Run Gradle in offline mode
+
+  check               Run formatting, lints, and tests (cargo fmt/clippy/test + gradlew check)
+    --fix               Auto-format Rust code with cargo fmt
+
+  clean               Clean build artifacts
+    --rust-only         Only run cargo clean
+    --java-only         Only run ./gradlew clean
+
+  info                Show toolchain and project versions
+  help                Show this help message
+EOF
+}
+
+gradle_flags() {
+	local -n _arr=$1
+	if [[ "$VERBOSE" -eq 1 ]]; then
+		_arr+=("--info")
+	elif [[ "$QUIET" -eq 1 ]]; then
+		_arr+=("--quiet")
+	fi
+}
+
+cmd_build() {
+	local rust_only=0 java_only=0 debug=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--rust-only) rust_only=1 ;;
+			--java-only) java_only=1 ;;
+			--debug) debug=1 ;;
+			-h|--help) usage; return 0 ;;
+			*) die "Unknown flag for 'build': $1" ;;
+		esac
+		shift
+	done
+
+	if [[ "$rust_only" -eq 1 && "$java_only" -eq 1 ]]; then
+		die "Cannot combine --rust-only and --java-only"
+	fi
+
+	if [[ "$java_only" -eq 0 ]]; then
+		log "Building Rust physics core..."
+		if [[ "$debug" -eq 1 ]]; then
+			(cd "$RUST_DIR" && cargo build)
+		else
+			(cd "$RUST_DIR" && cargo build --release)
+		fi
+	fi
+
+	if [[ "$rust_only" -eq 0 ]]; then
+		local gflags=()
+		gradle_flags gflags
+		log "Building Fabric mod..."
+		(cd "$ROOT_DIR" && "$GRADLEW" build "${gflags[@]}")
+	fi
+}
+
+cmd_test() {
+	local rust_only=0 java_only=0 nocapture=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--rust-only) rust_only=1 ;;
+			--java-only) java_only=1 ;;
+			--nocapture) nocapture=1 ;;
+			-h|--help) usage; return 0 ;;
+			*) die "Unknown flag for 'test': $1" ;;
+		esac
+		shift
+	done
+
+	if [[ "$rust_only" -eq 1 && "$java_only" -eq 1 ]]; then
+		die "Cannot combine --rust-only and --java-only"
+	fi
+
+	if [[ "$java_only" -eq 0 ]]; then
+		log "Running Rust tests..."
+		if [[ "$nocapture" -eq 1 ]]; then
+			(cd "$RUST_DIR" && cargo test -- --nocapture)
+		else
+			(cd "$RUST_DIR" && cargo test)
+		fi
+	fi
+
+	if [[ "$rust_only" -eq 0 ]]; then
+		local gflags=()
+		gradle_flags gflags
+		log "Running Gradle tests..."
+		(cd "$ROOT_DIR" && "$GRADLEW" test "${gflags[@]}")
+	fi
+}
+
+cmd_run() {
+	local task="$1"
+	shift
+	local offline=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--offline) offline=1 ;;
+			-h|--help) usage; return 0 ;;
+			*) die "Unknown flag for '$task': $1" ;;
+		esac
+		shift
+	done
+
+	local gflags=()
+	gradle_flags gflags
+	if [[ "$offline" -eq 1 ]]; then
+		gflags+=("--offline")
+	fi
+
+	log "Launching ./gradlew $task..."
+	(cd "$ROOT_DIR" && "$GRADLEW" "$task" "${gflags[@]}")
+}
+
+cmd_check() {
+	local fix=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--fix) fix=1 ;;
+			-h|--help) usage; return 0 ;;
+			*) die "Unknown flag for 'check': $1" ;;
+		esac
+		shift
+	done
+
+	if [[ "$fix" -eq 1 ]]; then
+		log "Formatting Rust code..."
+		(cd "$RUST_DIR" && cargo fmt)
+	else
+		log "Checking Rust formatting..."
+		(cd "$RUST_DIR" && cargo fmt --check)
+	fi
+
+	log "Running cargo clippy..."
+	(cd "$RUST_DIR" && cargo clippy --all-targets -- -D warnings)
+
+	log "Running Rust tests..."
+	(cd "$RUST_DIR" && cargo test)
+
+	local gflags=()
+	gradle_flags gflags
+	log "Running Gradle check..."
+	(cd "$ROOT_DIR" && "$GRADLEW" check "${gflags[@]}")
+}
+
+cmd_clean() {
+	local rust_only=0 java_only=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--rust-only) rust_only=1 ;;
+			--java-only) java_only=1 ;;
+			-h|--help) usage; return 0 ;;
+			*) die "Unknown flag for 'clean': $1" ;;
+		esac
+		shift
+	done
+
+	if [[ "$rust_only" -eq 1 && "$java_only" -eq 1 ]]; then
+		die "Cannot combine --rust-only and --java-only"
+	fi
+
+	if [[ "$java_only" -eq 0 ]]; then
+		log "Cleaning Rust artifacts..."
+		(cd "$RUST_DIR" && cargo clean)
+	fi
+
+	if [[ "$rust_only" -eq 0 ]]; then
+		local gflags=()
+		gradle_flags gflags
+		log "Cleaning Gradle artifacts..."
+		(cd "$ROOT_DIR" && "$GRADLEW" clean "${gflags[@]}")
+	fi
+}
+
+cmd_info() {
+	printf 'Project root: %s\n' "$ROOT_DIR"
+	printf 'Java:         %s\n' "$(java -version 2>&1 | head -n 1)"
+	printf 'Rustc:        %s\n' "$(rustc --version)"
+	printf 'Cargo:        %s\n' "$(cargo --version)"
+	if [[ -f "$ROOT_DIR/gradle.properties" ]]; then
+		printf '\nGradle properties:\n'
+		grep -E '^(minecraft_version|loader_version|loom_version|fabric_api_version|version|group)=' "$ROOT_DIR/gradle.properties" | sed 's/^/  /'
+	fi
+}
+
+main() {
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			-v|--verbose) VERBOSE=1; shift ;;
+			-q|--quiet) QUIET=1; shift ;;
+			-h|--help) usage; exit 0 ;;
+			-*) die "Unknown global flag: $1" ;;
+			*) break ;;
+		esac
+	done
+
+	local cmd="${1:-help}"
+	if [[ $# -gt 0 ]]; then
+		shift
+	fi
+
+	case "$cmd" in
+		build) cmd_build "$@" ;;
+		test) cmd_test "$@" ;;
+		client) cmd_run "runClient" "$@" ;;
+		server) cmd_run "runServer" "$@" ;;
+		check) cmd_check "$@" ;;
+		clean) cmd_clean "$@" ;;
+		info) cmd_info "$@" ;;
+		help) usage ;;
+		*) die "Unknown command: $cmd (run './dev help' for usage)" ;;
+	esac
+}
+
+main "$@"

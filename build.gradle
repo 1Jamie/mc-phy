@@ -1,0 +1,125 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	id 'maven-publish'
+}
+
+version = project.version
+group = project.group
+
+base {
+	archivesName = project.name
+}
+
+repositories {
+}
+
+loom {
+	splitEnvironmentSourceSets()
+
+	mods {
+		"mc-phy" {
+			sourceSet sourceSets.main
+			sourceSet sourceSets.client
+		}
+	}
+
+	runs {
+		configureEach {
+			// Enable native access for java.lang.foreign (FFM) without warnings
+			vmArg "--enable-native-access=ALL-UNNAMED"
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+}
+
+def rustDir = file("rust")
+def rustNativeOut = layout.buildDirectory.dir("rust-natives")
+
+def osNameProp = System.getProperty("os.name", "linux").toLowerCase(Locale.ROOT)
+def osArchProp = System.getProperty("os.arch", "amd64").toLowerCase(Locale.ROOT)
+def hostOs = osNameProp.contains("win") ? "windows" : (osNameProp.contains("mac") || osNameProp.contains("darwin") ? "macos" : "linux")
+def hostArch = (osArchProp in ["amd64", "x86_64", "x64"]) ? "x86_64" : ((osArchProp in ["aarch64", "arm64"]) ? "aarch64" : osArchProp)
+def hostLibName = hostOs == "windows" ? "mc_phy_core.dll" : (hostOs == "macos" ? "libmc_phy_core.dylib" : "libmc_phy_core.so")
+def hostNativeTargetDir = "natives/${hostOs}-${hostArch}"
+
+tasks.register('buildRust', Exec) {
+	workingDir rustDir
+	commandLine 'cargo', 'build', '--release'
+	inputs.dir(file("rust/src"))
+	inputs.file(file("rust/Cargo.toml"))
+	outputs.file(file("rust/target/release/${hostLibName}"))
+}
+
+def copyRustNativesTask = tasks.register('copyRustNatives', Copy) {
+	dependsOn buildRust
+	from("rust/target/release/${hostLibName}") {
+		into hostNativeTargetDir
+	}
+	// Bundle any cross-compiled or CI-staged natives from natives-prebuilt/<os>-<arch>/
+	if (file("natives-prebuilt").exists()) {
+		from("natives-prebuilt") {
+			into "natives"
+		}
+	}
+	// Also pick up cargo cross-compile outputs if present
+	def crossTargets = [
+		"x86_64-unknown-linux-gnu": ["linux-x86_64", "libmc_phy_core.so"],
+		"aarch64-unknown-linux-gnu": ["linux-aarch64", "libmc_phy_core.so"],
+		"x86_64-pc-windows-gnu": ["windows-x86_64", "mc_phy_core.dll"],
+		"x86_64-pc-windows-msvc": ["windows-x86_64", "mc_phy_core.dll"],
+		"aarch64-pc-windows-msvc": ["windows-aarch64", "mc_phy_core.dll"],
+		"x86_64-apple-darwin": ["macos-x86_64", "libmc_phy_core.dylib"],
+		"aarch64-apple-darwin": ["macos-aarch64", "libmc_phy_core.dylib"]
+	]
+	crossTargets.each { triple, info ->
+		def f = file("rust/target/${triple}/release/${info[1]}")
+		if (f.exists()) {
+			from(f) {
+				into "natives/${info[0]}"
+			}
+		}
+	}
+	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+	into(rustNativeOut)
+}
+
+sourceSets.main.resources.srcDir(copyRustNativesTask)
+
+processResources {
+	def version = project.version
+	inputs.property "version", version
+
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+}
+
+java {
+	withSourcesJar()
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+jar {
+	def projectName = project.name
+	inputs.property "projectName", projectName
+
+	manifest {
+		attributes('Enable-Native-Access': 'ALL-UNNAMED')
+	}
+
+	if (file("LICENSE").exists()) {
+		from("LICENSE") {
+			rename { "${it}_${projectName}" }
+		}
+	}
+}

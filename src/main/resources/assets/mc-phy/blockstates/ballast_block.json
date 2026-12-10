@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "mc-phy:block/ballast_block"
+    }
+  }
+}

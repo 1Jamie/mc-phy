@@ -1,0 +1,12 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "minecraft:iron_block",
+    "minecraft:iron_chain"
+  ],
+  "result": {
+    "count": 1,
+    "id": "mc-phy:anchor_block"
+  }
+}

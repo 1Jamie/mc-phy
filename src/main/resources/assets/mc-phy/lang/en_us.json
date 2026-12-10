@@ -1,0 +1,11 @@
+{
+  "block.mc-phy.physics_helm": "Physics Helm",
+  "block.mc-phy.ballast_block": "Ballast Block",
+  "block.mc-phy.pontoon_block": "Pontoon Block",
+  "block.mc-phy.lift_balloon": "Lift Balloon",
+  "block.mc-phy.trim_ballast": "Trim Ballast",
+  "block.mc-phy.aero_rod": "Aero-Lightning Rod",
+  "block.mc-phy.anchor_block": "Ship's Anchor",
+  "entity.mc-phy.physics_vessel": "Physics Vessel",
+  "generator.mc-phy.maritime": "Maritime Continents"
+}

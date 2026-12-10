@@ -1,0 +1,6 @@
+{
+  "model": {
+    "type": "minecraft:model",
+    "model": "mc-phy:block/pontoon_block"
+  }
+}

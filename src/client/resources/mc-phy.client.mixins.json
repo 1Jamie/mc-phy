@@ -1,0 +1,19 @@
+{
+	"required": true,
+	"package": "com.mcphy.client.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"FluidRendererMixin",
+		"CameraMixin",
+		"WeatherLevelMixin",
+		"WeatherSkyFogMixin",
+		"WeatherEffectRendererMixin",
+		"CampfireWindMixin",
+		"WeatherSoundMuffleMixin",
+		"ClientLevelRainParticleMixin",
+		"CloudRendererMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}
