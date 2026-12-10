@@ -181,14 +181,23 @@ public final class RegionalWaveRenderer {
 		int minFineCz = payload.originZ() >> 4;
 		int maxFineCz = (payload.originZ() + sz - 1) >> 4;
 
+		int prevMinFineCx = prev != null ? (prev.originX() >> 4) : Integer.MAX_VALUE;
+		int prevMaxFineCx = prev != null ? ((prev.originX() + prev.sizeX() - 1) >> 4) : Integer.MIN_VALUE;
+		int prevMinFineCz = prev != null ? (prev.originZ() >> 4) : Integer.MAX_VALUE;
+		int prevMaxFineCz = prev != null ? ((prev.originZ() + prev.sizeZ() - 1) >> 4) : Integer.MIN_VALUE;
+
 		for (long key : hasClaimedCols) {
 			int cx = (int) (key >> 32);
 			int cz = (int) key;
 			if (CLAIMED_CHUNKS.contains(key)) {
-				// When the Fine grid shifts, re-mesh chunks inside it so shoreline blocks
-				// previously suppressed at 4x4 Coarse resolution restore their vanilla water.
-				if (fineOriginMoved && cx >= minFineCx && cx <= maxFineCx && cz >= minFineCz && cz <= maxFineCz) {
-					mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
+				// Only re-mesh chunks that just crossed the Fine <-> Mid boundary so walking
+				// doesn't trigger a 49-chunk rebuild flicker.
+				if (fineOriginMoved) {
+					boolean inNow = cx >= minFineCx && cx <= maxFineCx && cz >= minFineCz && cz <= maxFineCz;
+					boolean inPrev = cx >= prevMinFineCx && cx <= prevMaxFineCx && cz >= prevMinFineCz && cz <= prevMaxFineCz;
+					if (inNow != inPrev) {
+						mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
+					}
 				}
 				continue;
 			}
@@ -1212,7 +1221,7 @@ public final class RegionalWaveRenderer {
 			int midMaxX = data.coarseOriginX() + cs * cStep;
 			int midMinZ = data.coarseOriginZ();
 			int midMaxZ = data.coarseOriginZ() + cs * cStep;
-			float maxDist = mc.options.renderDistance().get() * 16.0f;
+			float maxDist = (mc.options.renderDistance().get() + 1.5f) * 16.0f;
 			float maxDistSq = maxDist * maxDist;
 
 			for (int x = 0; x < ms; x++) {

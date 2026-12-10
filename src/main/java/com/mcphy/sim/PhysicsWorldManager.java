@@ -837,8 +837,20 @@ public final class PhysicsWorldManager {
 				for (int z = 0; z < MACRO_SIZE; z++) {
 					int wz = moz + z * MACRO_STEP + 8;
 					long midx = (long) x * MACRO_SIZE + z;
-					cursor.set(wx, (int) Math.floor(seaLevel), wz);
-					boolean isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
+					boolean isOcean = false;
+					int chunkX = wx >> 4;
+					int chunkZ = wz >> 4;
+					if (level.hasChunk(chunkX, chunkZ)) {
+						CachedChunk chunk = getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor);
+						// Check 4 quadrant samples so coastal chunks don't pop at the Mid/Macro border
+						isOcean = chunk.waterTag[(4 << 4) | 4] == 3
+							|| chunk.waterTag[(4 << 4) | 12] == 3
+							|| chunk.waterTag[(12 << 4) | 4] == 3
+							|| chunk.waterTag[(12 << 4) | 12] == 3;
+					} else {
+						cursor.set(wx, (int) Math.floor(seaLevel), wz);
+						isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
+					}
 					regionalMacroBedSeg.setAtIndex(ValueLayout.JAVA_FLOAT, midx, isOcean ? (seaLevel - 6.0f) : (seaLevel + 4.0f));
 					regionalMacroWaterSeg.setAtIndex(ValueLayout.JAVA_BYTE, midx, (byte) (isOcean ? 2 : 0));
 				}
