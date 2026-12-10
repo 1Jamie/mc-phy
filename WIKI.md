@@ -88,7 +88,7 @@ Vessels run an internal redstone propagation pass (`PhysicsHelmBlock.propagateRe
   - Thrust scales **linearly** with signal strength: `pwr / 15.0` (if `pwr > 0`, otherwise `1.0` when directly powered without a specific level).
   - Base thrust: `45.0 * alpha * scale` (water props) and `48.0 * (1 - alpha) * scale` (air props).
 - **Lift Balloons (`mc-phy:lift_balloon`):**
-  - Upward lift per balloon: `(0.20 + 0.14 * lift_level) * 9.81 * air_frac * alt_scale`.
+  - Upward lift per balloon: `(0.20 + 0.14 * lift_level) * 9.81 * air_frac * alt_scale`, where `lift_level` is directly the block's redstone power `pwr` (`0..15`).
   - **Unpowered (`0`):** Near-neutral (`0.20 * 9.81` lift vs. `0.15` mass), so an unpowered airship gently settles under the weight of its gondola/hull.
   - **Furnace-heated (`10`):** Strong cruise lift (`1.60 * 9.81` per balloon).
   - **Full redstone (`15`):** Maximum climb (`2.30 * 9.81` per balloon).
@@ -137,7 +137,7 @@ Vessels run an internal redstone propagation pass (`PhysicsHelmBlock.propagateRe
 
 ---
 
-## 5. Water & Ocean Simulation Tech
+## 5. Ocean, Weather & Atmosphere Tech
 
 MC-Phy replaces static flat ocean water with a coupled **multi-tier shallow-water simulation** (`regional_water.rs`) plus **per-vessel local wake grids** (`fluid.rs`) that interact with terrain, weather, players, and buckets.
 
@@ -208,6 +208,7 @@ Weather runs as independent moving cells coupled to the regional ocean and vesse
 | **Right-click** | `Fence Gate` | Cycle rudder (`Center / Port / Starboard`) |
 | **Right-click** | `Ship's Anchor` | Drop / weigh that individual anchor |
 | **Right-click** (with `Lead`) | Vessel ↔ Fence / Vessel | Attach dock mooring line or ship-to-ship tow line |
+| **Shift + Right-click** (empty hand / `Shears`) | Vessel | Untie all mooring / tow lines on the vessel (returns Leads) |
 | **Right-click** | `Trim Ballast` | Cycle trim weight (`0..8`, `4` = Neutral) |
 | **Right-click** (with `Bucket`) | Flooded vessel | Bail 1 bucket of interior water |
 | **Right-click** (with `Water Bucket`) | Vessel | Pour 1 bucket of water into interior |
@@ -227,4 +228,5 @@ Weather runs as independent moving cells coupled to the regional ocean and vesse
 
 ### Native Physics Bridge & Persistence (`PhysicsWorldManager`)
 - Runs the Rust `rapier3d` + shallow-water + weather simulation natively via Java's Foreign Function & Memory (FFM) API (`PhysicsNative`).
+- **Mass & Inertia:** Total mass is the sum of all solid voxel densities (no hard upper mass clamp beyond the `4,096`-block / `±24`-radius assembly limits); diagonal inertia per axis is floored at `0.1` (`inertia_diag.max(0.1)`) in `validator.rs`.
 - **Save/Load Rehydration:** Assembled vessels (voxel palette, rotation, velocities, furnace inventories, anchors) and active weather cells (`WeatherSystem`) serialize to world/entity NBT and rehydrate automatically on load.

@@ -26,6 +26,22 @@ For full technical details, formulas, and block tables, see [WIKI.md](WIKI.md).
 | **Aero-Lightning Rod** | `mc-phy:aero_rod` | Survival-craftable air propeller (`Lightning Rod + Feather + Redstone`). |
 | **Ship's Anchor** | `mc-phy:anchor_block` | Independent sea-floor anchor tether with scope-based drift & multi-point tension. |
 
+## Quick Start
+
+1. **Build a hull or airframe:** Place a **Physics Helm** (`mc-phy:physics_helm`) on your connected structure (up to `4,096` blocks within `±24` blocks).
+2. **Add propulsion & steering:**
+   - **Watercraft:** Mount submerged `Grindstone` or `Lightning Rod` propellers and a `Fence Gate` rudder, wired to a `Lever`, `Button`, `Lectern`, or lit `Furnace` via Redstone Dust (wall/ceiling mounting supported on vessels).
+   - **Airships:** Add `Lift Balloons` (`mc-phy:lift_balloon`) and `Aero-Lightning Rods` (`mc-phy:aero_rod`) or `End Rods`.
+   - **Sailing & Mooring:** Add `Wool`/`Carpet`/`Banner` sails, `Ship's Anchors` (`mc-phy:anchor_block`), and tie off to dock fences or other ships with a `Lead` (`Shift + Right-click` with an empty hand or `Shears` to untie).
+3. **Assemble & sail:** Right-click the `Physics Helm` to assemble. Hold a **Compass** (or stand aboard) to view the wind, barometer, and vessel HUD.
+4. **Dismantle:** `Shift + Right-click` the `Physics Helm` twice within 3s using an Axe or Pickaxe to return it to a barrel platform.
+
+## Client, Server & Platform Support
+
+- **Single Universal JAR:** Works on both singleplayer/multiplayer clients and dedicated servers (`environment: *`). Pure multiplayer clients do not require a local native binary when connecting to a remote server.
+- **Native Libraries:** Bundles Rust FFM native libraries under `natives/<os>-<arch>/` for Linux (`x86_64`, `aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`).
+- **World Preset:** Includes the **Maritime Continents** (`mc-phy:maritime`) worldgen preset for large oceans and archipelagos.
+
 ## Weather Commands
 
 ```text
