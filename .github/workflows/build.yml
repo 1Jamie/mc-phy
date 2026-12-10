@@ -41,9 +41,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}${{ matrix.extra_target && format(',{0}', matrix.extra_target) || '' }}
+      - name: Install zig and cargo-zigbuild (Linux glibc 2.31 compatibility)
+        if: startsWith(matrix.plat, 'linux-')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: zig,cargo-zigbuild
       - name: Build Rust cdylib (${{ matrix.target }})
         working-directory: rust
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          if [[ "${{ matrix.plat }}" == linux-* ]]; then
+            cargo zigbuild --release --target ${{ matrix.target }}.2.31
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
       - name: Upload native artifact (${{ matrix.plat }})
         uses: actions/upload-artifact@v4
         with:

@@ -47,7 +47,10 @@ def hostArch = (osArchProp in ["amd64", "x86_64", "x64"]) ? "x86_64" : ((osArchP
 def hostLibName = hostOs == "windows" ? "mc_phy_core.dll" : (hostOs == "macos" ? "libmc_phy_core.dylib" : "libmc_phy_core.so")
 def hostNativeTargetDir = "natives/${hostOs}-${hostArch}"
 
+def prebuiltHostLib = file("natives-prebuilt/${hostOs}-${hostArch}/${hostLibName}")
+
 tasks.register('buildRust', Exec) {
+	onlyIf { !prebuiltHostLib.exists() }
 	workingDir rustDir
 	commandLine 'cargo', 'build', '--release'
 	inputs.dir(file("rust/src"))
@@ -57,13 +60,15 @@ tasks.register('buildRust', Exec) {
 
 def copyRustNativesTask = tasks.register('copyRustNatives', Copy) {
 	dependsOn buildRust
-	from("rust/target/release/${hostLibName}") {
-		into hostNativeTargetDir
-	}
-	// Bundle any cross-compiled or CI-staged natives from natives-prebuilt/<os>-<arch>/
+	// Bundle any cross-compiled or CI-staged natives from natives-prebuilt/<os>-<arch>/ first
 	if (file("natives-prebuilt").exists()) {
 		from("natives-prebuilt") {
 			into "natives"
+		}
+	}
+	if (!prebuiltHostLib.exists()) {
+		from("rust/target/release/${hostLibName}") {
+			into hostNativeTargetDir
 		}
 	}
 	// Also pick up cargo cross-compile outputs if present
