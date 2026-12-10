@@ -88,7 +88,7 @@ Vessels run an internal redstone propagation pass (`PhysicsHelmBlock.propagateRe
   - Thrust scales **linearly** with signal strength: `pwr / 15.0` (if `pwr > 0`, otherwise `1.0` when directly powered without a specific level).
   - Base thrust: `45.0 * alpha * scale` (water props) and `48.0 * (1 - alpha) * scale` (air props).
 - **Lift Balloons (`mc-phy:lift_balloon`):**
-  - Upward lift per balloon: `(0.20 + 0.14 * lift_level) * 9.81 * air_frac * alt_scale`, where `lift_level` is directly the block's redstone power `pwr` (`0..15`).
+  - Upward lift per balloon: `(0.20 + 0.14 * pwr) * 9.81 * air_frac * alt_scale` (where `pwr` is `0..15`).
   - **Unpowered (`0`):** Near-neutral (`0.20 * 9.81` lift vs. `0.15` mass), so an unpowered airship gently settles under the weight of its gondola/hull.
   - **Furnace-heated (`10`):** Strong cruise lift (`1.60 * 9.81` per balloon).
   - **Full redstone (`15`):** Maximum climb (`2.30 * 9.81` per balloon).
@@ -99,7 +99,7 @@ Vessels run an internal redstone propagation pass (`PhysicsHelmBlock.propagateRe
 - **Ship's Anchor (`mc-phy:anchor_block`):**
   - Direct redstone into an `Anchor Block` toggles that individual anchor; redstone into the `Physics Helm` toggles all anchors on the vessel together.
 - **Trim Ballast (`mc-phy:trim_ballast`):**
-  - **Manual vs. Redstone priority:** While powered (`pwr = 1..15`), redstone overrides manual clicks—mapping signal strength to `0..8` (`round((pwr - 1) * 8 / 14)`: `1 → 0` lightest, `8 → 4` neutral, `15 → 8` heaviest) and latching the redstone-driven bit. Removing redstone power resets a redstone-driven block back to neutral `4`. When unpowered (`pwr == 0`) with no active redstone latch, manual right-clicks cycle `0..8` (`-4` light to `+4` heavy) and persist across ticks.
+  - **Manual vs. Redstone priority:** While powered (`pwr = 1..15`), redstone overrides manual clicks: signal strength maps to `0..8` (`round((pwr - 1) * 8 / 14)`, so `1` is lightest `0`, `8` is neutral `4`, `15` is heaviest `8`) and sets the redstone-driven latch. Removing redstone power resets a redstone-driven block back to neutral `4`. When unpowered (`pwr == 0`) with no active redstone latch, manual right-clicks cycle `0..8` (`-4` light to `+4` heavy) and persist across ticks.
 
 ---
 
@@ -176,7 +176,7 @@ Weather runs as independent moving cells coupled to the regional ocean and vesse
   - `/mcphy weather spawn <cyclone|squall|doldrums> [radius] [intensity]`
 
 ### Wave Shadowing, Stokes Peaking, Surf & Overtopping
-- Solid terrain and seawalls block wave flux—harbors behind breakwaters stay calm while storm surges can overtop low shoals and pool inland.
+- Solid terrain and seawalls block wave flux: harbors behind breakwaters stay calm while storm surges can overtop low shoals and pool inland.
 - **Stokes Wave Shaping & Smooth LOD Transitions (`RegionalWaveRenderer`):** Applies `C1`-smooth Stokes crest sharpening and trough broadening across all 3 LOD tiers, extends curvature-gated storm whitecaps into `Mid` (`4×4`) and `Macro` (`16×16`), feathers `Fine → Mid` over `24` blocks with per-frame temporal smoothing (`renderSmoothY`, `renderSmoothCurv`), and interpolates biome water colors bilinearly (`sampleBilerpColor`).
 - **Targeted Foam & Velocity-Inherited Bow Spray:** Leaves ~2-second persistent swash foam on receding beaches (`swashFoam`), whitewater along `LocalFluid` bow waves/wakes (`cornerWakeFoam`), and `55%` hull-velocity-inherited bow spray (`tickSurfParticles`) gated against dry bilges (`isPointInDryHullList`).
 

@@ -1,6 +1,6 @@
 # MC-Phy
 
-MC-Phy is a Fabric mod for Minecraft `26.3` powered by a native Rust physics core (`rapier3d` + multi-tier shallow-water wave simulation + spatial weather cells) bridged via Java's Foreign Function & Memory (FFM) API. Build navigable boats, submarines, hydrofoils, and airships out of regular blocks—complete with internal redstone circuits, flooding compartments, moving storm systems, and ship-local deck physics.
+MC-Phy is a Fabric mod for Minecraft `26.3` powered by a native Rust physics core (`rapier3d`, multi-tier shallow-water waves, and spatial weather cells) bridged via Java's Foreign Function & Memory (FFM) API. It lets you build navigable boats, submarines, hydrofoils, and airships out of regular blocks with internal redstone circuits, flooding compartments, moving storm systems, and ship-local deck physics.
 
 For full technical details, formulas, and block tables, see [WIKI.md](WIKI.md).
 
