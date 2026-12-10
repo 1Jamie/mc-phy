@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Renders the claimed shallow-water wave crests, troughs, and overland storm pools
@@ -57,7 +58,11 @@ public final class RegionalWaveRenderer {
 	private static int cachedBiomeOriginX = Integer.MIN_VALUE;
 	private static int cachedBiomeOriginZ = Integer.MIN_VALUE;
 	private static long lastBiomeSampleNanos = 0L;
-	private static final Set<Long> CLAIMED_CHUNKS = new HashSet<>();
+	private static int[] cachedMacroColor = new int[0];
+	private static int cachedMacroColorOriginX = Integer.MIN_VALUE;
+	private static int cachedMacroColorOriginZ = Integer.MIN_VALUE;
+	private static long lastMacroColorSampleNanos = 0L;
+	private static final Set<Long> CLAIMED_CHUNKS = ConcurrentHashMap.newKeySet();
 
 	private RegionalWaveRenderer() {
 	}
@@ -81,9 +86,11 @@ public final class RegionalWaveRenderer {
 		cachedBiomeOriginX = Integer.MIN_VALUE;
 		cachedBiomeOriginZ = Integer.MIN_VALUE;
 		lastBiomeSampleNanos = 0L;
-		synchronized (CLAIMED_CHUNKS) {
-			CLAIMED_CHUNKS.clear();
-		}
+		cachedMacroColor = new int[0];
+		cachedMacroColorOriginX = Integer.MIN_VALUE;
+		cachedMacroColorOriginZ = Integer.MIN_VALUE;
+		lastMacroColorSampleNanos = 0L;
+		CLAIMED_CHUNKS.clear();
 	}
 
 	public static void update(ModPayloads.RegionalWavePayload payload) {
@@ -126,7 +133,7 @@ public final class RegionalWaveRenderer {
 				}
 			}
 		}
-		// Also promote mid-LOD (256x256) ocean chunks so vanilla water does not double-layer at the 48m border
+		// Also promote mid-LOD (256x256) and macro (16x16) ocean chunks so vanilla water does not double-layer
 		int cs = payload.coarseSize();
 		for (int x = 0; x < cs; x++) {
 			int wx = payload.coarseOriginX() + x * 4;
@@ -138,8 +145,22 @@ public final class RegionalWaveRenderer {
 				}
 			}
 		}
+		int ms = payload.macroSize();
+		for (int x = 0; x < ms; x++) {
+			int wx = payload.macroOriginX() + x * 16;
+			for (int z = 0; z < ms; z++) {
+				if (payload.isMacroWet(x * ms + z)) {
+					int cx = wx >> 4;
+					int cz = (payload.macroOriginZ() + z * 16) >> 4;
+					hasClaimedCols.add((((long) cx) << 32) | (cz & 0xFFFFFFFFL));
+				}
+			}
+		}
 
-		// Promote chunks within 128m (8 chunks); demote only when > 160m (10 chunks) away
+		// Promote chunks within render distance + 1; demote when > render distance + 3 away
+		int rd = mc.options.renderDistance().get();
+		int promoteDistSq = (rd + 1) * (rd + 1);
+		int demoteDistSq = (rd + 3) * (rd + 3);
 		Iterator<Long> it = CLAIMED_CHUNKS.iterator();
 		while (it.hasNext()) {
 			long key = it.next();
@@ -147,7 +168,7 @@ public final class RegionalWaveRenderer {
 			int cz = (int) key;
 			int dx = cx - pChunkX;
 			int dz = cz - pChunkZ;
-			if (!hasClaimedCols.contains(key) || (dx * dx + dz * dz) > 100) {
+			if (!hasClaimedCols.contains(key) || (dx * dx + dz * dz) > demoteDistSq) {
 				it.remove();
 				mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
 			}
@@ -173,7 +194,7 @@ public final class RegionalWaveRenderer {
 			}
 			int dx = cx - pChunkX;
 			int dz = cz - pChunkZ;
-			if (dx * dx + dz * dz <= 64) {
+			if (dx * dx + dz * dz <= promoteDistSq) {
 				CLAIMED_CHUNKS.add(key);
 				mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
 			}
@@ -203,6 +224,12 @@ public final class RegionalWaveRenderer {
 		int cs = data.coarseSize();
 		if (cx >= 0 && cz >= 0 && cx < cs && cz < cs) {
 			return data.isCoarseWet(cx * cs + cz);
+		}
+		int mx = Math.floorDiv(wx - data.macroOriginX(), 16);
+		int mz = Math.floorDiv(wz - data.macroOriginZ(), 16);
+		int ms = data.macroSize();
+		if (mx >= 0 && mz >= 0 && mx < ms && mz < ms) {
+			return data.isMacroWet(mx * ms + mz);
 		}
 		return false;
 	}
@@ -518,6 +545,12 @@ public final class RegionalWaveRenderer {
 					cursor.set(wx, sampleY, wz);
 					int cIdx = cx * csz + cz;
 					cachedCoarseColor[cIdx] = BiomeColors.getAverageWaterColor(mc.level, cursor);
+					// Walk upward out of solid shoreline blocks so sky/block light never reads 0 inside terrain
+					int ly = sampleY;
+					while (ly < sampleY + 24 && !mc.level.getBlockState(cursor).getCollisionShape(mc.level, cursor).isEmpty()) {
+						ly++;
+						cursor.setY(ly);
+					}
 					int sky = mc.level.getBrightness(LightLayer.SKY, cursor);
 					int block = mc.level.getBrightness(LightLayer.BLOCK, cursor);
 					cachedCoarseLight[cIdx] = (sky << 20) | (block << 4);
@@ -649,7 +682,7 @@ public final class RegionalWaveRenderer {
 							}
 						}
 					}
-					mCornerY[vIdx] = wetCount > 0 ? sea + ((sum / wetCount) - sea) * fade + 0.004f : sea + 0.004f;
+					mCornerY[vIdx] = wetCount == 4 ? sea + ((sum / wetCount) - sea) * fade + 0.004f : sea + 0.004f;
 				}
 			}
 			mCornerY = applyStokesWaveShaping(mCornerY, null, ms, ms, mStep, sea, mCornerCurv);
@@ -1152,11 +1185,34 @@ public final class RegionalWaveRenderer {
 
 		// 3. Tier-0 Macro 16x16 horizon ring (strictly outside Mid 256x256, culled to visual render distance)
 		if (hasMacro) {
+			int mColorGrid = 16;
+			int mColorStep = Math.max(1, (ms * mStep) / mColorGrid);
+			if (cachedMacroColor.length != (mColorGrid + 1) * (mColorGrid + 1)
+				|| cachedMacroColorOriginX != data.macroOriginX()
+				|| cachedMacroColorOriginZ != data.macroOriginZ()
+				|| (nowNanos - lastMacroColorSampleNanos) > 500_000_000L) {
+				if (cachedMacroColor.length != (mColorGrid + 1) * (mColorGrid + 1)) {
+					cachedMacroColor = new int[(mColorGrid + 1) * (mColorGrid + 1)];
+				}
+				BlockPos.MutableBlockPos mCursor = new BlockPos.MutableBlockPos();
+				for (int mx = 0; mx <= mColorGrid; mx++) {
+					int mwx = data.macroOriginX() + mx * mColorStep;
+					for (int mz = 0; mz <= mColorGrid; mz++) {
+						int mwz = data.macroOriginZ() + mz * mColorStep;
+						mCursor.set(mwx, sampleY, mwz);
+						cachedMacroColor[mx * (mColorGrid + 1) + mz] = BiomeColors.getAverageWaterColor(mc.level, mCursor);
+					}
+				}
+				cachedMacroColorOriginX = data.macroOriginX();
+				cachedMacroColorOriginZ = data.macroOriginZ();
+				lastMacroColorSampleNanos = nowNanos;
+			}
+
 			int midMinX = data.coarseOriginX();
 			int midMaxX = data.coarseOriginX() + cs * cStep;
 			int midMinZ = data.coarseOriginZ();
 			int midMaxZ = data.coarseOriginZ() + cs * cStep;
-			float maxDist = (mc.options.renderDistance().get() + 2) * 16.0f;
+			float maxDist = mc.options.renderDistance().get() * 16.0f;
 			float maxDistSq = maxDist * maxDist;
 
 			for (int x = 0; x < ms; x++) {
@@ -1183,10 +1239,19 @@ public final class RegionalWaveRenderer {
 						continue;
 					}
 
-					emitWaveVertex(vc, mat, pose, wx, mCornerY[i00], wz, u0, v0, cr, cg, cb, 255, centerLight, mCornerY, x, z, ms, ms, mStep, sea, false, mCornerCurv[i00], 0.0f);
-					emitWaveVertex(vc, mat, pose, wx, mCornerY[i01], wz + mStep, u0, v1, cr, cg, cb, 255, centerLight, mCornerY, x, z + 1, ms, ms, mStep, sea, false, mCornerCurv[i01], 0.0f);
-					emitWaveVertex(vc, mat, pose, wx + mStep, mCornerY[i11], wz + mStep, u1, v1, cr, cg, cb, 255, centerLight, mCornerY, x + 1, z + 1, ms, ms, mStep, sea, false, mCornerCurv[i11], 0.0f);
-					emitWaveVertex(vc, mat, pose, wx + mStep, mCornerY[i10], wz, u1, v0, cr, cg, cb, 255, centerLight, mCornerY, x + 1, z, ms, ms, mStep, sea, false, mCornerCurv[i10], 0.0f);
+					int macroRgb = sampleBilerpColor(
+						cachedMacroColor, mColorGrid + 1, mColorGrid + 1,
+						(float) (wx + 8 - data.macroOriginX()) / mColorStep,
+						(float) (wz + 8 - data.macroOriginZ()) / mColorStep
+					);
+					int mr = (macroRgb >> 16) & 0xFF;
+					int mg = (macroRgb >> 8) & 0xFF;
+					int mb = macroRgb & 0xFF;
+
+					emitWaveVertex(vc, mat, pose, wx, mCornerY[i00], wz, u0, v0, mr, mg, mb, 255, centerLight, mCornerY, x, z, ms, ms, mStep, sea, false, mCornerCurv[i00], 0.0f);
+					emitWaveVertex(vc, mat, pose, wx, mCornerY[i01], wz + mStep, u0, v1, mr, mg, mb, 255, centerLight, mCornerY, x, z + 1, ms, ms, mStep, sea, false, mCornerCurv[i01], 0.0f);
+					emitWaveVertex(vc, mat, pose, wx + mStep, mCornerY[i11], wz + mStep, u1, v1, mr, mg, mb, 255, centerLight, mCornerY, x + 1, z + 1, ms, ms, mStep, sea, false, mCornerCurv[i11], 0.0f);
+					emitWaveVertex(vc, mat, pose, wx + mStep, mCornerY[i10], wz, u1, v0, mr, mg, mb, 255, centerLight, mCornerY, x + 1, z, ms, ms, mStep, sea, false, mCornerCurv[i10], 0.0f);
 				}
 			}
 		}
