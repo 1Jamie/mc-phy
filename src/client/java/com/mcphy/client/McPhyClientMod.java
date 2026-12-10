@@ -20,11 +20,17 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
+import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.minecraft.client.renderer.entity.EntityRenderers;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 
 public class McPhyClientMod implements ClientModInitializer {
 	private static int vesselMineCooldown = 0;
@@ -72,6 +78,20 @@ public class McPhyClientMod implements ClientModInitializer {
 			DeckCollisionHandler.onClientDisconnect();
 		});
 
+		UseEntityCallback.EVENT.register((player, world, hand, entity, hitResult) -> {
+			if (world.isClientSide() && entity instanceof PhysicsVesselEntity vessel) {
+				sendClientVesselRay(player, vessel);
+			}
+			return InteractionResult.PASS;
+		});
+
+		AttackEntityCallback.EVENT.register((player, world, hand, entity, hitResult) -> {
+			if (world.isClientSide() && entity instanceof PhysicsVesselEntity vessel) {
+				sendClientVesselRay(player, vessel);
+			}
+			return InteractionResult.PASS;
+		});
+
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			WeatherClientState.tick();
 			WeatherAudioAndParticles.tick(client);
@@ -93,5 +113,25 @@ public class McPhyClientMod implements ClientModInitializer {
 				vesselMineCooldown = 0;
 			}
 		});
+	}
+
+	private static void sendClientVesselRay(net.minecraft.world.entity.player.Player player, PhysicsVesselEntity vessel) {
+		float pt = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);
+		Quaternionf rot = new Quaternionf();
+		vessel.getInterpolatedRotation(pt, rot);
+		Quaternionf invRot = new Quaternionf(rot).invert();
+		Vec3 eye = player.getEyePosition(pt);
+		Vec3 look = player.getLookAngle();
+		Vector3f origin = new Vector3f(
+			(float) (eye.x - vessel.getInterpolatedX(pt)),
+			(float) (eye.y - vessel.getInterpolatedY(pt)),
+			(float) (eye.z - vessel.getInterpolatedZ(pt))
+		).rotate(invRot).add(vessel.getComLocal());
+		Vector3f dir = new Vector3f((float) look.x, (float) look.y, (float) look.z)
+			.rotate(invRot)
+			.normalize();
+		ClientPlayNetworking.send(new ModPayloads.VesselRayPayload(
+			vessel.getId(), origin.x, origin.y, origin.z, dir.x, dir.y, dir.z
+		));
 	}
 }

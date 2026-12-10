@@ -17,7 +17,7 @@ const CD_LATERAL: f32 = 2.0;
 const CD_BALLAST_LATERAL: f32 = 3.2;
 const CD_VERTICAL: f32 = 2.2;
 const DEFAULT_SEA_LEVEL: f32 = 63.0;
-const HF_PAD: i32 = 8;
+const HF_PAD: i32 = 12;
 
 pub struct AnchorPoint {
     pub local_pos: [i16; 3],
@@ -344,26 +344,36 @@ impl LocalFluid {
                             }
                         };
 
-                        // Bow wave: only exposed leading hull faces push water ahead & outward into Kelvin shoulders
+                        // Bow wave: quadratic Froude-style speed scaling + exposed bow bluntness.
+                        // Tapered bows slice with a sleek crest; flat bulkheads push a broad standing wave.
                         if lead_strength > 0.01 {
-                            let bow_mag = horiz_len.min(9.0) * alpha * 0.24 * lead_strength * foil_scale;
+                            let u = horiz_len.min(12.0);
+                            let bow_factor = (lead_strength / 2.1).clamp(0.22, 1.15);
+                            let bow_mag = (0.042 * u * u + 0.06 * u) * alpha * bow_factor * foil_scale;
                             add_src(&mut self.source, gx + fx, gz + fz, bow_mag * 0.75);
-                            add_src(&mut self.source, gx + fx + px, gz + fz + pz, bow_mag * 0.30);
-                            add_src(&mut self.source, gx + fx - px, gz + fz - pz, bow_mag * 0.30);
+                            add_src(&mut self.source, gx + px, gz + pz, bow_mag * 0.30);
+                            add_src(&mut self.source, gx - px, gz - pz, bow_mag * 0.30);
                         }
 
-                        // Stern wake: only exposed trailing stern faces & active props pull a trough + V-wake
+                        // Stern wake: exposed trailing transom suction + rooster-tail V-wake behind stern
                         if trail_strength > 0.01 {
-                            let stern_mag = horiz_len.min(9.0) * alpha * 0.18 * trail_strength * foil_scale;
+                            let u = horiz_len.min(12.0);
+                            let stern_factor = (trail_strength / 2.1).clamp(0.25, 1.15);
+                            let stern_mag = (0.035 * u * u + 0.05 * u) * alpha * stern_factor * foil_scale;
                             add_src(&mut self.source, gx - fx, gz - fz, -stern_mag * 0.85);
-                            add_src(&mut self.source, gx - 2 * fx + px, gz - 2 * fz + pz, stern_mag * 0.32);
-                            add_src(&mut self.source, gx - 2 * fx - px, gz - 2 * fz - pz, stern_mag * 0.32);
+                            add_src(&mut self.source, gx - 2 * fx, gz - 2 * fz, stern_mag * 0.40);
+                            add_src(&mut self.source, gx - 2 * fx + px, gz - 2 * fz + pz, stern_mag * 0.28);
+                            add_src(&mut self.source, gx - 2 * fx - px, gz - 2 * fz - pz, stern_mag * 0.28);
                         }
 
+                        // Propeller wash scaled by submergence depth (shallow props churn the surface hard;
+                        // deep-keel props dissipate before reaching the surface)
                         if (v.flags & (FLAG_PROP | FLAG_POWER_ACTIVE)) == (FLAG_PROP | FLAG_POWER_ACTIVE) {
                             let power_scale = prop_power_scale(v.flags);
-                            add_src(&mut self.source, gx - fx, gz - fz, -0.22 * power_scale * alpha);
-                            add_src(&mut self.source, gx - 2 * fx, gz - 2 * fz, 0.16 * power_scale * alpha);
+                            let prop_depth = (h_water - p_world.y).max(0.0);
+                            let surface_churn = alpha * (-prop_depth * 0.65).exp() * power_scale;
+                            add_src(&mut self.source, gx - fx, gz - fz, -0.28 * surface_churn);
+                            add_src(&mut self.source, gx - 2 * fx, gz - 2 * fz, 0.22 * surface_churn);
                         }
                     }
                 }
@@ -703,7 +713,7 @@ impl LocalFluid {
 
         // 3. 2D Shallow-Water step with Dirichlet outer 2-cell ring + 3-cell sponge damping
         let wave_c2 = 6.0f32;
-        let damping = 0.96f32;
+        let damping = 0.994f32;
         let sx_u = self.size_x as u32;
         let sz_u = self.size_z as u32;
 
@@ -754,7 +764,7 @@ impl LocalFluid {
                     let coupling = if edge_dist <= 4 {
                         0.15 * (5 - edge_dist) as f32 * sub_dt * 10.0
                     } else {
-                        (1.4 * sub_dt).min(0.12)
+                        (0.55 * sub_dt).min(0.05)
                     };
                     h_new += (reg_h - h_new) * coupling;
 

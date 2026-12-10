@@ -464,12 +464,60 @@ public final class ModPayloads {
 		}
 	}
 
+	public record VesselRayPayload(
+		int entityId,
+		float ox, float oy, float oz,
+		float dx, float dy, float dz
+	) implements CustomPacketPayload {
+		public static final Type<VesselRayPayload> TYPE = new Type<>(McPhyMod.id("vessel_ray"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, VesselRayPayload> CODEC =
+			StreamCodec.of(VesselRayPayload::write, VesselRayPayload::read);
+
+		private static void write(RegistryFriendlyByteBuf buf, VesselRayPayload p) {
+			buf.writeVarInt(p.entityId);
+			buf.writeFloat(p.ox);
+			buf.writeFloat(p.oy);
+			buf.writeFloat(p.oz);
+			buf.writeFloat(p.dx);
+			buf.writeFloat(p.dy);
+			buf.writeFloat(p.dz);
+		}
+
+		private static VesselRayPayload read(RegistryFriendlyByteBuf buf) {
+			return new VesselRayPayload(
+				buf.readVarInt(),
+				buf.readFloat(),
+				buf.readFloat(),
+				buf.readFloat(),
+				buf.readFloat(),
+				buf.readFloat(),
+				buf.readFloat()
+			);
+		}
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
 	public static void initialize() {
 		PayloadTypeRegistry.clientboundPlay().register(VesselSyncPayload.TYPE, VesselSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(RegionalWavePayload.TYPE, RegionalWavePayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(WeatherSyncPayload.TYPE, WeatherSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(TetherSyncPayload.TYPE, TetherSyncPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(VesselControlPayload.TYPE, VesselControlPayload.CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(VesselRayPayload.TYPE, VesselRayPayload.CODEC);
+
+		ServerPlayNetworking.registerGlobalReceiver(VesselRayPayload.TYPE, (payload, context) -> {
+			context.server().execute(() -> {
+				Entity target = context.player().level().getEntity(payload.entityId());
+				if (target instanceof PhysicsVesselEntity vessel) {
+					vessel.recordClientRay(context.player().getUUID(), payload.ox(), payload.oy(), payload.oz(), payload.dx(), payload.dy(), payload.dz());
+				}
+			});
+		});
 
 		ServerPlayNetworking.registerGlobalReceiver(VesselControlPayload.TYPE, (payload, context) -> {
 			context.server().execute(() -> {

@@ -1679,6 +1679,16 @@ impl RegionalWaveGrid {
 }
 
 #[inline]
+fn fast_sin(x: f32) -> f32 {
+    const INV_TAU: f32 = std::f32::consts::FRAC_1_PI * 0.5;
+    const TAU: f32 = std::f32::consts::TAU;
+    const PI: f32 = std::f32::consts::PI;
+    let wrapped = x - (x * INV_TAU + 0.5).floor() * TAU;
+    let p = wrapped * (4.0 / PI) - wrapped * wrapped.abs() * (4.0 / (PI * PI));
+    0.225 * (p * p.abs() - p) + p
+}
+
+#[inline]
 fn mid_wave_offset_phased(
     rp: Vec2,
     amp: f32,
@@ -1687,11 +1697,12 @@ fn mid_wave_offset_phased(
     phase_1: f32,
     phase_2: f32,
 ) -> f32 {
-    let w1 = (k1.dot(rp) - phase_1).sin();
-    let w2 = (k2.dot(rp) - phase_2).sin();
+    let w1 = fast_sin(k1.dot(rp) - phase_1);
+    let w2 = fast_sin(k2.dot(rp) - phase_2);
     let raw = 0.68 * w1 + 0.32 * w2;
     let norm = (0.5 + 0.5 * raw).clamp(0.0, 1.0);
-    amp * (norm.powf(1.45) * 2.0 - 0.88)
+    let skewed = norm * norm.sqrt() * 2.0 - 0.88;
+    amp * skewed
 }
 
 #[inline]
@@ -1708,13 +1719,13 @@ fn swell_target_phased(
     phase_2: f32,
     phase_3: f32,
 ) -> f32 {
-    let w1 = (k1.dot(rp) - phase_1).sin();
-    let w2 = (k2.dot(rp) - phase_2).sin();
-    let w3 = (k3.dot(rp) - phase_3).sin();
+    let w1 = fast_sin(k1.dot(rp) - phase_1);
+    let w2 = fast_sin(k2.dot(rp) - phase_2);
+    let w3 = fast_sin(k3.dot(rp) - phase_3);
     let raw = 0.62 * w1 + (0.38 - chop_weight) * w2 + chop_weight * w3;
-    // Gerstner-style crest sharpening: steeper wave crests, flatter troughs
+    // Gerstner-style crest sharpening: steeper wave crests, flatter troughs (x * sqrt(x) avoids libm::powf)
     let norm = (0.5 + 0.5 * raw).clamp(0.0, 1.0);
-    let skewed = norm.powf(1.45) * 2.0 - 0.88;
+    let skewed = norm * norm.sqrt() * 2.0 - 0.88;
     mean_sea + swell_amp * skewed
 }
 
@@ -1925,8 +1936,17 @@ impl RegionalWaterManager {
         weather: &WeatherSystem,
         sim_time: f32,
     ) {
-        for grid in &mut self.clusters {
-            grid.substep(sub_dt, sea_level, weather, sim_time);
+        if self.clusters.len() >= 2 {
+            use rayon::prelude::*;
+            crate::worker_pool().install(|| {
+                self.clusters.par_iter_mut().for_each(|grid| {
+                    grid.substep(sub_dt, sea_level, weather, sim_time);
+                });
+            });
+        } else {
+            for grid in &mut self.clusters {
+                grid.substep(sub_dt, sea_level, weather, sim_time);
+            }
         }
     }
 

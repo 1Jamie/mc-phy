@@ -81,14 +81,28 @@ public class PhysicsVesselEntity extends Entity {
 	private int hfSizeX;
 	private int hfSizeZ;
 	private float[] heightfield = new float[0];
+	private int prevHfOriginX;
+	private int prevHfOriginZ;
+	private int prevHfSizeX;
+	private int prevHfSizeZ;
+	private float[] prevHeightfield = new float[0];
+	private long lastHfSyncNanos = 0L;
 	private float floodFraction;
 	private float interiorWaterY = 53.0f;
 	private float seaLevel = 62.8889f;
 	private boolean isWreck;
 	private boolean dirtyPalette = true;
 	private HullPocketHelper.Result dryPockets = HullPocketHelper.Result.EMPTY;
+	private List<ModPayloads.VoxelEntry> wakeEmitters = List.of();
 	private final Map<UUID, Integer> dismantleConfirmTicks = new HashMap<>();
 	private final Map<UUID, MiningProgress> miningProgress = new HashMap<>();
+	private final Map<UUID, ClientRay> clientRays = new HashMap<>();
+
+	private static final class ClientRay {
+		final Vector3f origin = new Vector3f();
+		final Vector3f dir = new Vector3f();
+		int tick;
+	}
 
 	private static final class MiningProgress {
 		long posKey;
@@ -268,6 +282,12 @@ public class PhysicsVesselEntity extends Entity {
 		this.linVel.set(payload.vx(), payload.vy(), payload.vz());
 		this.angVel.set(payload.wx(), payload.wy(), payload.wz());
 		this.comLocal.set(payload.comX(), payload.comY(), payload.comZ());
+		this.prevHfOriginX = this.hfOriginX;
+		this.prevHfOriginZ = this.hfOriginZ;
+		this.prevHfSizeX = this.hfSizeX;
+		this.prevHfSizeZ = this.hfSizeZ;
+		this.prevHeightfield = this.heightfield;
+		this.lastHfSyncNanos = System.nanoTime();
 		this.hfOriginX = payload.hfOriginX();
 		this.hfOriginZ = payload.hfOriginZ();
 		this.hfSizeX = payload.hfSizeX();
@@ -281,6 +301,7 @@ public class PhysicsVesselEntity extends Entity {
 			this.voxels.clear();
 			this.voxels.addAll(payload.voxels());
 			this.dryPockets = HullPocketHelper.compute(this.voxels);
+			rebuildWakeEmitters();
 		}
 		updateWorldBoundingBox();
 	}
@@ -341,9 +362,10 @@ public class PhysicsVesselEntity extends Entity {
 			return InteractionResult.SUCCESS;
 		}
 
+		double reach = player.getAbilities().instabuild ? 5.0 : 4.5;
 		ItemStack held = player.getItemInHand(hand);
 		if (player.isShiftKeyDown() && (held.is(ItemTags.AXES) || held.is(ItemTags.PICKAXES))) {
-			VoxelHit hit = raycastLocalVoxel(player, 6.0, true);
+			VoxelHit hit = raycastLocalVoxel(player, reach, true);
 			if (hit != null && (hit.voxel.flags() & PhysicsHelmBlock.FLAG_HELM) != 0) {
 				Integer prevTick = dismantleConfirmTicks.get(player.getUUID());
 				if (prevTick != null && (this.tickCount - prevTick) <= 60) {
@@ -358,7 +380,7 @@ public class PhysicsVesselEntity extends Entity {
 		}
 
 		if (held.is(Items.LEAD)) {
-			VoxelHit hit = raycastLocalVoxel(player, 6.0, true);
+			VoxelHit hit = raycastLocalVoxel(player, reach, true);
 			if (hit != null && MooringHandler.handleVesselLeadInteract(
 				serverLevel, player, held, this,
 				hit.voxel.lx(), hit.voxel.ly(), hit.voxel.lz()
@@ -422,8 +444,11 @@ public class PhysicsVesselEntity extends Entity {
 			}
 		}
 
-		if (!player.isShiftKeyDown() && !held.is(Items.BUCKET) && !held.is(Items.WATER_BUCKET)) {
-			VoxelHit hit = raycastLocalVoxel(player, 6.0, true);
+		boolean allowInteractiveWhileSneaking = !(held.getItem() instanceof BlockItem)
+			|| com.mcphy.physics.DeckCollisionHandler.isOnVesselLadder(player);
+		if ((!player.isShiftKeyDown() || allowInteractiveWhileSneaking)
+			&& !held.is(Items.BUCKET) && !held.is(Items.WATER_BUCKET)) {
+			VoxelHit hit = raycastLocalVoxel(player, reach, true);
 			if (hit != null) {
 				if (Block.stateById(hit.voxel.blockStateId()).getBlock() instanceof AbstractFurnaceBlock) {
 					long fKey = HullPocketHelper.packPos(hit.voxel.lx(), hit.voxel.ly(), hit.voxel.lz());
@@ -442,7 +467,7 @@ public class PhysicsVesselEntity extends Entity {
 
 		if (held.getItem() instanceof BlockItem blockItem) {
 			boolean placingClimbable = blockItem.getBlock().defaultBlockState().is(net.minecraft.tags.BlockTags.CLIMBABLE);
-			VoxelHit hit = raycastLocalVoxel(player, 6.0, !placingClimbable);
+			VoxelHit hit = raycastLocalVoxel(player, reach, !placingClimbable);
 			if (hit == null) {
 				return InteractionResult.PASS;
 			}
@@ -671,7 +696,8 @@ public class PhysicsVesselEntity extends Entity {
 		if (!(source.getEntity() instanceof Player player)) {
 			return false;
 		}
-		VoxelHit hit = raycastLocalVoxel(player, 6.0);
+		double reach = player.getAbilities().instabuild ? 5.0 : 4.5;
+		VoxelHit hit = raycastLocalVoxel(player, reach);
 		if (hit == null) {
 			return false;
 		}
@@ -822,20 +848,43 @@ public class PhysicsVesselEntity extends Entity {
 		return raycastLocalVoxel(player, maxDist, false);
 	}
 
-	private VoxelHit raycastLocalVoxel(Player player, double maxDist, boolean skipClimbable) {
-		Quaternionf invRot = new Quaternionf(rotation).invert();
-		Vec3 eye = player.getEyePosition();
-		Vec3 look = player.getLookAngle();
+	public void recordClientRay(UUID playerId, float ox, float oy, float oz, float dx, float dy, float dz) {
+		if (!Float.isFinite(ox) || !Float.isFinite(oy) || !Float.isFinite(oz)
+			|| !Float.isFinite(dx) || !Float.isFinite(dy) || !Float.isFinite(dz)) {
+			return;
+		}
+		float lenSq = dx * dx + dy * dy + dz * dz;
+		if (lenSq < 1e-6f) {
+			return;
+		}
+		ClientRay ray = clientRays.computeIfAbsent(playerId, k -> new ClientRay());
+		ray.origin.set(ox, oy, oz);
+		ray.dir.set(dx, dy, dz).normalize();
+		ray.tick = this.tickCount;
+	}
 
-		Vector3f rayOrigin = new Vector3f(
-			(float) (eye.x - getX()),
-			(float) (eye.y - getY()),
-			(float) (eye.z - getZ())
-		).rotate(invRot).add(comLocal);
+	public VoxelHit raycastLocalVoxel(Player player, double maxDist, boolean skipClimbable) {
+		Vector3f rayOrigin;
+		Vector3f rayDir;
+		ClientRay cr = clientRays.get(player.getUUID());
+		if (cr != null && Math.abs(this.tickCount - cr.tick) <= 3) {
+			rayOrigin = new Vector3f(cr.origin);
+			rayDir = new Vector3f(cr.dir);
+		} else {
+			Quaternionf invRot = new Quaternionf(rotation).invert();
+			Vec3 eye = player.getEyePosition();
+			Vec3 look = player.getLookAngle();
 
-		Vector3f rayDir = new Vector3f((float) look.x, (float) look.y, (float) look.z)
-			.rotate(invRot)
-			.normalize();
+			rayOrigin = new Vector3f(
+				(float) (eye.x - getX()),
+				(float) (eye.y - getY()),
+				(float) (eye.z - getZ())
+			).rotate(invRot).add(comLocal);
+
+			rayDir = new Vector3f((float) look.x, (float) look.y, (float) look.z)
+				.rotate(invRot)
+				.normalize();
+		}
 
 		float bestT = (float) maxDist;
 		VoxelHit bestHit = null;
@@ -883,24 +932,6 @@ public class PhysicsVesselEntity extends Entity {
 						maxY = (v.ly() - 0.5f) + (float) b.maxY;
 						minZ = (v.lz() - 0.5f) + (float) b.minZ;
 						maxZ = (v.lz() - 0.5f) + (float) b.maxZ;
-						// Forgiving switch/trapdoor hit padding during interactions on a rocking hull
-						if (skipClimbable && (bs.getBlock() instanceof LeverBlock || bs.getBlock() instanceof ButtonBlock)) {
-							float pad = 0.14f;
-							minX = Math.max(v.lx() - 0.5f, minX - pad);
-							maxX = Math.min(v.lx() + 0.5f, maxX + pad);
-							minY = Math.max(v.ly() - 0.5f, minY - pad);
-							maxY = Math.min(v.ly() + 0.5f, maxY + pad);
-							minZ = Math.max(v.lz() - 0.5f, minZ - pad);
-							maxZ = Math.min(v.lz() + 0.5f, maxZ + pad);
-						} else if (skipClimbable && bs.getBlock() instanceof TrapDoorBlock) {
-							float pad = 0.06f;
-							minX = Math.max(v.lx() - 0.5f, minX - pad);
-							maxX = Math.min(v.lx() + 0.5f, maxX + pad);
-							minY = Math.max(v.ly() - 0.5f, minY - pad);
-							maxY = Math.min(v.ly() + 0.5f, maxY + pad);
-							minZ = Math.max(v.lz() - 0.5f, minZ - pad);
-							maxZ = Math.min(v.lz() + 0.5f, maxZ + pad);
-						}
 					}
 				} catch (Exception ignored) {
 				}
@@ -972,7 +1003,7 @@ public class PhysicsVesselEntity extends Entity {
 				if (tmin > tmax) continue;
 			}
 
-			if ((isInteractive || tmin > 1e-4f) && tmin < bestT) {
+			if (tmin > 1e-4f && tmin < bestT) {
 				bestT = tmin;
 				bestHit = new VoxelHit(
 					i, v, hitFaceX, hitFaceY, hitFaceZ,
@@ -1481,6 +1512,66 @@ public class PhysicsVesselEntity extends Entity {
 
 	public float[] getHeightfield() {
 		return heightfield;
+	}
+
+	public List<ModPayloads.VoxelEntry> getWakeEmitters() {
+		return wakeEmitters;
+	}
+
+	private void rebuildWakeEmitters() {
+		if (voxels.isEmpty()) {
+			wakeEmitters = List.of();
+			return;
+		}
+		java.util.Set<Long> solid = new java.util.HashSet<>(voxels.size() * 2);
+		for (ModPayloads.VoxelEntry ve : voxels) {
+			if ((ve.flags() & 1) != 0) {
+				solid.add(HullPocketHelper.packPos(ve.lx(), ve.ly(), ve.lz()));
+			}
+		}
+		List<ModPayloads.VoxelEntry> out = new ArrayList<>();
+		for (ModPayloads.VoxelEntry ve : voxels) {
+			if ((ve.flags() & 1) == 0) {
+				continue;
+			}
+			boolean isProp = (ve.flags() & PhysicsHelmBlock.FLAG_PROP) != 0;
+			if (isProp) {
+				out.add(ve);
+				continue;
+			}
+			// Keep only outer horizontal hull shell voxels (skip interior deck/bulkhead blocks)
+			if (!solid.contains(HullPocketHelper.packPos(ve.lx() + 1, ve.ly(), ve.lz()))
+				|| !solid.contains(HullPocketHelper.packPos(ve.lx() - 1, ve.ly(), ve.lz()))
+				|| !solid.contains(HullPocketHelper.packPos(ve.lx(), ve.ly(), ve.lz() + 1))
+				|| !solid.contains(HullPocketHelper.packPos(ve.lx(), ve.ly(), ve.lz() - 1))) {
+				out.add(ve);
+			}
+		}
+		wakeEmitters = out;
+	}
+
+	/**
+	 * Samples the vessel's LocalFluid heightfield at (worldX, worldZ) with smooth
+	 * 20 Hz -> 60+ FPS temporal interpolation between the previous and latest syncs.
+	 */
+	public float sampleInterpolatedHeightfield(int worldX, int worldZ, float fallback, long nowNanos) {
+		int lx = worldX - hfOriginX;
+		int lz = worldZ - hfOriginZ;
+		if (lx < 0 || lz < 0 || lx >= hfSizeX || lz >= hfSizeZ || heightfield.length < hfSizeX * hfSizeZ) {
+			return fallback;
+		}
+		float cur = heightfield[lx * hfSizeZ + lz];
+		if (prevHeightfield.length < prevHfSizeX * prevHfSizeZ || prevHfSizeX <= 0 || prevHfSizeZ <= 0 || lastHfSyncNanos == 0L) {
+			return cur;
+		}
+		int plx = worldX - prevHfOriginX;
+		int plz = worldZ - prevHfOriginZ;
+		if (plx < 0 || plz < 0 || plx >= prevHfSizeX || plz >= prevHfSizeZ) {
+			return cur;
+		}
+		float prev = prevHeightfield[plx * prevHfSizeZ + plz];
+		float alpha = Math.max(0.0f, Math.min(1.0f, (nowNanos - lastHfSyncNanos) / 50_000_000.0f));
+		return prev + (cur - prev) * alpha;
 	}
 
 	public HullPocketHelper.Result getDryPockets() {

@@ -754,10 +754,11 @@ public final class DeckCollisionHandler {
 				(float) (entity.getY() - vessel.getY()),
 				(float) (entity.getZ() - vessel.getZ())
 			).rotate(invRot).add(vessel.getComLocal());
+			float headOffset = (entity instanceof Player p && p.isShiftKeyDown()) ? 1.40f : 1.70f;
 			for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
-				if (Math.abs(local.x - v.lx()) <= 0.78f
-					&& Math.abs(local.z - v.lz()) <= 0.78f
-					&& local.y + 1.50f >= v.ly() - 0.5f
+				if (Math.abs(local.x - v.lx()) <= 0.75f
+					&& Math.abs(local.z - v.lz()) <= 0.75f
+					&& local.y + headOffset >= v.ly() - 0.5f
 					&& local.y <= v.ly() + 0.5f) {
 					BlockState bs = Block.stateById(v.blockStateId());
 					if (bs.is(BlockTags.CLIMBABLE)) {
@@ -1100,7 +1101,7 @@ public final class DeckCollisionHandler {
 			float bMinY = (v.ly() - 0.5f) + (float) colShape.min(Direction.Axis.Y);
 			float bMaxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
 			if (dy <= 0.0f) {
-				if (bMaxY <= ly + 0.08f && bMaxY > targetY) {
+				if ((bMaxY <= ly + 0.08f || (bMinY < ly && bMaxY <= ly + 0.42f)) && bMaxY > targetY) {
 					targetY = bMaxY;
 					hitFloor = true;
 				}

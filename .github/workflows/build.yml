@@ -32,17 +32,15 @@ jobs:
             target: aarch64-apple-darwin
             plat: macos-aarch64
             lib: libmc_phy_core.dylib
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            plat: macos-x86_64
-            lib: libmc_phy_core.dylib
+            extra_target: x86_64-apple-darwin
+            extra_plat: macos-x86_64
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }}${{ matrix.extra_target && format(',{0}', matrix.extra_target) || '' }}
       - name: Build Rust cdylib (${{ matrix.target }})
         working-directory: rust
         run: cargo build --release --target ${{ matrix.target }}
@@ -51,6 +49,16 @@ jobs:
         with:
           name: native-${{ matrix.plat }}
           path: rust/target/${{ matrix.target }}/release/${{ matrix.lib }}
+      - name: Build Rust cdylib (${{ matrix.extra_target }})
+        if: matrix.extra_target != ''
+        working-directory: rust
+        run: cargo build --release --target ${{ matrix.extra_target }}
+      - name: Upload native artifact (${{ matrix.extra_plat }})
+        if: matrix.extra_plat != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.extra_plat }}
+          path: rust/target/${{ matrix.extra_target }}/release/${{ matrix.lib }}
 
   package-jar:
     needs: build-natives

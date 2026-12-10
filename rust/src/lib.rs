@@ -10,6 +10,24 @@ use std::slice;
 use glam::{Quat, Vec2, Vec3};
 use rapier3d::prelude::*;
 use rayon::prelude::*;
+use std::sync::OnceLock;
+
+/// Dedicated worker pool capped to half the logical cores (2..=4 threads)
+/// so multi-ship/multi-cluster stepping doesn't wake 12-16 threads unnecessarily.
+pub(crate) fn worker_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = (cores / 2).clamp(2, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("mcphy-worker-{i}"))
+            .build()
+            .expect("failed to build mc-phy rayon pool")
+    })
+}
 
 use fluid::LocalFluid;
 use hull::HullGrid;
@@ -583,40 +601,56 @@ pub unsafe extern "C" fn sim_step_weather(
         let rb_set = &world.rigid_body_set;
         let regional = &world.regional_water;
         let weather = &world.weather;
-        let forces: Vec<(RigidBodyHandle, Vec3, Vec3)> = world
-            .bodies
-            .par_iter_mut()
-            .filter_map(|(_, body)| {
-                let rb = rb_set.get(body.rb_handle)?;
-                let t = rb.translation();
-                let r = rb.rotation();
-                let lv = rb.linvel();
-                let av = rb.angvel();
+        let body_count = world.bodies.len();
+        let total_voxels: usize = world.bodies.values().map(|b| b.voxels.len()).sum();
+        let use_parallel = body_count >= 2 && (total_voxels >= 256 || body_count >= 3);
 
-                let body_pos = Vec3::new(t.x, t.y, t.z);
-                let body_rot = Quat::from_xyzw(r.i, r.j, r.k, r.w);
-                let lin_vel = Vec3::new(lv.x, lv.y, lv.z);
-                let ang_vel = Vec3::new(av.x, av.y, av.z);
-                let weather_sample = weather.sample_at(body_pos, ambient_sea_level);
+        let step_body = |body: &mut AssemblyBody| -> Option<(RigidBodyHandle, Vec3, Vec3)> {
+            let rb = rb_set.get(body.rb_handle)?;
+            let t = rb.translation();
+            let r = rb.rotation();
+            let lv = rb.linvel();
+            let av = rb.angvel();
 
-                let (net_f, net_t) = body.fluid.substep(
-                    sub_dt,
-                    body_pos,
-                    body_rot,
-                    lin_vel,
-                    ang_vel,
-                    body.com_local,
-                    &body.voxels,
-                    &body.hull,
-                    &body.control,
-                    ambient_sea_level,
-                    weather_sample.wind_3d,
-                    weather_sample.pressure_hpa,
-                    regional,
-                );
-                Some((body.rb_handle, net_f, net_t))
+            let body_pos = Vec3::new(t.x, t.y, t.z);
+            let body_rot = Quat::from_xyzw(r.i, r.j, r.k, r.w);
+            let lin_vel = Vec3::new(lv.x, lv.y, lv.z);
+            let ang_vel = Vec3::new(av.x, av.y, av.z);
+            let weather_sample = weather.sample_at(body_pos, ambient_sea_level);
+
+            let (net_f, net_t) = body.fluid.substep(
+                sub_dt,
+                body_pos,
+                body_rot,
+                lin_vel,
+                ang_vel,
+                body.com_local,
+                &body.voxels,
+                &body.hull,
+                &body.control,
+                ambient_sea_level,
+                weather_sample.wind_3d,
+                weather_sample.pressure_hpa,
+                regional,
+            );
+            Some((body.rb_handle, net_f, net_t))
+        };
+
+        let forces: Vec<(RigidBodyHandle, Vec3, Vec3)> = if use_parallel {
+            worker_pool().install(|| {
+                world
+                    .bodies
+                    .par_iter_mut()
+                    .filter_map(|(_, body)| step_body(body))
+                    .collect()
             })
-            .collect();
+        } else {
+            world
+                .bodies
+                .iter_mut()
+                .filter_map(|(_, body)| step_body(body))
+                .collect()
+        };
 
         for (handle, f, t) in forces {
             if let Some(rb) = world.rigid_body_set.get_mut(handle) {
