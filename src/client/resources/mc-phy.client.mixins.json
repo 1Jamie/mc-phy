@@ -1,9 +1,11 @@
 {
 	"required": true,
 	"package": "com.mcphy.client.mixin",
+	"plugin": "com.mcphy.client.mixin.McPhyClientMixinPlugin",
 	"compatibilityLevel": "JAVA_25",
 	"client": [
 		"FluidRendererMixin",
+		"SodiumFluidRendererMixin",
 		"CameraMixin",
 		"WeatherLevelMixin",
 		"WeatherSkyFogMixin",

@@ -476,10 +476,17 @@ public final class RegionalWaveRenderer {
 		context.submitNodeCollector().order(0).submitCustomGeometry(
 			poseStack,
 			RenderTypes.translucentMovingBlock(),
-			(pose, vc) -> renderRegionalSurface(
-				pose, vc, data, nearbyVessels,
-				(float) cam.x, (float) cam.y, (float) cam.z, (float) look.x, (float) look.z
-			)
+			(pose, vc) -> {
+				IrisCompat.beginWaterBlock(vc, data.originX(), (int) Math.floor(data.seaLevel()), data.originZ());
+				try {
+					renderRegionalSurface(
+						pose, vc, data, nearbyVessels,
+						(float) cam.x, (float) cam.y, (float) cam.z, (float) look.x, (float) look.z
+					);
+				} finally {
+					IrisCompat.endWaterBlock(vc);
+				}
+			}
 		);
 
 		poseStack.popPose();
