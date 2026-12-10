@@ -60,8 +60,8 @@ All 7 mod blocks are available in the **Functional Blocks** Creative tab:
 | **Grindstone** | Water Propeller | Pushes along its `FACING` direction when powered. Cavitates above water (`alpha = 0`) and tapers thrust smoothly to a `18.0 m/s` pitch-speed ceiling. Emits bubble particles when submerged. |
 | **Lightning Rod** | Water Propeller (Jet) | Pushes opposite to its `FACING` direction (exhaust out the tip) when powered. Cavitates above water and shares the `18.0 m/s` pitch-speed ceiling. |
 | **Aero-Lightning Rod / End Rod** | Air Propeller | Pushes opposite to its `FACING` direction when powered and airborne (`1 - alpha`), scaled by local barometric air density (`baro / 1013.25`) up to a `22.0 m/s` pitch-speed ceiling. Works in all 6 directions. |
-| **Fence Gate** | Rudder (Water & Air) | Generates lateral lift (`rudder_angle * v_fwd * |v_fwd|`) proportional to forward speed squared. Click to cycle (`Center → Port → Starboard`) or drive with redstone. (`Trapdoor` remains a regular deck hatch.) |
-| **Wool / Carpet / Banner** | Sail | Wool counts as a sail if placed at `ly >= 2` or directly above a fence; Carpets and Banners always count. Generates aerodynamic drive and heeling torque from apparent wind (`wind - v_point`) when exposed above the waterline. |
+| **Fence Gate** | Rudder (Water & Air) | Generates lateral lift (`rudder_angle * v_fwd * abs(v_fwd) * 1.8 * alpha` in water, or `* 0.85 * air_frac` when airborne) proportional to forward speed squared. Click to cycle (`Center → Port → Starboard`) or drive with redstone. (`Trapdoor` remains a regular deck hatch.) |
+| **Wool / Carpet / Banner** | Sail (+ Wind Sock) | `Wool` counts as a sail when at `ly >= 2` or directly above a fence; `Carpets` and `Banners` always count as `FLAG_SAIL` (Banners also render as physical wind-sock telltales). All sail voxels share uniform aerodynamic coefficients: `wind_exposure = air_frac * (0.20 + 0.80 * clamp(freeboard / 1.5, 0, 1))` with quadratic apparent-wind drag (`0.045 * q`) plus forward projected drive (`0.055 * q * max(0, dot(app_dir, facing_fwd))`), reduced to `0.18×` efficiency when in irons (`dot(facing_fwd, wind_dir) < -0.7`). |
 
 ---
 
@@ -99,8 +99,7 @@ Vessels run an internal redstone propagation pass (`PhysicsHelmBlock.propagateRe
 - **Ship's Anchor (`mc-phy:anchor_block`):**
   - Direct redstone into an `Anchor Block` toggles that individual anchor; redstone into the `Physics Helm` toggles all anchors on the vessel together.
 - **Trim Ballast (`mc-phy:trim_ballast`):**
-  - Manual click cycles `0..8` (`-4` light to `+4` heavy).
-  - When powered by redstone (`1..15`), maps signal strength to `0..8` (`1 → 0` lightest, `8 → 4` neutral, `15 → 8` heaviest) and returns to neutral `4` when power is removed.
+  - **Manual vs. Redstone priority:** While powered (`pwr = 1..15`), redstone overrides manual clicks—mapping signal strength to `0..8` (`round((pwr - 1) * 8 / 14)`: `1 → 0` lightest, `8 → 4` neutral, `15 → 8` heaviest) and latching the redstone-driven bit. Removing redstone power resets a redstone-driven block back to neutral `4`. When unpowered (`pwr == 0`) with no active redstone latch, manual right-clicks cycle `0..8` (`-4` light to `+4` heavy) and persist across ticks.
 
 ---
 
