@@ -71,6 +71,11 @@ public final class RegionalWaveRenderer {
 	private static float[] scratchMCornerY = new float[0];
 	private static float[] scratchMCornerCurv = new float[0];
 	private static float[] scratchMFade = new float[0];
+	private static int cachedMFadeMs = -1;
+	private static float[] scratchInterpMacroY = new float[0];
+	private static boolean[] scratchInterpMacroWet = new boolean[0];
+	private static float[] scratchInterpCoarseY = new float[0];
+	private static boolean[] scratchInterpCoarseWet = new boolean[0];
 	private static float[] scratchCCornerY = new float[0];
 	private static float[] scratchCCornerCurv = new float[0];
 	private static boolean[] scratchCAnyWet = new boolean[0];
@@ -93,6 +98,10 @@ public final class RegionalWaveRenderer {
 	private static float[] vtxTmpNx = new float[0];
 	private static float[] vtxTmpNy = new float[0];
 	private static float[] vtxTmpNz = new float[0];
+	private static WaveSnapshot cachedMidMacroSnapB = null;
+	private static final int FINE_TILE_SIZE = 8;
+	private static boolean[] fineTileVis = new boolean[0];
+	private static boolean[] fineTileHaloVis = new boolean[0];
 
 	private RegionalWaveRenderer() {
 	}
@@ -124,6 +133,7 @@ public final class RegionalWaveRenderer {
 		cachedMacroColorOriginZ = Integer.MIN_VALUE;
 		lastMacroColorSampleNanos = 0L;
 		CLAIMED_CHUNKS.clear();
+		cachedMidMacroSnapB = null;
 	}
 
 	public static void update(ModPayloads.RegionalWavePayload payload) {
@@ -654,12 +664,14 @@ public final class RegionalWaveRenderer {
 						rate = 0.0;
 					} else if (Math.abs(error) > deadbandNanos) {
 						double excess = error > 0 ? (error - deadbandNanos) : (error + deadbandNanos);
-						rate = Math.max(0.95, Math.min(1.05, 1.0 + (excess / (double) targetBufferNanos) * 0.08));
+						double minRate = bufferRemaining < 100_000_000L ? 0.85 : 0.95;
+						rate = Math.max(minRate, Math.min(1.05, 1.0 + (excess / (double) targetBufferNanos) * 0.08));
 					}
 					double clockStep = frameDtNanos * rate + renderClockFrac;
 					long whole = (long) clockStep;
 					renderClockFrac = clockStep - whole;
-					renderClockNanos = Math.min(newest.arrivalNanos, renderClockNanos + whole);
+					long nextClock = renderClockNanos + whole;
+					renderClockNanos = Math.min(newest.arrivalNanos, nextClock);
 				}
 
 				int idxA = 0;
@@ -700,144 +712,192 @@ public final class RegionalWaveRenderer {
 			}
 		}
 
-		// 0A. Precompute Tier-0 64x64 map-scale macro grid (16x16m cells -> 1024x1024 blocks)
+		// 0A + 0B. Precompute Tier-0 Macro & Tier-1 Mid corner heights at 20 Hz (once per snapshot)
 		int ms = data.macroSize();
 		float[] mh = data.macroHeights();
 		int mStep = 16;
-		float[] mCornerY = null;
-		float[] mCornerCurv = null;
-		float[] mFade = null;
 		boolean hasMacro = ms > 2 && mh.length >= ms * ms;
-		if (hasMacro) {
-			boolean canInterpMacro = prev != null
-				&& prev.macroSize() == ms
-				&& prev.macroHeights().length == mh.length;
-			float[] prevMh = canInterpMacro ? prev.macroHeights() : mh;
-			int mShiftX = canInterpMacro ? (data.macroOriginX() - prev.macroOriginX()) / mStep : 0;
-			int mShiftZ = canInterpMacro ? (data.macroOriginZ() - prev.macroOriginZ()) / mStep : 0;
-			float mHalf = ms * 0.5f;
-			int mVerts = (ms + 1) * (ms + 1);
-			if (scratchMCornerY.length < mVerts) {
-				scratchMCornerY = new float[mVerts];
-				scratchMCornerCurv = new float[mVerts];
-				scratchMFade = new float[mVerts];
-			}
-			mCornerY = scratchMCornerY;
-			mCornerCurv = scratchMCornerCurv;
-			mFade = scratchMFade;
-			java.util.Arrays.fill(mCornerCurv, 0, mVerts, 0.0f);
-			for (int vx = 0; vx <= ms; vx++) {
-				for (int vz = 0; vz <= ms; vz++) {
-					int vIdx = vx * (ms + 1) + vz;
-					float fade = radialFade(vx, vz, mHalf, mHalf);
-					mFade[vIdx] = fade;
-					float sum = 0.0f;
-					int wetCount = 0;
-					for (int dx = -1; dx <= 0; dx++) {
-						for (int dz = -1; dz <= 0; dz++) {
-							int cx = Math.max(0, Math.min(ms - 1, vx + dx));
-							int cz = Math.max(0, Math.min(ms - 1, vz + dz));
-							int idx = cx * ms + cz;
-							if (data.isMacroWet(idx)) {
-								int px = cx + mShiftX;
-								int pz = cz + mShiftZ;
-								float pVal = (canInterpMacro && px >= 0 && px < ms && pz >= 0 && pz < ms)
-									? prevMh[px * ms + pz]
-									: mh[idx];
-								float mhi = pVal + (mh[idx] - pVal) * interpT;
-								sum += mhi;
-								wetCount++;
-							}
-						}
-					}
-					mCornerY[vIdx] = wetCount == 4 ? sea + ((sum / wetCount) - sea) * fade + 0.004f : sea + 0.004f;
-				}
-			}
-			mCornerY = applyStokesWaveShaping(mCornerY, null, ms, ms, mStep, sea, mCornerCurv);
-		}
-
-		// 0B. Precompute Tier-1 64x64 mid-range coastal grid (4x4m cells -> 256x256 blocks),
-		// stitched seamlessly into macro heights along its outer 6 cells (24 blocks).
 		int cs = data.coarseSize();
 		float[] ch = data.coarseHeights();
 		int cStep = 4;
-		float[] cCornerY = null;
-		float[] cCornerCurv = null;
 		boolean hasCoarse = cs > 2 && ch.length >= cs * cs;
-		if (hasCoarse) {
-			boolean canInterpCoarse = prev != null
-				&& prev.coarseSize() == cs
-				&& prev.coarseHeights().length == ch.length;
-			boolean canHermiteCoarse = canInterpCoarse
-				&& snap0 != null && snap0.payload.coarseSize() == cs && snap0.payload.coarseHeights().length == ch.length
-				&& snap3 != null && snap3.payload.coarseSize() == cs && snap3.payload.coarseHeights().length == ch.length;
-			float[] prevCh = canInterpCoarse ? prev.coarseHeights() : ch;
-			float[] ch0Arr = canHermiteCoarse ? snap0.payload.coarseHeights() : prevCh;
-			float[] ch3Arr = canHermiteCoarse ? snap3.payload.coarseHeights() : ch;
-			int cShiftX = canInterpCoarse ? (data.coarseOriginX() - prev.coarseOriginX()) / cStep : 0;
-			int cShiftZ = canInterpCoarse ? (data.coarseOriginZ() - prev.coarseOriginZ()) / cStep : 0;
-			int c0ShiftX = canHermiteCoarse ? (data.coarseOriginX() - snap0.payload.coarseOriginX()) / cStep : 0;
-			int c0ShiftZ = canHermiteCoarse ? (data.coarseOriginZ() - snap0.payload.coarseOriginZ()) / cStep : 0;
-			int c3ShiftX = canHermiteCoarse ? (data.coarseOriginX() - snap3.payload.coarseOriginX()) / cStep : 0;
-			int c3ShiftZ = canHermiteCoarse ? (data.coarseOriginZ() - snap3.payload.coarseOriginZ()) / cStep : 0;
-			int cVerts = (cs + 1) * (cs + 1);
-			if (scratchCCornerY.length < cVerts) {
-				scratchCCornerY = new float[cVerts];
-				scratchCCornerCurv = new float[cVerts];
-				scratchCAnyWet = new boolean[cVerts];
+		boolean needMidMacroPrep = (snapB != cachedMidMacroSnapB)
+			|| (hasMacro && scratchMCornerY.length < (ms + 1) * (ms + 1))
+			|| (hasCoarse && scratchCCornerY.length < (cs + 1) * (cs + 1));
+		float[] mCornerY = hasMacro ? scratchMCornerY : null;
+		float[] mCornerCurv = hasMacro ? scratchMCornerCurv : null;
+		float[] mFade = hasMacro ? scratchMFade : null;
+		float[] cCornerY = hasCoarse ? scratchCCornerY : null;
+		float[] cCornerCurv = hasCoarse ? scratchCCornerCurv : null;
+
+		if (needMidMacroPrep) {
+			cachedMidMacroSnapB = snapB;
+			if (hasMacro) {
+				boolean canInterpMacro = prev != null
+					&& prev.macroSize() == ms
+					&& prev.macroHeights().length == mh.length;
+				float[] prevMh = canInterpMacro ? prev.macroHeights() : mh;
+				int mShiftX = canInterpMacro ? (data.macroOriginX() - prev.macroOriginX()) / mStep : 0;
+				int mShiftZ = canInterpMacro ? (data.macroOriginZ() - prev.macroOriginZ()) / mStep : 0;
+				float mHalf = ms * 0.5f;
+				int mCells = ms * ms;
+				if (scratchInterpMacroY.length < mCells) {
+					scratchInterpMacroY = new float[mCells];
+					scratchInterpMacroWet = new boolean[mCells];
+				}
+				float[] interpMacroY = scratchInterpMacroY;
+				boolean[] interpMacroWet = scratchInterpMacroWet;
+				for (int cx = 0; cx < ms; cx++) {
+					int px = cx + mShiftX;
+					boolean pxIn = canInterpMacro && px >= 0 && px < ms;
+					for (int cz = 0; cz < ms; cz++) {
+						int idx = cx * ms + cz;
+						boolean wet = data.isMacroWet(idx);
+						interpMacroWet[idx] = wet;
+						if (wet) {
+							int pz = cz + mShiftZ;
+							float pVal = (pxIn && pz >= 0 && pz < ms) ? prevMh[px * ms + pz] : mh[idx];
+							interpMacroY[idx] = pVal + (mh[idx] - pVal) * interpT;
+						}
+					}
+				}
+
+				int mVerts = (ms + 1) * (ms + 1);
+				if (scratchMCornerY.length < mVerts) {
+					scratchMCornerY = new float[mVerts];
+					scratchMCornerCurv = new float[mVerts];
+					scratchMFade = new float[mVerts];
+					cachedMFadeMs = -1;
+				}
+				mCornerY = scratchMCornerY;
+				mCornerCurv = scratchMCornerCurv;
+				mFade = scratchMFade;
+				if (cachedMFadeMs != ms) {
+					cachedMFadeMs = ms;
+					for (int vx = 0; vx <= ms; vx++) {
+						for (int vz = 0; vz <= ms; vz++) {
+							mFade[vx * (ms + 1) + vz] = radialFade(vx, vz, mHalf, mHalf);
+						}
+					}
+				}
+				java.util.Arrays.fill(mCornerCurv, 0, mVerts, 0.0f);
+				for (int vx = 0; vx <= ms; vx++) {
+					int cx0 = Math.max(0, vx - 1);
+					int cx1 = Math.min(ms - 1, vx);
+					for (int vz = 0; vz <= ms; vz++) {
+						int vIdx = vx * (ms + 1) + vz;
+						int cz0 = Math.max(0, vz - 1);
+						int cz1 = Math.min(ms - 1, vz);
+						int i00 = cx0 * ms + cz0;
+						int i01 = cx0 * ms + cz1;
+						int i10 = cx1 * ms + cz0;
+						int i11 = cx1 * ms + cz1;
+						if (interpMacroWet[i00] && interpMacroWet[i01] && interpMacroWet[i10] && interpMacroWet[i11]) {
+							float avg = (interpMacroY[i00] + interpMacroY[i01] + interpMacroY[i10] + interpMacroY[i11]) * 0.25f;
+							mCornerY[vIdx] = sea + (avg - sea) * mFade[vIdx] + 0.004f;
+						} else {
+							mCornerY[vIdx] = sea + 0.004f;
+						}
+					}
+				}
 			}
-			cCornerY = scratchCCornerY;
-			cCornerCurv = scratchCCornerCurv;
-			boolean[] cAnyWet = scratchCAnyWet;
-			java.util.Arrays.fill(cCornerCurv, 0, cVerts, 0.0f);
-			for (int vx = 0; vx <= cs; vx++) {
-				for (int vz = 0; vz <= cs; vz++) {
-					int vIdx = vx * (cs + 1) + vz;
-					float sum = 0.0f;
-					int wetCount = 0;
-					for (int dx = -1; dx <= 0; dx++) {
-						for (int dz = -1; dz <= 0; dz++) {
-							int cx = Math.max(0, Math.min(cs - 1, vx + dx));
-							int cz = Math.max(0, Math.min(cs - 1, vz + dz));
-							int idx = cx * cs + cz;
-							if (data.isCoarseWet(idx)) {
-								int px = cx + cShiftX;
-								int pz = cz + cShiftZ;
-								float p1 = (canInterpCoarse && px >= 0 && px < cs && pz >= 0 && pz < cs)
-									? prevCh[px * cs + pz]
-									: ch[idx];
-								float p2 = ch[idx];
-								if (canHermiteCoarse) {
-									int x0 = cx + c0ShiftX, z0 = cz + c0ShiftZ;
-									int x3 = cx + c3ShiftX, z3 = cz + c3ShiftZ;
-									float p0 = (x0 >= 0 && x0 < cs && z0 >= 0 && z0 < cs) ? ch0Arr[x0 * cs + z0] : p1;
-									float p3 = (x3 >= 0 && x3 < cs && z3 >= 0 && z3 < cs) ? ch3Arr[x3 * cs + z3] : p2;
-									sum += monotoneHermite(p0, p1, p2, p3, interpT);
-								} else {
-									sum += p1 + (p2 - p1) * interpT;
-								}
-								wetCount++;
+
+			if (hasCoarse) {
+				boolean canInterpCoarse = prev != null
+					&& prev.coarseSize() == cs
+					&& prev.coarseHeights().length == ch.length;
+				boolean canHermiteCoarse = canInterpCoarse
+					&& snap0 != null && snap0.payload.coarseSize() == cs && snap0.payload.coarseHeights().length == ch.length
+					&& snap3 != null && snap3.payload.coarseSize() == cs && snap3.payload.coarseHeights().length == ch.length;
+				float[] prevCh = canInterpCoarse ? prev.coarseHeights() : ch;
+				float[] ch0Arr = canHermiteCoarse ? snap0.payload.coarseHeights() : prevCh;
+				float[] ch3Arr = canHermiteCoarse ? snap3.payload.coarseHeights() : ch;
+				int cShiftX = canInterpCoarse ? (data.coarseOriginX() - prev.coarseOriginX()) / cStep : 0;
+				int cShiftZ = canInterpCoarse ? (data.coarseOriginZ() - prev.coarseOriginZ()) / cStep : 0;
+				int c0ShiftX = canHermiteCoarse ? (data.coarseOriginX() - snap0.payload.coarseOriginX()) / cStep : 0;
+				int c0ShiftZ = canHermiteCoarse ? (data.coarseOriginZ() - snap0.payload.coarseOriginZ()) / cStep : 0;
+				int c3ShiftX = canHermiteCoarse ? (data.coarseOriginX() - snap3.payload.coarseOriginX()) / cStep : 0;
+				int c3ShiftZ = canHermiteCoarse ? (data.coarseOriginZ() - snap3.payload.coarseOriginZ()) / cStep : 0;
+				int cCells = cs * cs;
+				if (scratchInterpCoarseY.length < cCells) {
+					scratchInterpCoarseY = new float[cCells];
+					scratchInterpCoarseWet = new boolean[cCells];
+				}
+				float[] interpCoarseY = scratchInterpCoarseY;
+				boolean[] interpCoarseWet = scratchInterpCoarseWet;
+				for (int cx = 0; cx < cs; cx++) {
+					int px = cx + cShiftX;
+					int x0 = cx + c0ShiftX;
+					int x3 = cx + c3ShiftX;
+					boolean pxIn = canInterpCoarse && px >= 0 && px < cs;
+					boolean x0In = canHermiteCoarse && x0 >= 0 && x0 < cs;
+					boolean x3In = canHermiteCoarse && x3 >= 0 && x3 < cs;
+					for (int cz = 0; cz < cs; cz++) {
+						int idx = cx * cs + cz;
+						boolean wet = data.isCoarseWet(idx);
+						interpCoarseWet[idx] = wet;
+						if (wet) {
+							int pz = cz + cShiftZ;
+							float p1 = (pxIn && pz >= 0 && pz < cs) ? prevCh[px * cs + pz] : ch[idx];
+							float p2 = ch[idx];
+							if (x0In && x3In) {
+								int z0 = cz + c0ShiftZ;
+								int z3 = cz + c3ShiftZ;
+								float p0 = (z0 >= 0 && z0 < cs) ? ch0Arr[x0 * cs + z0] : p1;
+								float p3 = (z3 >= 0 && z3 < cs) ? ch3Arr[x3 * cs + z3] : p2;
+								interpCoarseY[idx] = monotoneHermite(p0, p1, p2, p3, interpT);
+							} else {
+								interpCoarseY[idx] = p1 + (p2 - p1) * interpT;
 							}
 						}
 					}
-					cCornerY[vIdx] = wetCount > 0 ? (sum / wetCount) + 0.004f : sea + 0.004f;
-					cAnyWet[vIdx] = wetCount > 0;
 				}
-			}
-			cCornerY = applyStokesWaveShaping(cCornerY, null, cs, cs, cStep, sea, cCornerCurv);
-			if (hasMacro) {
+
+				int cVerts = (cs + 1) * (cs + 1);
+				if (scratchCCornerY.length < cVerts) {
+					scratchCCornerY = new float[cVerts];
+					scratchCCornerCurv = new float[cVerts];
+					scratchCAnyWet = new boolean[cVerts];
+				}
+				cCornerY = scratchCCornerY;
+				cCornerCurv = scratchCCornerCurv;
+				boolean[] cAnyWet = scratchCAnyWet;
+				java.util.Arrays.fill(cCornerCurv, 0, cVerts, 0.0f);
 				for (int vx = 0; vx <= cs; vx++) {
+					int cx0 = Math.max(0, vx - 1);
+					int cx1 = Math.min(cs - 1, vx);
 					for (int vz = 0; vz <= cs; vz++) {
 						int vIdx = vx * (cs + 1) + vz;
-						int edgeDist = Math.min(Math.min(vx, cs - vx), Math.min(vz, cs - vz));
-						if (edgeDist < 6 && cAnyWet[vIdx]) {
-							float blend = smoothstep(0.0f, 6.0f, edgeDist);
-							int wx = data.coarseOriginX() + vx * cStep;
-							int wz = data.coarseOriginZ() + vz * cStep;
-							float macroY = sampleCoarseCornerBilinear(wx, wz, mCornerY, data.macroOriginX(), data.macroOriginZ(), ms, mStep, cCornerY[vIdx]);
-							float macroCurv = sampleCoarseCornerBilinear(wx, wz, mCornerCurv, data.macroOriginX(), data.macroOriginZ(), ms, mStep, cCornerCurv[vIdx]);
-							cCornerY[vIdx] = macroY + (cCornerY[vIdx] - macroY) * blend;
-							cCornerCurv[vIdx] = macroCurv + (cCornerCurv[vIdx] - macroCurv) * blend;
+						int cz0 = Math.max(0, vz - 1);
+						int cz1 = Math.min(cs - 1, vz);
+						float sum = 0.0f;
+						int wetCount = 0;
+						int i00 = cx0 * cs + cz0;
+						int i01 = cx0 * cs + cz1;
+						int i10 = cx1 * cs + cz0;
+						int i11 = cx1 * cs + cz1;
+						if (interpCoarseWet[i00]) { sum += interpCoarseY[i00]; wetCount++; }
+						if (interpCoarseWet[i01]) { sum += interpCoarseY[i01]; wetCount++; }
+						if (interpCoarseWet[i10]) { sum += interpCoarseY[i10]; wetCount++; }
+						if (interpCoarseWet[i11]) { sum += interpCoarseY[i11]; wetCount++; }
+						cCornerY[vIdx] = wetCount > 0 ? (sum / wetCount) + 0.004f : sea + 0.004f;
+						cAnyWet[vIdx] = wetCount > 0;
+					}
+				}
+				if (hasMacro) {
+					for (int vx = 0; vx <= cs; vx++) {
+						for (int vz = 0; vz <= cs; vz++) {
+							int vIdx = vx * (cs + 1) + vz;
+							int edgeDist = Math.min(Math.min(vx, cs - vx), Math.min(vz, cs - vz));
+							if (edgeDist < 6 && cAnyWet[vIdx]) {
+								float blend = smoothstep(0.0f, 6.0f, edgeDist);
+								int wx = data.coarseOriginX() + vx * cStep;
+								int wz = data.coarseOriginZ() + vz * cStep;
+								float macroY = sampleCoarseCornerBilinear(wx, wz, mCornerY, data.macroOriginX(), data.macroOriginZ(), ms, mStep, cCornerY[vIdx]);
+								float macroCurv = sampleCoarseCornerBilinear(wx, wz, mCornerCurv, data.macroOriginX(), data.macroOriginZ(), ms, mStep, cCornerCurv[vIdx]);
+								cCornerY[vIdx] = macroY + (cCornerY[vIdx] - macroY) * blend;
+								cCornerCurv[vIdx] = macroCurv + (cCornerCurv[vIdx] - macroCurv) * blend;
+							}
 						}
 					}
 				}
@@ -865,34 +925,143 @@ public final class RegionalWaveRenderer {
 			scratchInterpCellY = new float[fineCells];
 			scratchInterpCellWet = new boolean[fineCells];
 		}
+		float ht2 = interpT * interpT;
+		float ht3 = ht2 * interpT;
+		float hh00 = 2.0f * ht3 - 3.0f * ht2 + 1.0f;
+		float hh10 = ht3 - 2.0f * ht2 + interpT;
+		float hh01 = -2.0f * ht3 + 3.0f * ht2;
+		float hh11 = ht3 - ht2;
 		float[] interpCellY = scratchInterpCellY;
 		boolean[] interpCellWet = scratchInterpCellWet;
-		java.util.Arrays.fill(interpCellWet, 0, fineCells, false);
-		for (int cx = 0; cx < sx; cx++) {
-			int px = cx + fShiftX;
-			int x0 = cx + f0ShiftX;
-			int x3 = cx + f3ShiftX;
-			boolean pxIn = canInterpFine && px >= 0 && px < sx;
-			boolean x0In = canHermiteFine && x0 >= 0 && x0 < sx;
-			boolean x3In = canHermiteFine && x3 >= 0 && x3 < sx;
-			for (int cz = 0; cz < sz; cz++) {
-				int idx = cx * sz + cz;
-				int pz = cz + fShiftZ;
-				boolean prevIn = pxIn && pz >= 0 && pz < sz;
-				boolean wetB = data.isWet(idx) || data.isClaimed(idx);
-				boolean wetA = prevIn && (prev.isWet(px * sz + pz) || prev.isClaimed(px * sz + pz));
-				if (wetB || wetA) {
-					interpCellWet[idx] = true;
-					float p2 = h[idx];
-					float p1 = (prevIn && wetA) ? prevH[px * sz + pz] : p2;
-					if (x0In && x3In && wetB && wetA) {
-						int z0 = cz + f0ShiftZ;
-						int z3 = cz + f3ShiftZ;
-						float p0 = (z0 >= 0 && z0 < sz) ? h0Arr[x0 * sz + z0] : p1;
-						float p3 = (z3 >= 0 && z3 < sz) ? h3Arr[x3 * sz + z3] : p2;
-						interpCellY[idx] = monotoneHermite(p0, p1, p2, p3, interpT);
-					} else {
-						interpCellY[idx] = p1 + (p2 - p1) * interpT;
+
+		// Precompute 8x8 tile visibility + 1-tile halo so fInterp, stokes, and Fine skip off-screen tiles
+		float rightX = -lookZ;
+		float rightZ = lookX;
+		int tilesX = (sx + FINE_TILE_SIZE - 1) / FINE_TILE_SIZE;
+		int tilesZ = (sz + FINE_TILE_SIZE - 1) / FINE_TILE_SIZE;
+		int totalTiles = tilesX * tilesZ;
+		if (fineTileVis.length < totalTiles) {
+			fineTileVis = new boolean[totalTiles];
+			fineTileHaloVis = new boolean[totalTiles];
+		}
+		for (int tx = 0; tx < tilesX; tx++) {
+			int x0 = tx * FINE_TILE_SIZE;
+			int x1 = Math.min(sx, x0 + FINE_TILE_SIZE);
+			float relX = (data.originX() + (x0 + x1) * 0.5f) - camX;
+			for (int tz = 0; tz < tilesZ; tz++) {
+				int z0 = tz * FINE_TILE_SIZE;
+				int z1 = Math.min(sz, z0 + FINE_TILE_SIZE);
+				float relZ = (data.originZ() + (z0 + z1) * 0.5f) - camZ;
+				float fwdDot = relX * lookX + relZ * lookZ;
+				boolean vis = fwdDot >= -10.0f;
+				if (vis && fwdDot > 10.0f) {
+					float sideDot = Math.abs(relX * rightX + relZ * rightZ);
+					if (sideDot > fwdDot * 1.35f + 10.0f) {
+						vis = false;
+					}
+				}
+				fineTileVis[tx * tilesZ + tz] = vis;
+			}
+		}
+		for (int tx = 0; tx < tilesX; tx++) {
+			int tx0 = Math.max(0, tx - 1);
+			int tx1 = Math.min(tilesX - 1, tx + 1);
+			for (int tz = 0; tz < tilesZ; tz++) {
+				int tz0 = Math.max(0, tz - 1);
+				int tz1 = Math.min(tilesZ - 1, tz + 1);
+				boolean halo = false;
+				for (int hx = tx0; hx <= tx1 && !halo; hx++) {
+					for (int hz = tz0; hz <= tz1; hz++) {
+						if (fineTileVis[hx * tilesZ + hz]) {
+							halo = true;
+							break;
+						}
+					}
+				}
+				fineTileHaloVis[tx * tilesZ + tz] = halo;
+			}
+		}
+
+		boolean zeroShift = canHermiteFine && fShiftX == 0 && fShiftZ == 0 && f0ShiftX == 0 && f0ShiftZ == 0 && f3ShiftX == 0 && f3ShiftZ == 0;
+		byte[] curWetMask = data.wetMask();
+		byte[] curClaimedMask = data.claimedMask();
+		byte[] prevWetMask = prev.wetMask();
+		byte[] prevClaimedMask = prev.claimedMask();
+		for (int tx = 0; tx < tilesX; tx++) {
+			int xStart = tx * FINE_TILE_SIZE;
+			int xEnd = Math.min(sx, xStart + FINE_TILE_SIZE);
+			for (int tz = 0; tz < tilesZ; tz++) {
+				int zStart = tz * FINE_TILE_SIZE;
+				int zEnd = Math.min(sz, zStart + FINE_TILE_SIZE);
+				if (!fineTileHaloVis[tx * tilesZ + tz]) {
+					for (int cx = xStart; cx < xEnd; cx++) {
+						java.util.Arrays.fill(interpCellWet, cx * sz + zStart, cx * sz + zEnd, false);
+					}
+					continue;
+				}
+				if (zeroShift) {
+					for (int cx = xStart; cx < xEnd; cx++) {
+						int row = cx * sz;
+						for (int cz = zStart; cz < zEnd; cz++) {
+							int idx = row + cz;
+							int bIdx = idx >> 3;
+							int bit = 1 << (idx & 7);
+							boolean wetB = ((curWetMask[bIdx] | curClaimedMask[bIdx]) & bit) != 0;
+							boolean wetA = ((prevWetMask[bIdx] | prevClaimedMask[bIdx]) & bit) != 0;
+							if (wetB & wetA) {
+								interpCellWet[idx] = true;
+								float p0 = h0Arr[idx];
+								float p1 = prevH[idx];
+								float p2 = h[idx];
+								float p3 = h3Arr[idx];
+								float val = hh00 * p1 + hh10 * (0.45f * (p2 - p0)) + hh01 * p2 + hh11 * (0.45f * (p3 - p1));
+								float lo = Math.min(p1, p2) - 0.12f;
+								float hi = Math.max(p1, p2) + 0.12f;
+								interpCellY[idx] = Math.max(lo, Math.min(hi, val));
+							} else if (wetB | wetA) {
+								interpCellWet[idx] = true;
+								float p2 = h[idx];
+								float p1 = wetA ? prevH[idx] : p2;
+								interpCellY[idx] = p1 + (p2 - p1) * interpT;
+							} else {
+								interpCellWet[idx] = false;
+							}
+						}
+					}
+				} else {
+					for (int cx = xStart; cx < xEnd; cx++) {
+						int px = cx + fShiftX;
+						int x0 = cx + f0ShiftX;
+						int x3 = cx + f3ShiftX;
+						boolean pxIn = canInterpFine && px >= 0 && px < sx;
+						boolean x0In = canHermiteFine && x0 >= 0 && x0 < sx;
+						boolean x3In = canHermiteFine && x3 >= 0 && x3 < sx;
+						for (int cz = zStart; cz < zEnd; cz++) {
+							int idx = cx * sz + cz;
+							int pz = cz + fShiftZ;
+							boolean prevIn = pxIn && pz >= 0 && pz < sz;
+							boolean wetB = data.isWet(idx) || data.isClaimed(idx);
+							boolean wetA = prevIn && (prev.isWet(px * sz + pz) || prev.isClaimed(px * sz + pz));
+							if (wetB || wetA) {
+								interpCellWet[idx] = true;
+								float p2 = h[idx];
+								float p1 = (prevIn && wetA) ? prevH[px * sz + pz] : p2;
+								if (x0In && x3In && wetB && wetA) {
+									int z0 = cz + f0ShiftZ;
+									int z3 = cz + f3ShiftZ;
+									float p0 = (z0 >= 0 && z0 < sz) ? h0Arr[x0 * sz + z0] : p1;
+									float p3 = (z3 >= 0 && z3 < sz) ? h3Arr[x3 * sz + z3] : p2;
+									float val = hh00 * p1 + hh10 * (0.45f * (p2 - p0)) + hh01 * p2 + hh11 * (0.45f * (p3 - p1));
+									float lo = Math.min(p1, p2) - 0.12f;
+									float hi = Math.max(p1, p2) + 0.12f;
+									interpCellY[idx] = Math.max(lo, Math.min(hi, val));
+								} else {
+									interpCellY[idx] = p1 + (p2 - p1) * interpT;
+								}
+							} else {
+								interpCellWet[idx] = false;
+							}
+						}
 					}
 				}
 			}
@@ -914,32 +1083,55 @@ public final class RegionalWaveRenderer {
 		boolean[] cornerShore = scratchCornerShore;
 		java.util.Arrays.fill(cornerCurv, 0, fineVerts, 0.0f);
 		java.util.Arrays.fill(cornerWet, 0, fineVerts, false);
-		java.util.Arrays.fill(cornerFullWet, 0, fineVerts, false);
 		java.util.Arrays.fill(cornerShore, 0, fineVerts, false);
 
-		for (int vx = 0; vx <= sx; vx++) {
-			for (int vz = 0; vz <= sz; vz++) {
-				int vIdx = vx * (sz + 1) + vz;
-				float sum = 0.0f;
-				int wetCount = 0;
-				for (int dx = -1; dx <= 0; dx++) {
-					for (int dz = -1; dz <= 0; dz++) {
-						int cx = Math.max(0, Math.min(sx - 1, vx + dx));
-						int cz = Math.max(0, Math.min(sz - 1, vz + dz));
-						int idx = cx * sz + cz;
-						if (interpCellWet[idx]) {
-							sum += interpCellY[idx];
-							wetCount++;
+		int rowStride = sz + 1;
+		for (int tx = 0; tx < tilesX; tx++) {
+			int vxStart = tx * FINE_TILE_SIZE;
+			int vxEnd = (tx == tilesX - 1) ? sx : (vxStart + FINE_TILE_SIZE - 1);
+			for (int tz = 0; tz < tilesZ; tz++) {
+				if (!fineTileHaloVis[tx * tilesZ + tz]) {
+					continue;
+				}
+				int vzStart = tz * FINE_TILE_SIZE;
+				int vzEnd = (tz == tilesZ - 1) ? sz : (vzStart + FINE_TILE_SIZE - 1);
+				for (int vx = vxStart; vx <= vxEnd; vx++) {
+					int cx0 = Math.max(0, vx - 1);
+					int cx1 = Math.min(sx - 1, vx);
+					int row0 = cx0 * sz;
+					int row1 = cx1 * sz;
+					int vRow = vx * rowStride;
+					for (int vz = vzStart; vz <= vzEnd; vz++) {
+						int vIdx = vRow + vz;
+						int cz0 = Math.max(0, vz - 1);
+						int cz1 = Math.min(sz - 1, vz);
+						float sum = 0.0f;
+						int wetCount = 0;
+						int i00 = row0 + cz0;
+						int i01 = row0 + cz1;
+						int i10 = row1 + cz0;
+						int i11 = row1 + cz1;
+						if (interpCellWet[i00]) { sum += interpCellY[i00]; wetCount++; }
+						if (interpCellWet[i01]) { sum += interpCellY[i01]; wetCount++; }
+						if (interpCellWet[i10]) { sum += interpCellY[i10]; wetCount++; }
+						if (interpCellWet[i11]) { sum += interpCellY[i11]; wetCount++; }
+						if (wetCount == 4) {
+							cornerY[vIdx] = (sum * 0.25f) + 0.005f;
+							cornerWet[vIdx] = true;
+							cornerFullWet[vIdx] = true;
+							cornerShore[vIdx] = false;
+						} else if (wetCount > 0) {
+							cornerY[vIdx] = (sum / wetCount) + 0.005f;
+							cornerWet[vIdx] = true;
+							cornerFullWet[vIdx] = false;
+							cornerShore[vIdx] = true;
+						} else {
+							cornerY[vIdx] = sea + 0.005f;
+							cornerWet[vIdx] = false;
+							cornerFullWet[vIdx] = false;
+							cornerShore[vIdx] = false;
 						}
 					}
-				}
-				if (wetCount > 0) {
-					cornerY[vIdx] = (sum / wetCount) + 0.005f;
-					cornerWet[vIdx] = true;
-					cornerFullWet[vIdx] = wetCount == 4;
-					cornerShore[vIdx] = wetCount < 4;
-				} else {
-					cornerY[vIdx] = sea + 0.005f;
 				}
 			}
 		}
@@ -1048,23 +1240,45 @@ public final class RegionalWaveRenderer {
 			}
 		}
 
-		cornerY = applyStokesWaveShaping(cornerY, cornerWet, sx, sz, 1.0f, sea, cornerCurv);
+		cornerY = applyStokesAndPrecomputeFine(cornerY, cornerWet, cornerShore, sx, sz, sea, cornerCurv, fineTileVis, fineTileHaloVis, tilesX, tilesZ);
 
-		// Feather outer 24 blocks of Fine into Mid
+		// Feather outer 16 blocks of Fine into Mid (fineTileVis border tiles only, zero overlap)
 		if (hasCoarse) {
-			for (int vx = 0; vx <= sx; vx++) {
-				for (int vz = 0; vz <= sz; vz++) {
-					int vIdx = vx * (sz + 1) + vz;
-					int edgeDist = Math.min(Math.min(vx, sx - vx), Math.min(vz, sz - vz));
-					if (edgeDist < 24 && cornerWet[vIdx]) {
-						float blend = smoothstep(0.0f, 24.0f, edgeDist);
+			int border = Math.min(16, Math.min(sx / 2, sz / 2));
+			int wzBase = data.originZ();
+			for (int tx = 0; tx < tilesX; tx++) {
+				int vxStart = tx * FINE_TILE_SIZE;
+				for (int tz = 0; tz < tilesZ; tz++) {
+					if (!fineTileVis[tx * tilesZ + tz]) {
+						continue;
+					}
+					int vxEnd = (tx == tilesX - 1) ? sx : (fineTileVis[(tx + 1) * tilesZ + tz] ? (vxStart + FINE_TILE_SIZE - 1) : (vxStart + FINE_TILE_SIZE));
+					int vzStart = tz * FINE_TILE_SIZE;
+					int vzEnd = (tz == tilesZ - 1) ? sz : (fineTileVis[tx * tilesZ + tz + 1] ? (vzStart + FINE_TILE_SIZE - 1) : (vzStart + FINE_TILE_SIZE));
+					if (vxStart >= border && vxEnd <= sx - border && vzStart >= border && vzEnd <= sz - border) {
+						continue;
+					}
+					for (int vx = vxStart; vx <= vxEnd; vx++) {
+						int edgeX = Math.min(vx, sx - vx);
 						int wx = data.originX() + vx;
-						int wz = data.originZ() + vz;
-						float midY = sampleCoarseCornerBilinear(wx, wz, cCornerY, data.coarseOriginX(), data.coarseOriginZ(), cs, cStep, cornerY[vIdx]);
-						float midCurv = sampleCoarseCornerBilinear(wx, wz, cCornerCurv, data.coarseOriginX(), data.coarseOriginZ(), cs, cStep, cornerCurv[vIdx]);
-						cornerY[vIdx] = midY + (cornerY[vIdx] - midY) * blend;
-						cornerCurv[vIdx] = midCurv + (cornerCurv[vIdx] - midCurv) * blend;
-						cornerWakeFoam[vIdx] *= blend;
+						int vRow = vx * (sz + 1);
+						for (int vz = vzStart; vz <= vzEnd; vz++) {
+							int edgeDist = Math.min(edgeX, Math.min(vz, sz - vz));
+							if (edgeDist >= border) {
+								continue;
+							}
+							int vIdx = vRow + vz;
+							if (!cornerWet[vIdx]) {
+								continue;
+							}
+							float blend = smoothstep(0.0f, border, edgeDist);
+							int wz = wzBase + vz;
+							float midY = sampleCoarseCornerBilinear(wx, wz, cCornerY, data.coarseOriginX(), data.coarseOriginZ(), cs, cStep, cornerY[vIdx]);
+							float midCurv = sampleCoarseCornerBilinear(wx, wz, cCornerCurv, data.coarseOriginX(), data.coarseOriginZ(), cs, cStep, cornerCurv[vIdx]);
+							cornerY[vIdx] = midY + (cornerY[vIdx] - midY) * blend;
+							cornerCurv[vIdx] = midCurv + (cornerCurv[vIdx] - midCurv) * blend;
+							cornerWakeFoam[vIdx] *= blend;
+						}
 					}
 				}
 			}
@@ -1135,93 +1349,126 @@ public final class RegionalWaveRenderer {
 			}
 			wakeFoam[vIdx] = wf;
 		}
-		for (int vx = 1; vx < sx; vx++) {
-			for (int vz = 1; vz < sz; vz++) {
-				int vIdx = vx * (sz + 1) + vz;
-				if (wakeFoam[vIdx] <= 0.002f
-					&& wakeFoam[(vx - 1) * (sz + 1) + vz] <= 0.002f
-					&& wakeFoam[(vx + 1) * (sz + 1) + vz] <= 0.002f
-					&& wakeFoam[vx * (sz + 1) + (vz - 1)] <= 0.002f
-					&& wakeFoam[vx * (sz + 1) + (vz + 1)] <= 0.002f) {
-					cornerWakeFoam[vIdx] = 0.0f;
+		for (int tx = 0; tx < tilesX; tx++) {
+			int vxStart = Math.max(1, tx * FINE_TILE_SIZE);
+			for (int tz = 0; tz < tilesZ; tz++) {
+				if (!fineTileVis[tx * tilesZ + tz]) {
 					continue;
 				}
-				cornerWakeFoam[vIdx] = (wakeFoam[vIdx] * 2.0f
-					+ wakeFoam[(vx - 1) * (sz + 1) + vz]
-					+ wakeFoam[(vx + 1) * (sz + 1) + vz]
-					+ wakeFoam[vx * (sz + 1) + (vz - 1)]
-					+ wakeFoam[vx * (sz + 1) + (vz + 1)]) / 6.0f;
+				int vxEnd = (tx == tilesX - 1) ? (sx - 1) : (fineTileVis[(tx + 1) * tilesZ + tz] ? (tx * FINE_TILE_SIZE + FINE_TILE_SIZE - 1) : Math.min(sx - 1, tx * FINE_TILE_SIZE + FINE_TILE_SIZE));
+				int vzStart = Math.max(1, tz * FINE_TILE_SIZE);
+				int vzEnd = (tz == tilesZ - 1) ? (sz - 1) : (fineTileVis[tx * tilesZ + tz + 1] ? (tz * FINE_TILE_SIZE + FINE_TILE_SIZE - 1) : Math.min(sz - 1, tz * FINE_TILE_SIZE + FINE_TILE_SIZE));
+				for (int vx = vxStart; vx <= vxEnd; vx++) {
+					int r0 = (vx - 1) * (sz + 1);
+					int r1 = vx * (sz + 1);
+					int r2 = (vx + 1) * (sz + 1);
+					for (int vz = vzStart; vz <= vzEnd; vz++) {
+						int vIdx = r1 + vz;
+						if (wakeFoam[vIdx] <= 0.002f
+							&& wakeFoam[r0 + vz] <= 0.002f
+							&& wakeFoam[r2 + vz] <= 0.002f
+							&& wakeFoam[r1 + (vz - 1)] <= 0.002f
+							&& wakeFoam[r1 + (vz + 1)] <= 0.002f) {
+							cornerWakeFoam[vIdx] = 0.0f;
+							continue;
+						}
+						cornerWakeFoam[vIdx] = (wakeFoam[vIdx] * 2.0f
+							+ wakeFoam[r0 + vz]
+							+ wakeFoam[r2 + vz]
+							+ wakeFoam[r1 + (vz - 1)]
+							+ wakeFoam[r1 + (vz + 1)]) * (1.0f / 6.0f);
+					}
+				}
 			}
 		}
 
-		precomputeVertexAttributes(cornerY, cornerCurv, cornerShore, sx, sz, data.originX(), data.originZ(), 1.0f, sea);
-
-		precomputeVertexAttributes(cornerY, cornerCurv, cornerShore, sx, sz, data.originX(), data.originZ(), 1.0f, sea);
-
-		for (int x = 0; x < sx; x++) {
-			int wx = data.originX() + x;
-			for (int z = 0; z < sz; z++) {
-				int idx = x * sz + z;
-				boolean wetB = data.isWet(idx) || data.isClaimed(idx);
-				int px = x + fShiftX;
-				int pz = z + fShiftZ;
-				boolean wetA = canInterpFine && px >= 0 && px < sx && pz >= 0 && pz < sz
-					&& (prev.isWet(px * sz + pz) || prev.isClaimed(px * sz + pz));
-				if (!wetB && !wetA) {
+		// Coarse 8x8 tile frustum/backface culling (reusing fineTileVis computed before fInterp)
+		boolean renderUnderside = camY < sea + 0.65f;
+		for (int tx = 0; tx < tilesX; tx++) {
+			int xStart = tx * FINE_TILE_SIZE;
+			int txEnd = Math.min(sx, xStart + FINE_TILE_SIZE);
+			float tileCx = data.originX() + (xStart + txEnd) * 0.5f;
+			for (int tz = 0; tz < tilesZ; tz++) {
+				if (!fineTileVis[tx * tilesZ + tz]) {
 					continue;
 				}
-				int wz = data.originZ() + z;
-				if ((wx - camX) * lookX + (wz - camZ) * lookZ < -8.0f) {
-					continue;
+				int zStart = tz * FINE_TILE_SIZE;
+				int tzEnd = Math.min(sz, zStart + FINE_TILE_SIZE);
+				boolean tileNearVessel = false;
+				if (vesselCount > 0) {
+					float tileCz = data.originZ() + (zStart + tzEnd) * 0.5f;
+					for (int vi = 0; vi < vesselCount; vi++) {
+						float dx = tileCx - (float) activeVessels[vi].getInterpolatedX(1.0f);
+						float dz = tileCz - (float) activeVessels[vi].getInterpolatedZ(1.0f);
+						float r = (float) Math.sqrt(vesselRadiusSq[vi]) + 6.5f;
+						if (dx * dx + dz * dz <= r * r) {
+							tileNearVessel = true;
+							break;
+						}
+					}
 				}
-				int i00 = x * (sz + 1) + z;
-				int i01 = x * (sz + 1) + (z + 1);
-				int i11 = (x + 1) * (sz + 1) + (z + 1);
-				int i10 = (x + 1) * (sz + 1) + z;
+				for (int x = xStart; x < txEnd; x++) {
+					int wx = data.originX() + x;
+					float cxSample = (x + 0.5f) / step;
+					int lx = Math.min(csx - 1, (x + step / 2) / step) * csz;
+					int xRow = x * sz;
+					int vRow0 = x * (sz + 1);
+					int vRow1 = (x + 1) * (sz + 1);
+					for (int z = zStart; z < tzEnd; z++) {
+						int idx = xRow + z;
+						if (!interpCellWet[idx]) {
+							continue;
+						}
+						int wz = data.originZ() + z;
+						int i00 = vRow0 + z;
+						int i01 = i00 + 1;
+						int i10 = vRow1 + z;
+						int i11 = i10 + 1;
 
-				int overlap = classifyDryVesselOverlap(
-					wx, wz,
-					cornerY[i00], cornerY[i01], cornerY[i11], cornerY[i10],
-					activeVessels, vesselRadiusSq, vesselCount, probe, invRot
-				);
-				if (overlap == 2) {
-					continue;
-				}
+						int overlap = tileNearVessel ? classifyDryVesselOverlap(
+							wx, wz,
+							cornerY[i00], cornerY[i01], cornerY[i11], cornerY[i10],
+							activeVessels, vesselRadiusSq, vesselCount, probe, invRot
+						) : 0;
+						if (overlap == 2) {
+							continue;
+						}
 
-				int waterRgb = sampleBilerpColor(coarseColor, csx, csz, (x + 0.5f) / step, (z + 0.5f) / step);
-				int baseR = (waterRgb >> 16) & 0xFF;
-				int baseG = (waterRgb >> 8) & 0xFF;
-				int baseB = waterRgb & 0xFF;
-				int light = coarseLight[Math.min(csx - 1, (x + step / 2) / step) * csz + Math.min(csz - 1, (z + step / 2) / step)];
+						int waterRgb = sampleBilerpColor(coarseColor, csx, csz, cxSample, (z + 0.5f) / step);
+						int baseR = (waterRgb >> 16) & 0xFF;
+						int baseG = (waterRgb >> 8) & 0xFF;
+						int baseB = waterRgb & 0xFF;
+						int light = coarseLight[lx + Math.min(csz - 1, (z + step / 2) / step)];
 
-				if (overlap == 1) {
-					emitClippedStraddlingQuad(
-						vc, mat, pose, wx, wz,
-						cornerY[i00], cornerY[i01], cornerY[i11], cornerY[i10],
-						u0, u1, v0, v1, baseR, baseG, baseB, light,
-						cornerY, x, z, sx, sz, sea, camY < sea + 2.5f,
-						activeVessels, vesselRadiusSq, vesselCount, probe, invRot
-					);
-					continue;
-				}
+						if (overlap == 1) {
+							emitClippedStraddlingQuad(
+								vc, mat, pose, wx, wz,
+								cornerY[i00], cornerY[i01], cornerY[i11], cornerY[i10],
+								u0, u1, v0, v1, baseR, baseG, baseB, light,
+								cornerY, x, z, sx, sz, sea, renderUnderside,
+								activeVessels, vesselRadiusSq, vesselCount, probe, invRot
+							);
+							continue;
+						}
 
-				float f00 = Math.min(1.0f, cornerWakeFoam[i00] + swashFoam[i00]);
-				float f01 = Math.min(1.0f, cornerWakeFoam[i01] + swashFoam[i01]);
-				float f11 = Math.min(1.0f, cornerWakeFoam[i11] + swashFoam[i11]);
-				float f10 = Math.min(1.0f, cornerWakeFoam[i10] + swashFoam[i10]);
+						float f00 = Math.min(1.0f, cornerWakeFoam[i00] + swashFoam[i00]);
+						float f01 = Math.min(1.0f, cornerWakeFoam[i01] + swashFoam[i01]);
+						float f11 = Math.min(1.0f, cornerWakeFoam[i11] + swashFoam[i11]);
+						float f10 = Math.min(1.0f, cornerWakeFoam[i10] + swashFoam[i10]);
 
-				emitWaveVertexPrecomp(vc, mat, pose, wx, cornerY[i00], wz, u0, v0, baseR, baseG, baseB, 255, light, i00, f00);
-				emitWaveVertexPrecomp(vc, mat, pose, wx, cornerY[i01], wz + 1.0f, u0, v1, baseR, baseG, baseB, 255, light, i01, f01);
-				emitWaveVertexPrecomp(vc, mat, pose, wx + 1.0f, cornerY[i11], wz + 1.0f, u1, v1, baseR, baseG, baseB, 255, light, i11, f11);
-				emitWaveVertexPrecomp(vc, mat, pose, wx + 1.0f, cornerY[i10], wz, u1, v0, baseR, baseG, baseB, 255, light, i10, f10);
+						emitWaveVertexPrecomp(vc, mat, pose, wx, cornerY[i00], wz, u0, v0, baseR, baseG, baseB, 255, light, i00, f00);
+						emitWaveVertexPrecomp(vc, mat, pose, wx, cornerY[i01], wz + 1.0f, u0, v1, baseR, baseG, baseB, 255, light, i01, f01);
+						emitWaveVertexPrecomp(vc, mat, pose, wx + 1.0f, cornerY[i11], wz + 1.0f, u1, v1, baseR, baseG, baseB, 255, light, i11, f11);
+						emitWaveVertexPrecomp(vc, mat, pose, wx + 1.0f, cornerY[i10], wz, u1, v0, baseR, baseG, baseB, 255, light, i10, f10);
 
-				// Render underside face when camera is below the wave surface so swimming
-				// underwater shows the undulating wave ceiling instead of empty sky.
-				if (camY < sea + 2.5f) {
-					emitWaveVertex(vc, mat, pose, wx, cornerY[i00], wz, u0, v0, baseR, baseG, baseB, 255, light, cornerY, x, z, sx, sz, 1.0f, sea, false);
-					emitWaveVertex(vc, mat, pose, wx + 1.0f, cornerY[i10], wz, u1, v0, baseR, baseG, baseB, 255, light, cornerY, x + 1, z, sx, sz, 1.0f, sea, false);
-					emitWaveVertex(vc, mat, pose, wx + 1.0f, cornerY[i11], wz + 1.0f, u1, v1, baseR, baseG, baseB, 255, light, cornerY, x + 1, z + 1, sx, sz, 1.0f, sea, false);
-					emitWaveVertex(vc, mat, pose, wx, cornerY[i01], wz + 1.0f, u0, v1, baseR, baseG, baseB, 255, light, cornerY, x, z + 1, sx, sz, 1.0f, sea, false);
+						// Render underside face when camera is near or below the wave surface
+						if (renderUnderside) {
+							emitWaveVertex(vc, mat, pose, wx, cornerY[i00], wz, u0, v0, baseR, baseG, baseB, 255, light, cornerY, x, z, sx, sz, 1.0f, sea, false);
+							emitWaveVertex(vc, mat, pose, wx + 1.0f, cornerY[i10], wz, u1, v0, baseR, baseG, baseB, 255, light, cornerY, x + 1, z, sx, sz, 1.0f, sea, false);
+							emitWaveVertex(vc, mat, pose, wx + 1.0f, cornerY[i11], wz + 1.0f, u1, v1, baseR, baseG, baseB, 255, light, cornerY, x + 1, z + 1, sx, sz, 1.0f, sea, false);
+							emitWaveVertex(vc, mat, pose, wx, cornerY[i01], wz + 1.0f, u0, v1, baseR, baseG, baseB, 255, light, cornerY, x, z + 1, sx, sz, 1.0f, sea, false);
+						}
+					}
 				}
 			}
 		}
@@ -1483,6 +1730,172 @@ public final class RegionalWaveRenderer {
 		return shapedY;
 	}
 
+	/**
+	 * Fused Fine-tier pass: 9-tap isotropic smoothing + curvature + Stokes crest lift +
+	 * vertex normals/shading/whitecaps in 3 tight passes (eliminates extra L1-cache traversals).
+	 */
+	private static float[] applyStokesAndPrecomputeFine(
+		float[] rawY,
+		boolean[] wet,
+		boolean[] shore,
+		int sx,
+		int sz,
+		float sea,
+		float[] outCurv,
+		boolean[] tileVis,
+		boolean[] tileHaloVis,
+		int tilesX,
+		int tilesZ
+	) {
+		int stride = sz + 1;
+		int len = (sx + 1) * stride;
+		if (stokesSmoothY.length < len) {
+			stokesSmoothY = new float[len];
+			stokesRawCurv = new float[len];
+		}
+		if (vtxNx.length < len) {
+			vtxNx = new float[len];
+			vtxNy = new float[len];
+			vtxNz = new float[len];
+			vtxShade = new float[len];
+			vtxWhitecap = new float[len];
+			vtxShoreInstant = new float[len];
+		}
+
+		float[] smoothY = stokesSmoothY;
+		System.arraycopy(rawY, 0, smoothY, 0, len);
+		float[] rawCurv = stokesRawCurv;
+		java.util.Arrays.fill(rawCurv, 0, len, 0.0f);
+
+		// Pass 1: 9-tap isotropic smoothing (fineTileHaloVis, zero tile overlap)
+		for (int tx = 0; tx < tilesX; tx++) {
+			int vxStart = Math.max(1, tx * FINE_TILE_SIZE);
+			int vxEnd = (tx == tilesX - 1) ? (sx - 1) : (tx * FINE_TILE_SIZE + FINE_TILE_SIZE - 1);
+			for (int tz = 0; tz < tilesZ; tz++) {
+				if (!tileHaloVis[tx * tilesZ + tz]) {
+					continue;
+				}
+				int vzStart = Math.max(1, tz * FINE_TILE_SIZE);
+				int vzEnd = (tz == tilesZ - 1) ? (sz - 1) : (tz * FINE_TILE_SIZE + FINE_TILE_SIZE - 1);
+				for (int vx = vxStart; vx <= vxEnd; vx++) {
+					int r0 = (vx - 1) * stride;
+					int r1 = vx * stride;
+					int r2 = (vx + 1) * stride;
+					for (int vz = vzStart; vz <= vzEnd; vz++) {
+						int vIdx = r1 + vz;
+						if (!wet[vIdx]) {
+							continue;
+						}
+						smoothY[vIdx] = (rawY[vIdx] * 4.0f
+							+ (rawY[r0 + vz] + rawY[r2 + vz] + rawY[r1 + vz - 1] + rawY[r1 + vz + 1]) * 2.0f
+							+ rawY[r0 + vz - 1] + rawY[r0 + vz + 1] + rawY[r2 + vz - 1] + rawY[r2 + vz + 1]) * 0.0625f;
+					}
+				}
+			}
+		}
+
+		// Pass 2: raw curvature on smoothed surface (fineTileHaloVis, zero tile overlap)
+		for (int tx = 0; tx < tilesX; tx++) {
+			int vxStart = Math.max(1, tx * FINE_TILE_SIZE);
+			int vxEnd = (tx == tilesX - 1) ? (sx - 1) : (tx * FINE_TILE_SIZE + FINE_TILE_SIZE - 1);
+			for (int tz = 0; tz < tilesZ; tz++) {
+				if (!tileHaloVis[tx * tilesZ + tz]) {
+					continue;
+				}
+				int vzStart = Math.max(1, tz * FINE_TILE_SIZE);
+				int vzEnd = (tz == tilesZ - 1) ? (sz - 1) : (tz * FINE_TILE_SIZE + FINE_TILE_SIZE - 1);
+				for (int vx = vxStart; vx <= vxEnd; vx++) {
+					int r0 = (vx - 1) * stride;
+					int r1 = vx * stride;
+					int r2 = (vx + 1) * stride;
+					for (int vz = vzStart; vz <= vzEnd; vz++) {
+						int vIdx = r1 + vz;
+						if (!wet[vIdx]) {
+							continue;
+						}
+						float hc = smoothY[vIdx];
+						rawCurv[vIdx] = Math.max(0.0f, 4.0f * hc - smoothY[r0 + vz] - smoothY[r2 + vz] - smoothY[r1 + vz - 1] - smoothY[r1 + vz + 1]);
+					}
+				}
+			}
+		}
+
+		// Pass 3: fused curvature blur + Stokes lift + vertex normals + shading + whitecaps/shore foam (strict fineTileVis + wet only, zero tile overlap)
+		float windSpeed = frameWindSpeed;
+		float whitecapScale = Math.max(0.0f, Math.min(1.55f, (windSpeed - 3.2f) / 8.0f));
+		for (int tx = 0; tx < tilesX; tx++) {
+			int vxStart = tx * FINE_TILE_SIZE;
+			for (int tz = 0; tz < tilesZ; tz++) {
+				if (!tileVis[tx * tilesZ + tz]) {
+					continue;
+				}
+				int vxEnd = (tx == tilesX - 1) ? sx : (tileVis[(tx + 1) * tilesZ + tz] ? (vxStart + FINE_TILE_SIZE - 1) : (vxStart + FINE_TILE_SIZE));
+				int vzStart = tz * FINE_TILE_SIZE;
+				int vzEnd = (tz == tilesZ - 1) ? sz : (tileVis[tx * tilesZ + tz + 1] ? (vzStart + FINE_TILE_SIZE - 1) : (vzStart + FINE_TILE_SIZE));
+				for (int vx = vxStart; vx <= vxEnd; vx++) {
+					int vx0 = Math.max(0, vx - 1);
+					int vx1 = Math.min(sx, vx + 1);
+					float invSpanX = vx1 == vx0 ? 1.0f : (1.0f / (vx1 - vx0));
+					int r0 = vx0 * stride;
+					int r1 = vx * stride;
+					int r2 = vx1 * stride;
+					boolean innerX = vx > 0 && vx < sx;
+					for (int vz = vzStart; vz <= vzEnd; vz++) {
+						int vIdx = r1 + vz;
+						if (!wet[vIdx]) {
+							continue;
+						}
+						float wy;
+						float curv = 0.0f;
+						if (innerX && vz > 0 && vz < sz) {
+							curv = (rawCurv[vIdx] * 2.0f + rawCurv[r0 + vz] + rawCurv[r2 + vz] + rawCurv[r1 + vz - 1] + rawCurv[r1 + vz + 1]) * (1.0f / 6.0f);
+							outCurv[vIdx] = curv;
+							float d = smoothY[vIdx] - sea;
+							if (d > 0.25f) {
+								float peakGate = smoothstep(0.25f, 1.15f, d) * smoothstep(0.14f, 0.42f, curv);
+								wy = sea + d + 0.045f * peakGate * Math.min(1.0f, d);
+							} else {
+								wy = smoothY[vIdx];
+							}
+							rawY[vIdx] = wy;
+						} else {
+							wy = smoothY[vIdx];
+							rawY[vIdx] = wy;
+						}
+
+						int vz0 = Math.max(0, vz - 1);
+						int vz1 = Math.min(sz, vz + 1);
+						float invSpanZ = vz1 == vz0 ? 1.0f : (1.0f / (vz1 - vz0));
+						float dhdx = (smoothY[r2 + vz] - smoothY[r0 + vz]) * invSpanX;
+						float dhdz = (smoothY[r1 + vz1] - smoothY[r1 + vz0]) * invSpanZ;
+						float slopeSq = dhdx * dhdx + dhdz * dhdz;
+						float slope = (float) Math.sqrt(slopeSq);
+						float invLen = 1.0f / (float) Math.sqrt(slopeSq + 1.0f);
+						float nx = -dhdx * invLen;
+						float ny = invLen;
+						float nz = -dhdz * invLen;
+						vtxNx[vIdx] = nx;
+						vtxNy[vIdx] = ny;
+						vtxNz[vIdx] = nz;
+						float ndotl = Math.max(0.0f, Math.min(1.0f, nx * 0.45f + ny * 0.85f + nz * 0.25f));
+						vtxShade[vIdx] = 0.88f + 0.16f * ndotl;
+
+						float collisionPeak = smoothstep(0.12f, 0.24f, curv) * Math.max(0.0f, curv - 0.12f) * 1.45f
+							+ smoothstep(0.36f, 0.52f, slope) * Math.max(0.0f, slope - 0.36f) * 0.45f;
+						vtxWhitecap[vIdx] = Math.min(0.62f, collisionPeak * whitecapScale);
+						if (shore[vIdx]) {
+							float shoreEnergy = Math.min(1.0f, slope * 2.5f + Math.max(0.0f, wy - sea) * 1.4f + 0.15f);
+							vtxShoreInstant[vIdx] = 0.40f * shoreEnergy;
+						} else {
+							vtxShoreInstant[vIdx] = 0.0f;
+						}
+					}
+				}
+			}
+		}
+		return rawY;
+	}
+
 	private static float sampleCoarseCornerBilinear(
 		float wx,
 		float wz,
@@ -1725,36 +2138,7 @@ public final class RegionalWaveRenderer {
 			}
 		}
 
-		// Lightly ease vertex normals across 4 axial neighbors to eliminate flat-shaded polygon facets
-		// on sharp 1-block wave crests while keeping the geometric crest height crisp.
-		if (vtxTmpNx.length < verts) {
-			vtxTmpNx = new float[verts];
-			vtxTmpNy = new float[verts];
-			vtxTmpNz = new float[verts];
-		}
-		System.arraycopy(vtxNx, 0, vtxTmpNx, 0, verts);
-		System.arraycopy(vtxNy, 0, vtxTmpNy, 0, verts);
-		System.arraycopy(vtxNz, 0, vtxTmpNz, 0, verts);
-		for (int vx = 1; vx < sx; vx++) {
-			for (int vz = 1; vz < sz; vz++) {
-				int vIdx = vx * rowStride + vz;
-				float nx = vtxTmpNx[vIdx] * 0.60f
-					+ (vtxTmpNx[(vx - 1) * rowStride + vz] + vtxTmpNx[(vx + 1) * rowStride + vz]
-						+ vtxTmpNx[vx * rowStride + (vz - 1)] + vtxTmpNx[vx * rowStride + (vz + 1)]) * 0.10f;
-				float ny = vtxTmpNy[vIdx] * 0.60f
-					+ (vtxTmpNy[(vx - 1) * rowStride + vz] + vtxTmpNy[(vx + 1) * rowStride + vz]
-						+ vtxTmpNy[vx * rowStride + (vz - 1)] + vtxTmpNy[vx * rowStride + (vz + 1)]) * 0.10f;
-				float nz = vtxTmpNz[vIdx] * 0.60f
-					+ (vtxTmpNz[(vx - 1) * rowStride + vz] + vtxTmpNz[(vx + 1) * rowStride + vz]
-						+ vtxTmpNz[vx * rowStride + (vz - 1)] + vtxTmpNz[vx * rowStride + (vz + 1)]) * 0.10f;
-				float invN = 1.0f / (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
-				vtxNx[vIdx] = nx * invN;
-				vtxNy[vIdx] = ny * invN;
-				vtxNz[vIdx] = nz * invN;
-				float ndotl = Math.max(0.0f, Math.min(1.0f, vtxNx[vIdx] * 0.45f + vtxNy[vIdx] * 0.85f + vtxNz[vIdx] * 0.25f));
-				vtxShade[vIdx] = 0.88f + 0.16f * ndotl;
-			}
-		}
+		// 9-tap smoothY already smooths diamond facets, so skip the redundant 5th vtxTmp normal-easing pass
 	}
 
 	private static void emitWaveVertexPrecomp(

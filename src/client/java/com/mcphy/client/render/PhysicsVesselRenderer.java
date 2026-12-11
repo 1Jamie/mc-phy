@@ -35,6 +35,7 @@ import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -56,6 +57,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		entity.getInterpolatedRotation(partialTick, state.rotation);
 		state.comLocal.set(entity.getComLocal());
 		state.voxels = entity.getVoxels();
+		state.solidSet = entity.getSolidVoxelSet();
 		state.hfOriginX = entity.getHfOriginX();
 		state.hfOriginZ = entity.getHfOriginZ();
 		state.hfSizeX = entity.getHfSizeX();
@@ -122,12 +124,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 			appWindHoriz = (float) Math.hypot(appWindLocal.x, appWindLocal.z);
 		}
 
-		Set<Long> solidSet = new HashSet<>(state.voxels.size() * 2);
-		for (ModPayloads.VoxelEntry v : state.voxels) {
-			if ((v.flags() & 1) != 0) {
-				solidSet.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
-			}
-		}
+		LongOpenHashSet solidSet = state.solidSet;
 
 		for (ModPayloads.VoxelEntry v : state.voxels) {
 			BlockState blockState = Block.stateById(v.blockStateId());
@@ -210,7 +207,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 	}
 
 	private static Quaternionf arrestSwingAgainstWalls(
-		Set<Long> solidSet,
+		LongOpenHashSet solidSet,
 		int lx,
 		int ly,
 		int lz,
@@ -365,19 +362,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		VertexConsumer vc,
 		VesselRenderState state
 	) {
-		Set<Long> solid = new HashSet<>(state.voxels.size());
-		Set<Long> solidSet = new HashSet<>(state.voxels.size() * 2);
-		for (ModPayloads.VoxelEntry v : state.voxels) {
-			if ((v.flags() & 1) != 0) {
-				solidSet.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
-			}
-		}
-
-		for (ModPayloads.VoxelEntry v : state.voxels) {
-			if ((v.flags() & 1) != 0) {
-				solid.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
-			}
-		}
+		LongOpenHashSet solid = state.solidSet;
 
 		// Place the horizontal waterMask plane just 2cm above world seaLevel so rays
 		// looking down into the dry floor occlude vanilla water, while rays looking
@@ -465,19 +450,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 			.rotate(invRot)
 			.add(state.comLocal.x + 0.5f, state.comLocal.y + 0.5f, state.comLocal.z + 0.5f);
 
-		Set<Long> solid = new HashSet<>(state.voxels.size());
-		Set<Long> solidSet = new HashSet<>(state.voxels.size() * 2);
-		for (ModPayloads.VoxelEntry v : state.voxels) {
-			if ((v.flags() & 1) != 0) {
-				solidSet.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
-			}
-		}
-
-		for (ModPayloads.VoxelEntry v : state.voxels) {
-			if ((v.flags() & 1) != 0) {
-				solid.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
-			}
-		}
+		LongOpenHashSet solid = state.solidSet;
 		Set<Long> dryColSet = new HashSet<>(state.dryColumns.size());
 		for (HullPocketHelper.DryColumn c : state.dryColumns) {
 			dryColSet.add(HullPocketHelper.packXZ(c.lx(), c.lz()));
@@ -686,6 +659,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		public final Quaternionf rotation = new Quaternionf();
 		public final Vector3f comLocal = new Vector3f();
 		public List<ModPayloads.VoxelEntry> voxels = List.of();
+		public LongOpenHashSet solidSet = LongOpenHashSet.of();
 		public int hfOriginX;
 		public int hfOriginZ;
 		public int hfSizeX;
