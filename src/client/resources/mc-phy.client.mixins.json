@@ -10,6 +10,7 @@
 		"RenderTypesAccessor",
 		"CameraMixin",
 		"WeatherLevelMixin",
+		"WeatherClientLevelMixin",
 		"WeatherSkyFogMixin",
 		"WeatherEffectRendererMixin",
 		"CampfireWindMixin",
