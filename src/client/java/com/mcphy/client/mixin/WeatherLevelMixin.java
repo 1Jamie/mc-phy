@@ -30,8 +30,10 @@ public abstract class WeatherLevelMixin {
 		if (mc.player != null) {
 			float px = (float) mc.player.getX();
 			float pz = (float) mc.player.getZ();
+			float cloudOverhead = com.mcphy.client.render.StormCloudRenderer.sampleOverheadCloudDensity(px, pz);
+			float overcast = cloudOverhead <= 0.25f ? 0.0f : Math.min(0.22f, (cloudOverhead - 0.25f) * 0.35f);
 			float approach = WeatherClientState.getApproachStormFactor(px, pz);
-			local = Math.max(approach, local);
+			local = Math.max(overcast, Math.max(approach, local));
 			float eye = WeatherClientState.getCycloneEyeFactor(px, pz);
 			local *= (1.0f - eye * 0.75f);
 		}

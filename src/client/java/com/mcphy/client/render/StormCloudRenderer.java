@@ -27,6 +27,14 @@ import java.util.List;
 public final class StormCloudRenderer {
 	private static final Identifier CLOUD_TEX_ID = Identifier.withDefaultNamespace("block/white_concrete");
 	private static final int GRID_RADIUS = 44; // 88x88 cells -> 1760x1760 block cloud deck
+	private static final int CLOUD_GRID_SIZE = GRID_RADIUS * 2;
+	private static final int CLOUD_VERTEX_SIZE = CLOUD_GRID_SIZE + 1;
+	private static final float[] CLOUD_DENSITY = new float[CLOUD_VERTEX_SIZE * CLOUD_VERTEX_SIZE];
+	private static final float[] CLOUD_STORMINESS = new float[CLOUD_VERTEX_SIZE * CLOUD_VERTEX_SIZE];
+	private static float[] cellDirX = new float[16];
+	private static float[] cellDirZ = new float[16];
+	private static float[] cellPerpX = new float[16];
+	private static float[] cellPerpZ = new float[16];
 	private static final float CELL_SIZE = 20.0f;
 	private static final float BASE_CLOUD_Y = 192.0f;
 
@@ -89,11 +97,30 @@ public final class StormCloudRenderer {
 		List<ModPayloads.StormCellInfo> cells = WeatherClientState.getCells();
 		int originCellX = (int) Math.floor(camX / CELL_SIZE) - GRID_RADIUS;
 		int originCellZ = (int) Math.floor(camZ / CELL_SIZE) - GRID_RADIUS;
-		int size = GRID_RADIUS * 2;
-		int vSize = size + 1;
+		int size = CLOUD_GRID_SIZE;
+		int vSize = CLOUD_VERTEX_SIZE;
 
-		float[] density = new float[vSize * vSize];
-		float[] storminess = new float[vSize * vSize];
+		float[] density = CLOUD_DENSITY;
+		float[] storminess = CLOUD_STORMINESS;
+		int cellCount = cells.size();
+		if (cellCount > cellDirX.length) {
+			cellDirX = new float[cellCount];
+			cellDirZ = new float[cellCount];
+			cellPerpX = new float[cellCount];
+			cellPerpZ = new float[cellCount];
+		}
+		for (int ci = 0; ci < cellCount; ci++) {
+			ModPayloads.StormCellInfo c = cells.get(ci);
+			if (c.kind() == 1) {
+				float vLen = (float) Math.hypot(c.velX(), c.velZ());
+				float dirX = vLen > 1e-4f ? c.velX() / vLen : 1.0f;
+				float dirZ = vLen > 1e-4f ? c.velZ() / vLen : 0.0f;
+				cellDirX[ci] = dirX;
+				cellDirZ[ci] = dirZ;
+				cellPerpX[ci] = -dirZ;
+				cellPerpZ[ci] = dirX;
+			}
+		}
 		float driftX = (float) cloudDriftX;
 		float driftZ = (float) cloudDriftZ;
 
@@ -112,7 +139,8 @@ public final class StormCloudRenderer {
 				float d = Math.min(0.70f, baseCloud);
 				float st = 0.0f;
 
-				for (ModPayloads.StormCellInfo c : cells) {
+				for (int ci = 0; ci < cellCount; ci++) {
+					ModPayloads.StormCellInfo c = cells.get(ci);
 					float cx = c.centerX();
 					float cz = c.centerZ();
 					if (c.kind() == 0) {
@@ -122,11 +150,10 @@ public final class StormCloudRenderer {
 						d *= (1.0f - clear * 0.88f);
 					} else if (c.kind() == 1) {
 						// SquallLine: dense oriented wall-cloud band + leading anvil shelf
-						float vLen = (float) Math.hypot(c.velX(), c.velZ());
-						float dirX = vLen > 1e-4f ? c.velX() / vLen : 1.0f;
-						float dirZ = vLen > 1e-4f ? c.velZ() / vLen : 0.0f;
-						float perpX = -dirZ;
-						float perpZ = dirX;
+						float dirX = cellDirX[ci];
+						float dirZ = cellDirZ[ci];
+						float perpX = cellPerpX[ci];
+						float perpZ = cellPerpZ[ci];
 						float relX = wx - cx;
 						float relZ = wz - cz;
 						float alongFront = relX * perpX + relZ * perpZ;
@@ -245,6 +272,23 @@ public final class StormCloudRenderer {
 		}
 		int alpha = (int) Math.max(0, Math.min(242, smoothstep(0.08f, 0.45f, d) * (165 + d * 80) * edgeFade));
 		vc.addVertex(mat, x, y, z).setColor(r, g, b, alpha).setUv(u, v).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, nx, ny, nz);
+	}
+
+	public static float sampleOverheadCloudDensity(float wx, float wz) {
+		float sx = (wx - (float) cloudDriftX) * 0.0085f;
+		float sz = (wz - (float) cloudDriftZ) * 0.0085f;
+		float n1 = valueNoise(sx, sz);
+		float n2 = valueNoise(sx * 2.3f + 17.3f, sz * 2.3f - 9.1f);
+		float n3 = valueNoise(sx * 4.7f - 31.7f, sz * 4.7f + 13.4f);
+		float d = Math.min(0.70f, Math.max(0.0f, (n1 * 0.62f + n2 * 0.26f + n3 * 0.12f) - 0.50f) * 2.1f);
+		for (ModPayloads.StormCellInfo c : WeatherClientState.getCells()) {
+			if (c.kind() == 0 && c.radius() > 1.0f) {
+				float dist = (float) Math.hypot(wx - c.centerX(), wz - c.centerZ());
+				float clear = 1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.1f, dist);
+				d *= (1.0f - clear * 0.88f);
+			}
+		}
+		return d;
 	}
 
 	private static float smoothstep(float edge0, float edge1, float x) {
