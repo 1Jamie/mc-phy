@@ -1,10 +1,19 @@
 {
-  "type": "minecraft:crafting_shapeless",
+  "type": "minecraft:crafting_shaped",
   "category": "misc",
-  "ingredients": [
-    "minecraft:iron_block",
-    "minecraft:iron_chain"
+  "pattern": [
+    " R ",
+    "III",
+    " I "
   ],
+  "key": {
+    "R": [
+      "minecraft:iron_chain",
+      "minecraft:lead",
+      "minecraft:cobweb"
+    ],
+    "I": "minecraft:iron_ingot"
+  },
   "result": {
     "count": 1,
     "id": "mc-phy:anchor_block"
