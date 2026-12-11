@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.data.AtlasIds;
 import net.minecraft.resources.Identifier;
@@ -52,7 +53,7 @@ public final class StormCloudRenderer {
 
 		context.submitNodeCollector().order(0).submitCustomGeometry(
 			poseStack,
-			RenderTypes.translucentMovingBlock(),
+			RenderTypes.entityTranslucent(TextureAtlas.LOCATION_BLOCKS, false),
 			(pose, vc) -> renderClouds(mc, pose, vc, (float) cam.x, (float) cam.y, (float) cam.z)
 		);
 
