@@ -22,6 +22,10 @@ pub struct AmbientWave {
     pub k1: Vec2,
     pub k2: Vec2,
     pub k3: Vec2,
+    pub k_macro_hat: Vec2,
+    pub k1_hat: Vec2,
+    pub k2_hat: Vec2,
+    pub k3_hat: Vec2,
     pub phase_anchor: Vec2,
     pub phase_macro: f32,
     pub phase_1: f32,
@@ -35,29 +39,42 @@ impl AmbientWave {
         p - self.phase_anchor
     }
 
+    #[inline]
     pub fn macro_offset(&self, p: Vec2) -> f32 {
         let rp = self.rel_p(p);
-        self.swell_amp * 0.45 * (self.k_macro.dot(rp) - self.phase_macro).sin()
+        self.swell_amp * 0.45 * fast_sin(self.k_macro.dot(rp) - self.phase_macro)
     }
 
+    #[inline]
     pub fn macro_h(&self, p: Vec2) -> f32 {
         self.mean_sea + self.macro_offset(p)
     }
 
+    #[inline]
+    pub fn macro_offset_and_flux(&self, p: Vec2, dx: f32) -> (f32, Vec2) {
+        let eta = self.macro_offset(p);
+        let q = self.k_macro_hat * (eta * DEEP_WAVE_SPEED / dx);
+        (eta, q)
+    }
+
+    #[inline]
     pub fn mid_offset(&self, p: Vec2) -> f32 {
         let rp = self.rel_p(p);
         mid_wave_offset_phased(rp, self.swell_amp * 0.75, self.k1, self.k2, self.phase_1, self.phase_2)
     }
 
+    #[inline]
     pub fn mid_h(&self, p: Vec2) -> f32 {
         self.macro_h(p) + self.mid_offset(p)
     }
 
+    #[inline]
     pub fn chop_offset(&self, p: Vec2) -> f32 {
         let rp = self.rel_p(p);
-        (self.k3.dot(rp) - self.phase_3).sin() * self.swell_amp * self.chop_weight * 0.45
+        fast_sin(self.k3.dot(rp) - self.phase_3) * self.swell_amp * self.chop_weight * 0.45
     }
 
+    #[inline]
     pub fn fine_h(&self, p: Vec2) -> f32 {
         self.mid_h(p) + self.chop_offset(p)
     }
@@ -66,34 +83,84 @@ impl AmbientWave {
     /// for a waveband so boundary/sponge forcing injects both elevation and momentum.
     #[inline]
     pub fn macro_flux(&self, p: Vec2, dx: f32) -> Vec2 {
-        let k_len = self.k_macro.length();
-        if k_len <= 1e-6 {
-            return Vec2::ZERO;
-        }
         let eta = self.macro_offset(p);
-        (self.k_macro / k_len) * (eta * DEEP_WAVE_SPEED / dx)
+        self.k_macro_hat * (eta * DEEP_WAVE_SPEED / dx)
     }
 
     #[inline]
     pub fn mid_flux(&self, p: Vec2, dx: f32) -> Vec2 {
         let rp = self.rel_p(p);
-        let w1 = (self.k1.dot(rp) - self.phase_1).sin();
-        let w2 = (self.k2.dot(rp) - self.phase_2).sin();
+        let w1 = fast_sin(self.k1.dot(rp) - self.phase_1);
+        let w2 = fast_sin(self.k2.dot(rp) - self.phase_2);
         let amp = self.swell_amp * 0.75;
-        let k1_hat = self.k1.normalize_or_zero();
-        let k2_hat = self.k2.normalize_or_zero();
-        let q1 = k1_hat * (amp * 0.68 * w1 * DEEP_WAVE_SPEED / dx);
-        let q2 = k2_hat * (amp * 0.32 * w2 * DEEP_WAVE_SPEED / dx);
+        let q1 = self.k1_hat * (amp * 0.68 * w1 * DEEP_WAVE_SPEED / dx);
+        let q2 = self.k2_hat * (amp * 0.32 * w2 * DEEP_WAVE_SPEED / dx);
         self.macro_flux(p, dx) + q1 + q2
+    }
+
+    #[inline]
+    pub fn mid_offset_and_flux(&self, p: Vec2, dx: f32) -> (f32, Vec2) {
+        let rp = self.rel_p(p);
+        let wm = fast_sin(self.k_macro.dot(rp) - self.phase_macro);
+        let w1 = fast_sin(self.k1.dot(rp) - self.phase_1);
+        let w2 = fast_sin(self.k2.dot(rp) - self.phase_2);
+        let eta_m = self.swell_amp * 0.45 * wm;
+        let amp = self.swell_amp * 0.75;
+        let eta_1 = amp * 0.68 * w1;
+        let eta_2 = amp * 0.32 * w2;
+        let c_inv_dx = DEEP_WAVE_SPEED / dx;
+        let q = self.k_macro_hat * (eta_m * c_inv_dx)
+            + self.k1_hat * (eta_1 * c_inv_dx)
+            + self.k2_hat * (eta_2 * c_inv_dx);
+        (eta_1 + eta_2, q)
     }
 
     #[inline]
     pub fn fine_flux(&self, p: Vec2, dx: f32) -> Vec2 {
         let rp = self.rel_p(p);
-        let w3 = (self.k3.dot(rp) - self.phase_3).sin();
-        let k3_hat = self.k3.normalize_or_zero();
-        let q3 = k3_hat * (w3 * self.swell_amp * self.chop_weight * 0.45 * DEEP_WAVE_SPEED / dx);
+        let w3 = fast_sin(self.k3.dot(rp) - self.phase_3);
+        let q3 = self.k3_hat * (w3 * self.swell_amp * self.chop_weight * 0.45 * DEEP_WAVE_SPEED / dx);
         self.mid_flux(p, dx) + q3
+    }
+
+    #[inline]
+    pub fn fine_h_and_flux(&self, p: Vec2, dx: f32) -> (f32, Vec2) {
+        let rp = self.rel_p(p);
+        let wm = fast_sin(self.k_macro.dot(rp) - self.phase_macro);
+        let w1 = fast_sin(self.k1.dot(rp) - self.phase_1);
+        let w2 = fast_sin(self.k2.dot(rp) - self.phase_2);
+        let w3 = fast_sin(self.k3.dot(rp) - self.phase_3);
+        let eta_m = self.swell_amp * 0.45 * wm;
+        let amp = self.swell_amp * 0.75;
+        let eta_1 = amp * 0.68 * w1;
+        let eta_2 = amp * 0.32 * w2;
+        let eta_3 = self.swell_amp * self.chop_weight * 0.45 * w3;
+        let c_inv_dx = DEEP_WAVE_SPEED / dx;
+        let q = self.k_macro_hat * (eta_m * c_inv_dx)
+            + self.k1_hat * (eta_1 * c_inv_dx)
+            + self.k2_hat * (eta_2 * c_inv_dx)
+            + self.k3_hat * (eta_3 * c_inv_dx);
+        (self.mean_sea + eta_m + eta_1 + eta_2 + eta_3, q)
+    }
+
+    #[inline]
+    pub fn chop_and_fine_flux(&self, p: Vec2, dx: f32) -> (f32, Vec2) {
+        let rp = self.rel_p(p);
+        let wm = fast_sin(self.k_macro.dot(rp) - self.phase_macro);
+        let w1 = fast_sin(self.k1.dot(rp) - self.phase_1);
+        let w2 = fast_sin(self.k2.dot(rp) - self.phase_2);
+        let w3 = fast_sin(self.k3.dot(rp) - self.phase_3);
+        let eta_m = self.swell_amp * 0.45 * wm;
+        let amp = self.swell_amp * 0.75;
+        let eta_1 = amp * 0.68 * w1;
+        let eta_2 = amp * 0.32 * w2;
+        let eta_3 = self.swell_amp * self.chop_weight * 0.45 * w3;
+        let c_inv_dx = DEEP_WAVE_SPEED / dx;
+        let q = self.k_macro_hat * (eta_m * c_inv_dx)
+            + self.k1_hat * (eta_1 * c_inv_dx)
+            + self.k2_hat * (eta_2 * c_inv_dx)
+            + self.k3_hat * (eta_3 * c_inv_dx);
+        (eta_3, q)
     }
 }
 
@@ -136,6 +203,9 @@ pub struct RegionalWaveGrid {
     pub macro_body_mask: Vec<u8>,
     pub initialized: bool,
     pub seeded: bool,
+    pub has_macro_water: bool,
+    pub has_coarse_water: bool,
+    pub has_fine_water: bool,
     pub phase_initialized: bool,
     pub phase_anchor: Vec2,
     pub phase_macro: f32,
@@ -195,6 +265,9 @@ impl RegionalWaveGrid {
             macro_body_mask: vec![2; mlen],
             initialized: false,
             seeded: false,
+            has_macro_water: true,
+            has_coarse_water: true,
+            has_fine_water: true,
             phase_initialized: false,
             phase_anchor: Vec2::ZERO,
             phase_macro: 0.0,
@@ -394,6 +467,8 @@ impl RegionalWaveGrid {
                 };
             }
             self.recompute_basin_derived_fields();
+            self.has_coarse_water = self.coarse_body_mask.iter().any(|&m| m != 0);
+            self.has_fine_water = self.cell_role.iter().any(|&r| r != 0);
             self.initialized = true;
             return;
         }
@@ -475,7 +550,16 @@ impl RegionalWaveGrid {
                     let idx = self.fine_idx((nx as u32) as usize, (nz as u32) as usize);
                     if self.cell_role[idx] == 3 && self.bed_y[idx] < a.mean_sea {
                         let p = Vec2::new((self.origin_x + nx) as f32, (self.origin_z + nz) as f32);
-                        self.h[idx] = a.fine_h(p).max(self.bed_y[idx]);
+                        let edge_dist = nx.min(fsx - 1 - nx).min(nz).min(fsz - 1 - nz);
+                        let fine_h = a.fine_h(p);
+                        let target_h = if edge_dist < 8 {
+                            let t = (edge_dist as f32) / 8.0;
+                            let mid_h = self.sample_coarse_bilinear(p.x, p.y, fine_h);
+                            mid_h + (fine_h - mid_h) * t
+                        } else {
+                            fine_h
+                        };
+                        self.h[idx] = target_h.max(self.bed_y[idx]);
                         let q = a.fine_flux(p, 1.0);
                         self.qx[idx] = q.x;
                         self.qz[idx] = q.y;
@@ -580,6 +664,8 @@ impl RegionalWaveGrid {
                 }
             }
         }
+        self.has_coarse_water = self.coarse_body_mask.iter().any(|&m| m != 0);
+        self.has_fine_water = self.cell_role.iter().any(|&r| r != 0);
     }
 
     /// Classifies connected water bodies via 4-neighbor BFS when Java does not pass `cell_role`:
@@ -1043,9 +1129,13 @@ impl RegionalWaveGrid {
             self.macro_origin_z = new_moz;
         }
         self.macro_bed_y.copy_from_slice(new_macro_bed);
+        let mut any_macro = false;
         for (i, &mw) in macro_water.iter().enumerate().take(mlen) {
             let is_ocean = mw == 2;
             self.macro_body_mask[i] = if is_ocean { 2 } else { 0 };
+            if is_ocean {
+                any_macro = true;
+            }
             if is_ocean && self.macro_h[i] <= self.macro_bed_y[i] + 0.005 {
                 self.macro_h[i] = sea_level.max(self.macro_bed_y[i]);
             } else if !is_ocean {
@@ -1054,6 +1144,7 @@ impl RegionalWaveGrid {
                 self.macro_qz[i] = 0.0;
             }
         }
+        self.has_macro_water = any_macro;
         if let Some(a) = self.ambient {
             let ms = MACRO_SIZE as i32;
             let half = (MACRO_STEP as f32) * 0.5;
@@ -1219,6 +1310,10 @@ impl RegionalWaveGrid {
             k1,
             k2,
             k3,
+            k_macro_hat: k_macro.normalize_or_zero(),
+            k1_hat: k1.normalize_or_zero(),
+            k2_hat: k2.normalize_or_zero(),
+            k3_hat: k3.normalize_or_zero(),
             phase_anchor: self.phase_anchor,
             phase_macro: self.phase_macro,
             phase_1: self.phase_1,
@@ -1279,6 +1374,7 @@ impl RegionalWaveGrid {
 
         // 0A. Step 64x64 Tier-0 map-scale macro ocean (16x16m cells = 1024x1024 blocks / 64x64 chunks)
         let ms = MACRO_SIZE as u32;
+        if self.has_macro_water {
         let macro_c2 = DEEP_C2 / ((MACRO_STEP * MACRO_STEP) as f32);
         for x in 0..(ms - 1) {
             for z in 0..(ms - 1) {
@@ -1305,6 +1401,43 @@ impl RegionalWaveGrid {
         }
 
         let half_mstep = (MACRO_STEP as f32) * 0.5;
+        // Sample weather forcing on a 17x17 coarse grid (stride 4 = 64m) instead of 64x64 per substep
+        const WG_N: usize = 17;
+        let mut wg_surge = [0.0f32; WG_N * WG_N];
+        let mut wg_amp = [1.0f32; WG_N * WG_N];
+        let swell_den = swell_amp.max(0.08);
+        for gx in 0..WG_N {
+            let mx = (gx * 4).min(MACRO_SIZE - 1);
+            let wx = (self.macro_origin_x + mx as i32 * MACRO_STEP) as f32 + half_mstep;
+            for gz in 0..WG_N {
+                let mz = (gz * 4).min(MACRO_SIZE - 1);
+                let wz = (self.macro_origin_z + mz as i32 * MACRO_STEP) as f32 + half_mstep;
+                let cell_w = weather.sample_regional_forcing(Vec2::new(wx, wz), sea_level);
+                let gi = gx * WG_N + gz;
+                wg_surge[gi] = ((1013.25 - cell_w.pressure_hpa).max(0.0)) * 0.012
+                    + (cell_w.rain - rain_level) * 0.12
+                    + (cell_w.thunder - thunder_level) * 0.30;
+                wg_amp[gi] = ((0.08 + cell_w.rain * 0.35 + cell_w.thunder * 0.85) / swell_den)
+                    .clamp(0.4, 2.2);
+            }
+        }
+        let sample_wg = |x: u32, z: u32| -> (f32, f32) {
+            let fx = (x as f32) * 0.25;
+            let fz = (z as f32) * 0.25;
+            let gx0 = (fx as usize).min(WG_N - 2);
+            let gz0 = (fz as usize).min(WG_N - 2);
+            let tx = (fx - gx0 as f32).clamp(0.0, 1.0);
+            let tz = (fz - gz0 as f32).clamp(0.0, 1.0);
+            let i00 = gx0 * WG_N + gz0;
+            let i10 = (gx0 + 1) * WG_N + gz0;
+            let i01 = gx0 * WG_N + (gz0 + 1);
+            let i11 = (gx0 + 1) * WG_N + (gz0 + 1);
+            let s0 = wg_surge[i00] + (wg_surge[i10] - wg_surge[i00]) * tx;
+            let s1 = wg_surge[i01] + (wg_surge[i11] - wg_surge[i01]) * tx;
+            let a0 = wg_amp[i00] + (wg_amp[i10] - wg_amp[i00]) * tx;
+            let a1 = wg_amp[i01] + (wg_amp[i11] - wg_amp[i01]) * tx;
+            (s0 + (s1 - s0) * tz, a0 + (a1 - a0) * tz)
+        };
         for x in 0..ms {
             for z in 0..ms {
                 let idx = Self::macro_idx((x) as usize, (z) as usize);
@@ -1318,12 +1451,9 @@ impl RegionalWaveGrid {
                     self.macro_qx[idx] = 0.0;
                     self.macro_qz[idx] = 0.0;
                 } else if edge_dist <= 1 {
-                    let cell_w = weather.sample_regional_forcing(p, sea_level);
-                    let cell_surge = ((1013.25 - cell_w.pressure_hpa).max(0.0)) * 0.012
-                        + (cell_w.rain - rain_level) * 0.12
-                        + (cell_w.thunder - thunder_level) * 0.30;
-                    let target = ambient.macro_h(p) + cell_surge;
-                    let target_q = ambient.macro_flux(p, MACRO_STEP as f32);
+                    let (cell_surge, _) = sample_wg(x, z);
+                    let (eta_m, target_q) = ambient.macro_offset_and_flux(p, MACRO_STEP as f32);
+                    let target = mean_sea + eta_m + cell_surge;
                     self.macro_h[idx] = target.max(self.macro_bed_y[idx]);
                     self.macro_qx[idx] = target_q.x;
                     self.macro_qz[idx] = target_q.y;
@@ -1334,17 +1464,10 @@ impl RegionalWaveGrid {
                         + (self.macro_qz[idx] - self.macro_qz[idx_mz]);
                     let mut h_new = self.macro_h[idx] - sub_dt * div_q;
                     if self.macro_body_mask[idx] == 2 {
-                        let cell_w = weather.sample_regional_forcing(p, sea_level);
-                        let cell_surge = ((1013.25 - cell_w.pressure_hpa).max(0.0)) * 0.012
-                            + (cell_w.rain - rain_level) * 0.12
-                            + (cell_w.thunder - thunder_level) * 0.30;
-                        let local_amp_scale = ((0.08 + cell_w.rain * 0.35 + cell_w.thunder * 0.85)
-                            / swell_amp.max(0.08))
-                        .clamp(0.4, 2.2);
-                        let target = mean_sea
-                            + ambient.macro_offset(p) * local_amp_scale
-                            + cell_surge;
-                        let target_q = ambient.macro_flux(p, MACRO_STEP as f32) * local_amp_scale;
+                        let (cell_surge, local_amp_scale) = sample_wg(x, z);
+                        let (eta_m, base_q) = ambient.macro_offset_and_flux(p, MACRO_STEP as f32);
+                        let target = mean_sea + eta_m * local_amp_scale + cell_surge;
+                        let target_q = base_q * local_amp_scale;
                         let rate = if edge_dist <= 4 {
                             (0.16 * (5 - edge_dist) as f32 * sub_dt * 8.0).min(0.55)
                         } else {
@@ -1360,10 +1483,12 @@ impl RegionalWaveGrid {
                 }
             }
         }
+        }
 
         // 0B. Step 64x64 Tier-1 mid-range coastal grid (4x4m cells = 256x256 blocks / 16x16 chunks),
         // nested directly into the 1024x1024 macro ocean at its outer boundary.
         let cs = COARSE_SIZE as u32;
+        if self.has_coarse_water {
         let coarse_inv_dx2 = 1.0 / ((COARSE_STEP * COARSE_STEP) as f32);
         for x in 0..(cs - 1) {
             for z in 0..(cs - 1) {
@@ -1425,8 +1550,7 @@ impl RegionalWaveGrid {
                 } else if edge_dist <= 1 {
                     if self.coarse_body_mask[idx] == 2 && self.coarse_bed_y[idx] < mean_sea {
                         let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
-                        let mid_wave = ambient.mid_offset(p);
-                        let target_q = ambient.mid_flux(p, COARSE_STEP as f32);
+                        let (mid_wave, target_q) = ambient.mid_offset_and_flux(p, COARSE_STEP as f32);
                         self.coarse_h[idx] = (macro_h + mid_wave).max(self.coarse_bed_y[idx]);
                         self.coarse_qx[idx] = target_q.x;
                         self.coarse_qz[idx] = target_q.y;
@@ -1447,8 +1571,7 @@ impl RegionalWaveGrid {
                         && self.coarse_bed_y[idx] < mean_sea
                     {
                         let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
-                        let mid_wave = ambient.mid_offset(p);
-                        let target_q = ambient.mid_flux(p, COARSE_STEP as f32);
+                        let (mid_wave, target_q) = ambient.mid_offset_and_flux(p, COARSE_STEP as f32);
                         let sponge = 0.16 * (5 - edge_dist) as f32;
                         let rate = (sponge * sub_dt * 8.0).min(0.55);
                         h_new += ((macro_h + mid_wave) - h_new) * rate;
@@ -1460,8 +1583,7 @@ impl RegionalWaveGrid {
                         // Deep mid-tier gently maintains the ~28m & ~19m rolling wave trains
                         // with coupled (h, q) while shallow shelves (< 2m) stay purely PDE-driven.
                         let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
-                        let mid_wave = ambient.mid_offset(p);
-                        let target_q = ambient.mid_flux(p, COARSE_STEP as f32);
+                        let (mid_wave, target_q) = ambient.mid_offset_and_flux(p, COARSE_STEP as f32);
                         let rate = (0.35 * sub_dt).min(0.12);
                         h_new += ((macro_h + mid_wave) - h_new) * rate;
                         self.coarse_qx[idx] += (target_q.x - self.coarse_qx[idx]) * rate;
@@ -1482,7 +1604,9 @@ impl RegionalWaveGrid {
                 }
             }
         }
+        }
 
+        if self.has_fine_water {
         // 1. Update fine 96x96 horizontal fluxes with depth-dependent shoaling wave speed + wet-upwind check
         for x in 0..(sx - 1) {
             for z in 0..(sz - 1) {
@@ -1582,8 +1706,8 @@ impl RegionalWaveGrid {
                     self.qz[idx] = 0.0;
                 } else if edge_dist <= 1 {
                     if role == 3 && self.bed_y[idx] < local_mean {
-                        let macro_h = self.sample_coarse_bilinear(wx, wz, local_mean) + ambient.chop_offset(p);
-                        let target_q = ambient.fine_flux(p, 1.0);
+                        let (chop, target_q) = ambient.chop_and_fine_flux(p, 1.0);
+                        let macro_h = self.sample_coarse_bilinear(wx, wz, local_mean) + chop;
                         self.h[idx] = macro_h.max(self.bed_y[idx]);
                         self.qx[idx] = target_q.x;
                         self.qz[idx] = target_q.y;
@@ -1606,8 +1730,8 @@ impl RegionalWaveGrid {
                     // relaxes (h, q) smoothly to the coarse ocean + fine chop so incoming swells
                     // enter cleanly and outgoing waves don't reflect off the boundary.
                     if edge_dist <= 5 && role == 3 && self.bed_y[idx] < local_mean {
-                        let macro_h = self.sample_coarse_bilinear(wx, wz, local_mean) + ambient.chop_offset(p);
-                        let target_q = ambient.fine_flux(p, 1.0);
+                        let (chop, target_q) = ambient.chop_and_fine_flux(p, 1.0);
+                        let macro_h = self.sample_coarse_bilinear(wx, wz, local_mean) + chop;
                         let sponge = 0.16 * (6 - edge_dist) as f32;
                         let rate = (sponge * sub_dt * 8.0).min(0.55);
                         h_new += (macro_h - h_new) * rate;
@@ -1620,8 +1744,7 @@ impl RegionalWaveGrid {
                         if harbor_w > 0.001 {
                             let depth_w = ((base_y - self.bed_y[idx]) - 2.0).max(0.0);
                             let w = (depth_w / 2.5).clamp(0.0, 1.0) * harbor_w;
-                            let target = ambient.fine_h(p);
-                            let target_q = ambient.fine_flux(p, 1.0);
+                            let (target, target_q) = ambient.fine_h_and_flux(p, 1.0);
                             let rate = (w * 0.65 * sub_dt).min(0.12);
                             h_new += (target - h_new) * rate;
                             self.qx[idx] += (target_q.x - self.qx[idx]) * rate;
@@ -1674,6 +1797,7 @@ impl RegionalWaveGrid {
                     self.h[idx] = h_new.max(bed).min(cap);
                 }
             }
+        }
         }
     }
 }

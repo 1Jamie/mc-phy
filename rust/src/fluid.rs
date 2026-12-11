@@ -610,18 +610,24 @@ impl LocalFluid {
         // Each deployed Anchor Block tracks its own drop point and depth-scaled chain scope,
         // applying horizontal restoring force & yaw torque at its attachment point while leaving
         // Y, pitch, and roll free to bob and ride waves.
-        let deployed_coords: Vec<[i16; 3]> = voxels
-            .iter()
-            .filter(|v| {
-                (v.flags & (FLAG_SHIP_ANCHOR | FLAG_ANCHOR_DEPLOYED))
-                    == (FLAG_SHIP_ANCHOR | FLAG_ANCHOR_DEPLOYED)
-            })
-            .map(|v| [v.local_x, v.local_y, v.local_z])
-            .collect();
+        let has_deployed_anchor = voxels.iter().any(|v| {
+            (v.flags & (FLAG_SHIP_ANCHOR | FLAG_ANCHOR_DEPLOYED))
+                == (FLAG_SHIP_ANCHOR | FLAG_ANCHOR_DEPLOYED)
+        });
+        if !has_deployed_anchor {
+            self.anchors.clear();
+        }
+        if has_deployed_anchor {
+            let deployed_coords: Vec<[i16; 3]> = voxels
+                .iter()
+                .filter(|v| {
+                    (v.flags & (FLAG_SHIP_ANCHOR | FLAG_ANCHOR_DEPLOYED))
+                        == (FLAG_SHIP_ANCHOR | FLAG_ANCHOR_DEPLOYED)
+                })
+                .map(|v| [v.local_x, v.local_y, v.local_z])
+                .collect();
 
-        self.anchors.retain(|a| deployed_coords.contains(&a.local_pos));
-
-        if !deployed_coords.is_empty() {
+            self.anchors.retain(|a| deployed_coords.contains(&a.local_pos));
             let mass_est: f32 = voxels.iter().map(|v| v.density).sum::<f32>().max(1.0);
             let anchor_count = deployed_coords.len() as f32;
             let per_anchor_mass = mass_est / anchor_count.sqrt();
