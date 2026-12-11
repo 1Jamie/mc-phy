@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "building",
+  "pattern": [
+    "WWW",
+    "WTW",
+    " S "
+  ],
+  "key": {
+    "W": "#minecraft:wool",
+    "T": "minecraft:torch",
+    "S": "minecraft:string"
+  },
+  "result": {
+    "id": "mc-phy:lift_balloon",
+    "count": 4
+  }
+}
