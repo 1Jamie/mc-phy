@@ -54,6 +54,7 @@ public final class PhysicsWorldManager {
 	private static final int MACRO_LEN = MACRO_SIZE * MACRO_SIZE;
 	private static final int MAX_CLUSTERS = 16;
 	private static final int MAX_ANCHORS = 128;
+	private static final int WAVE_BROADCAST_INTERVAL_TICKS = 1; // 1 = 20 Hz (50ms), 2 = 10 Hz (100ms)
 	private static final Map<MinecraftServer, PhysicsWorldManager> INSTANCES = new HashMap<>();
 
 	private final Arena arena;
@@ -97,11 +98,23 @@ public final class PhysicsWorldManager {
 	private final Map<UUID, Float> playerPressureEma = new HashMap<>();
 	private Path weatherSavePath;
 	private int tickCounter;
+	private int waveBroadcastAccum = 0;
 	private int activeClusterCount = 0;
 	private final int[] lastClusterOx = new int[MAX_CLUSTERS];
 	private final int[] lastClusterOz = new int[MAX_CLUSTERS];
 	private final int[] clusterCentersX = new int[MAX_CLUSTERS];
 	private final int[] clusterCentersZ = new int[MAX_CLUSTERS];
+	private final float[] regFineBed = new float[REGIONAL_LEN];
+	private final float[] regFineSurf = new float[REGIONAL_LEN];
+	private final byte[] regFineTag = new byte[REGIONAL_LEN];
+	private final byte[] regFineRole = new byte[REGIONAL_LEN];
+	private final boolean[] regVisited = new boolean[REGIONAL_LEN];
+	private final int[] regQueue = new int[REGIONAL_LEN];
+	private final boolean[] regHasVessel = new boolean[REGIONAL_LEN];
+	private final Map<Long, float[][]> hfRing = new HashMap<>();
+	private int hfRingParity = 0;
+	private int chunkScanBudget = 0;
+	private boolean pendingBedResync = false;
 
 	private final Map<Long, PhysicsVesselEntity> vessels = new HashMap<>();
 	private final Map<Long, CachedChunk> terrainCache = new HashMap<>();
@@ -238,6 +251,7 @@ public final class PhysicsWorldManager {
 
 	public void removeVessel(long bodyId) {
 		vessels.remove(bodyId);
+		hfRing.remove(bodyId);
 		PhysicsNative.simDisassembleBody(simWorld, bodyId);
 		boolean removedAny = activeTethers.entrySet().removeIf(e -> {
 			long ba = tetherBodyA.getOrDefault(e.getKey(), 0L);
@@ -515,8 +529,12 @@ public final class PhysicsWorldManager {
 		float thunder = overworld.getThunderLevel(1.0f);
 		PhysicsNative.simStepWeather(simWorld, 0.05f, boundaryHeightSeg, rain, thunder);
 
-		if ((tickCounter & 1) == 0 && !overworld.players().isEmpty()) {
-			broadcastRegionalWaves(overworld);
+		if (!overworld.players().isEmpty()) {
+			waveBroadcastAccum++;
+			if (waveBroadcastAccum >= WAVE_BROADCAST_INTERVAL_TICKS) {
+				waveBroadcastAccum = 0;
+				broadcastRegionalWaves(overworld);
+			}
 		}
 		if ((tickCounter % 10) == 0 && !overworld.players().isEmpty()) {
 			broadcastWeather(overworld);
@@ -535,6 +553,7 @@ public final class PhysicsWorldManager {
 
 		int count = PhysicsNative.simReadOutputs(simWorld, outBodiesSeg, MAX_BODIES, outHfPoolSeg);
 		long stride = PhysicsNative.BODY_TRANSFORM_OUT_LAYOUT.byteSize();
+		int hfSlot = hfRingParity++ & 3;
 
 		for (int i = 0; i < count; i++) {
 			long base = i * stride;
@@ -564,7 +583,12 @@ public final class PhysicsWorldManager {
 			int hfByteOffset = outBodiesSeg.get(ValueLayout.JAVA_INT, base + 84);
 
 			int hfLen = hfSizeX * hfSizeZ;
-			float[] hf = new float[hfLen];
+			float[][] ring = hfRing.computeIfAbsent(bodyId, k -> new float[4][]);
+			float[] hf = ring[hfSlot];
+			if (hf == null || hf.length != hfLen) {
+				hf = new float[hfLen];
+				ring[hfSlot] = hf;
+			}
 			MemorySegment.copy(outHfPoolSeg, ValueLayout.JAVA_FLOAT, hfByteOffset, hf, 0, hfLen);
 
 			float floodFrac = 0.0f;
@@ -627,18 +651,22 @@ public final class PhysicsWorldManager {
 			minAnchorY = Math.min(minAnchorY, py);
 			maxAnchorY = Math.max(maxAnchorY, py);
 		}
-		int deepMinY = minAnchorY - 8;
-		int maxY = maxAnchorY + 10;
+		int deepMinY = ((minAnchorY - 8) >> 3) << 3;
+		int maxY = (((maxAnchorY + 10) + 7) >> 3) << 3;
 		int half = REGIONAL_SIZE / 2;
 		int coarseHalfSpan = (COARSE_SIZE * COARSE_STEP) / 2;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		boolean wasPendingResync = pendingBedResync;
+		pendingBedResync = false;
 
-		float[] fineBed = new float[REGIONAL_LEN];
-		float[] fineSurf = new float[REGIONAL_LEN];
-		byte[] fineTag = new byte[REGIONAL_LEN];
-		byte[] fineRole = new byte[REGIONAL_LEN];
-		boolean[] visited = new boolean[REGIONAL_LEN];
-		int[] queue = new int[REGIONAL_LEN];
+		float[] fineBed = this.regFineBed;
+		float[] fineSurf = this.regFineSurf;
+		byte[] fineTag = this.regFineTag;
+		byte[] fineRole = this.regFineRole;
+		boolean[] visited = this.regVisited;
+		int[] queue = this.regQueue;
+		boolean[] hasVessel = this.regHasVessel;
 
 		for (int c = 0; c < activeClusterCount; c++) {
 			int cx = regCentersSeg.getAtIndex(ValueLayout.JAVA_INT, c * 2L);
@@ -649,7 +677,7 @@ public final class PhysicsWorldManager {
 			int ox = Math.floorDiv(cx - half, 16) * 16;
 			int oz = Math.floorDiv(cz - half, 16) * 16;
 			boolean moved = ox != lastClusterOx[c] || oz != lastClusterOz[c];
-			if (!moved && ((tickCounter + c * 3) % 20) != 1) {
+			if (!moved && !wasPendingResync && ((tickCounter + c * 3) % 20) != 1) {
 				continue;
 			}
 			lastClusterOx[c] = ox;
@@ -659,19 +687,31 @@ public final class PhysicsWorldManager {
 				int wx = ox + x;
 				for (int z = 0; z < REGIONAL_SIZE; z++) {
 					int wz = oz + z;
-					CachedChunk chunk = getOrScanChunk(level, wx >> 4, wz >> 4, deepMinY, maxY, cursor);
-					int localIdx = ((wx & 15) << 4) | (wz & 15);
+					int chunkX = wx >> 4;
+					int chunkZ = wz >> 4;
+					CachedChunk chunk = level.hasChunk(chunkX, chunkZ)
+						? getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor, false)
+						: null;
 					int idx = x * REGIONAL_SIZE + z;
-					fineBed[idx] = chunk.bedY[localIdx];
-					fineSurf[idx] = chunk.surfaceY[localIdx];
-					fineTag[idx] = chunk.waterTag[localIdx];
+					if (chunk != null) {
+						int localIdx = ((wx & 15) << 4) | (wz & 15);
+						fineBed[idx] = chunk.bedY[localIdx];
+						fineSurf[idx] = chunk.surfaceY[localIdx];
+						fineTag[idx] = chunk.waterTag[localIdx];
+					} else {
+						cursor.set(wx, (int) Math.floor(seaLevel), wz);
+						boolean isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
+						fineBed[idx] = isOcean ? (seaLevel - 6.0f) : (seaLevel + 4.0f);
+						fineSurf[idx] = seaLevel;
+						fineTag[idx] = (byte) (isOcean ? 3 : 0);
+					}
 					fineRole[idx] = 0;
 					visited[idx] = false;
 				}
 			}
 
 			// Mark cells containing active vessels so even small pools with a craft promote cleanly
-			boolean[] hasVessel = new boolean[REGIONAL_LEN];
+			java.util.Arrays.fill(hasVessel, false);
 			for (PhysicsVesselEntity v : vessels.values()) {
 				if (v.isRemoved()) {
 					continue;
@@ -810,13 +850,21 @@ public final class PhysicsWorldManager {
 					int chunkZ = wz >> 4;
 					long cidx = (long) x * COARSE_SIZE + z;
 					if (level.hasChunk(chunkX, chunkZ)) {
-						CachedChunk chunk = getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor);
-						int localIdx = ((wx & 15) << 4) | (wz & 15);
-						regionalCoarseBedSeg.setAtIndex(ValueLayout.JAVA_FLOAT, cidx, chunk.bedY[localIdx]);
-						byte ct = chunk.waterTag[localIdx];
-						float csurf = ct >= 2 ? chunk.surfaceY[localIdx] : seaLevel;
-						regionalCoarseBaseSurfaceSeg.setAtIndex(ValueLayout.JAVA_FLOAT, cidx, csurf);
-						regionalCoarseWaterSeg.setAtIndex(ValueLayout.JAVA_BYTE, cidx, (byte) (ct == 3 ? 2 : (ct >= 2 ? 1 : 0)));
+						CachedChunk chunk = getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor, false);
+						if (chunk != null) {
+							int localIdx = ((wx & 15) << 4) | (wz & 15);
+							regionalCoarseBedSeg.setAtIndex(ValueLayout.JAVA_FLOAT, cidx, chunk.bedY[localIdx]);
+							byte ct = chunk.waterTag[localIdx];
+							float csurf = ct >= 2 ? chunk.surfaceY[localIdx] : seaLevel;
+							regionalCoarseBaseSurfaceSeg.setAtIndex(ValueLayout.JAVA_FLOAT, cidx, csurf);
+							regionalCoarseWaterSeg.setAtIndex(ValueLayout.JAVA_BYTE, cidx, (byte) (ct == 3 ? 2 : (ct >= 2 ? 1 : 0)));
+						} else {
+							cursor.set(wx, (int) Math.floor(seaLevel), wz);
+							boolean isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
+							regionalCoarseBedSeg.setAtIndex(ValueLayout.JAVA_FLOAT, cidx, isOcean ? (seaLevel - 6.0f) : (seaLevel + 4.0f));
+							regionalCoarseBaseSurfaceSeg.setAtIndex(ValueLayout.JAVA_FLOAT, cidx, seaLevel);
+							regionalCoarseWaterSeg.setAtIndex(ValueLayout.JAVA_BYTE, cidx, (byte) (isOcean ? 2 : 0));
+						}
 					} else {
 						cursor.set(wx, (int) Math.floor(seaLevel), wz);
 						boolean isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
@@ -841,12 +889,17 @@ public final class PhysicsWorldManager {
 					int chunkX = wx >> 4;
 					int chunkZ = wz >> 4;
 					if (level.hasChunk(chunkX, chunkZ)) {
-						CachedChunk chunk = getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor);
-						// Check 4 quadrant samples so coastal chunks don't pop at the Mid/Macro border
-						isOcean = chunk.waterTag[(4 << 4) | 4] == 3
-							|| chunk.waterTag[(4 << 4) | 12] == 3
-							|| chunk.waterTag[(12 << 4) | 4] == 3
-							|| chunk.waterTag[(12 << 4) | 12] == 3;
+						CachedChunk chunk = getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor, false);
+						if (chunk != null) {
+							// Check 4 quadrant samples so coastal chunks don't pop at the Mid/Macro border
+							isOcean = chunk.waterTag[(4 << 4) | 4] >= 2
+								|| chunk.waterTag[(4 << 4) | 12] >= 2
+								|| chunk.waterTag[(12 << 4) | 4] >= 2
+								|| chunk.waterTag[(12 << 4) | 12] >= 2;
+						} else {
+							cursor.set(wx, (int) Math.floor(seaLevel), wz);
+							isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
+						}
 					} else {
 						cursor.set(wx, (int) Math.floor(seaLevel), wz);
 						isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
@@ -875,7 +928,8 @@ public final class PhysicsWorldManager {
 		int chunkZ,
 		int minY,
 		int maxY,
-		BlockPos.MutableBlockPos cursor
+		BlockPos.MutableBlockPos cursor,
+		boolean required
 	) {
 		long key = ((long) chunkX << 32) | (chunkZ & 0xFFFFFFFFL);
 		CachedChunk cached = terrainCache.get(key);
@@ -883,7 +937,18 @@ public final class PhysicsWorldManager {
 			&& cached.minY <= minY && cached.maxY >= maxY) {
 			return cached;
 		}
+		if (!required && chunkScanBudget <= 0) {
+			pendingBedResync = true;
+			return cached; // returns stale cached if expired, or null if never scanned yet
+		}
+		if (cached != null && !required && chunkScanBudget <= 0) {
+			pendingBedResync = true;
+			return cached;
+		}
+		chunkScanBudget--;
+		boolean isNew = false;
 		if (cached == null) {
+			isNew = true;
 			if (terrainCache.size() > 1500) {
 				int cutoff = tickCounter - 400;
 				terrainCache.entrySet().removeIf(e -> e.getValue().lastRefreshTick < cutoff);
@@ -896,7 +961,10 @@ public final class PhysicsWorldManager {
 		}
 		cached.minY = minY;
 		cached.maxY = maxY;
-		cached.lastRefreshTick = tickCounter;
+		// Stagger initial refresh ticks so chunks don't all expire on the exact same tick every 5s
+		cached.lastRefreshTick = isNew
+			? tickCounter - (int) (((chunkX * 73856093L) ^ (chunkZ * 19349663L)) & 63)
+			: tickCounter;
 
 		int baseX = chunkX << 4;
 		int baseZ = chunkZ << 4;
@@ -1272,6 +1340,9 @@ public final class PhysicsWorldManager {
 		double sumY = 0.0;
 		int samples = 0;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		boolean wasPendingResync = pendingBedResync;
+		pendingBedResync = false;
 		BlockPos.MutableBlockPos above = new BlockPos.MutableBlockPos();
 
 		for (PhysicsVesselEntity vessel : vessels.values()) {
@@ -1310,6 +1381,9 @@ public final class PhysicsWorldManager {
 	private void syncTerrainColliders() {
 		int count = 0;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		boolean wasPendingResync = pendingBedResync;
+		pendingBedResync = false;
 		BlockPos.MutableBlockPos neighbor = new BlockPos.MutableBlockPos();
 
 		for (PhysicsVesselEntity vessel : vessels.values()) {

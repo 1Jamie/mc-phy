@@ -57,6 +57,7 @@ import org.joml.Vector3f;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -64,6 +65,8 @@ import java.util.UUID;
 public class PhysicsVesselEntity extends Entity {
 	private long bodyId;
 	private final List<ModPayloads.VoxelEntry> voxels = new ArrayList<>();
+	private final LongOpenHashSet solidVoxelSet = new LongOpenHashSet();
+	private boolean solidVoxelSetDirty = true;
 
 	private final Quaternionf rotation = new Quaternionf();
 	private final Quaternionf prevRotation = new Quaternionf();
@@ -177,6 +180,7 @@ public class PhysicsVesselEntity extends Entity {
 		);
 		entity.updateWorldBoundingBox();
 		entity.dirtyPalette = true;
+		entity.solidVoxelSetDirty = true;
 		return entity;
 	}
 
@@ -301,6 +305,7 @@ public class PhysicsVesselEntity extends Entity {
 			this.voxels.clear();
 			this.voxels.addAll(payload.voxels());
 			this.dryPockets = HullPocketHelper.compute(this.voxels);
+			this.solidVoxelSetDirty = true;
 			rebuildWakeEmitters();
 		}
 		updateWorldBoundingBox();
@@ -841,6 +846,7 @@ public class PhysicsVesselEntity extends Entity {
 			manager.updateVesselVoxels(bodyId, voxels);
 		}
 		this.dirtyPalette = true;
+		this.solidVoxelSetDirty = true;
 		broadcastSync(true);
 	}
 
@@ -1185,6 +1191,7 @@ public class PhysicsVesselEntity extends Entity {
 					if (newId != 0L) {
 						this.bodyId = newId;
 						this.dirtyPalette = true;
+		this.solidVoxelSetDirty = true;
 					}
 				}
 			}
@@ -1426,6 +1433,7 @@ public class PhysicsVesselEntity extends Entity {
 		recomputeComLocal();
 		updateWorldBoundingBox();
 		this.dirtyPalette = true;
+		this.solidVoxelSetDirty = true;
 	}
 
 	@Override
@@ -1460,6 +1468,19 @@ public class PhysicsVesselEntity extends Entity {
 
 	public List<ModPayloads.VoxelEntry> getVoxels() {
 		return voxels;
+	}
+
+	public LongOpenHashSet getSolidVoxelSet() {
+		if (solidVoxelSetDirty) {
+			solidVoxelSet.clear();
+			for (ModPayloads.VoxelEntry v : voxels) {
+				if ((v.flags() & PhysicsHelmBlock.FLAG_SOLID) != 0) {
+					solidVoxelSet.add(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
+				}
+			}
+			solidVoxelSetDirty = false;
+		}
+		return solidVoxelSet;
 	}
 
 	public Quaternionf getRotation() {
