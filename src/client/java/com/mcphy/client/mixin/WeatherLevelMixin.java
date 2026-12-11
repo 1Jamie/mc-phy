@@ -23,12 +23,16 @@ public abstract class WeatherLevelMixin {
 			return;
 		}
 		float raw = WeatherClientState.getLocalRain();
-		// Deadzone + smooth ramp so light tail-end drizzle doesn't trigger full vanilla rain audio
+		// Ramp 0.0..0.32 as a storm front approaches, then 0.32..1.0 inside the rain shaft
 		float local = raw <= 0.18f ? 0.0f : (raw - 0.18f) / 0.82f;
 		// Brighten overhead sky inside a Cyclone's calm eye
 		net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
 		if (mc.player != null) {
-			float eye = WeatherClientState.getCycloneEyeFactor((float) mc.player.getX(), (float) mc.player.getZ());
+			float px = (float) mc.player.getX();
+			float pz = (float) mc.player.getZ();
+			float approach = WeatherClientState.getApproachStormFactor(px, pz);
+			local = Math.max(approach, local);
+			float eye = WeatherClientState.getCycloneEyeFactor(px, pz);
 			local *= (1.0f - eye * 0.75f);
 		}
 		if (local > cir.getReturnValueF()) {

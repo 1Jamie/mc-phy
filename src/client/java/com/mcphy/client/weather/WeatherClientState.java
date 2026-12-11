@@ -216,4 +216,28 @@ public final class WeatherClientState {
 		}
 		return best;
 	}
+
+	/**
+	 * Returns 0..0.32 as a Cyclone or SquallLine approaches within 1.45x its radius
+	 * so shader packs (Iris/BSL/Complementary) begin dimming the sky before rain hits.
+	 */
+	public static float getApproachStormFactor(float camX, float camZ) {
+		ModPayloads.WeatherSyncPayload p = latest;
+		if (p == null || p.cells().isEmpty()) {
+			return 0.0f;
+		}
+		float best = 0.0f;
+		for (ModPayloads.StormCellInfo c : p.cells()) {
+			if (c.kind() == 0 || c.radius() < 10.0f) {
+				continue;
+			}
+			float dist = (float) Math.hypot(camX - c.centerX(), camZ - c.centerZ());
+			float outer = c.radius() * 1.45f;
+			if (dist < outer) {
+				float t = 1.0f - Math.max(0.0f, (dist - c.radius() * 0.85f) / (outer - c.radius() * 0.85f));
+				best = Math.max(best, Math.min(1.0f, t) * 0.32f * Math.min(1.0f, c.intensity()));
+			}
+		}
+		return best;
+	}
 }
