@@ -475,7 +475,7 @@ public final class RegionalWaveRenderer {
 
 		context.submitNodeCollector().order(0).submitCustomGeometry(
 			poseStack,
-			RenderTypes.translucentMovingBlock(),
+			IrisCompat.getWaterRenderType(),
 			(pose, vc) -> {
 				IrisCompat.beginWaterBlock(vc, data.originX(), (int) Math.floor(data.seaLevel()), data.originZ());
 				try {

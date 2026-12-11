@@ -1,11 +1,16 @@
 package com.mcphy.client.render;
 
+import com.mcphy.client.mixin.RenderTypeAccessor;
+import com.mcphy.client.mixin.RenderTypesAccessor;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import net.fabricmc.loader.api.FabricLoader;
 import net.irisshaders.iris.shaderpack.materialmap.WorldRenderingSettings;
 import net.irisshaders.iris.vertices.BlockSensitiveBufferBuilder;
 import net.irisshaders.iris.vertices.ExtendedDataHelper;
+import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -16,8 +21,22 @@ import net.minecraft.world.level.block.state.BlockState;
  */
 public final class IrisCompat {
 	private static final boolean IRIS_LOADED = FabricLoader.getInstance().isModLoaded("iris");
+	private static RenderType irisWaterRenderType;
 
 	private IrisCompat() {
+	}
+
+	public static RenderType getWaterRenderType() {
+		if (!IRIS_LOADED) {
+			return RenderTypes.translucentMovingBlock();
+		}
+		if (irisWaterRenderType == null) {
+			irisWaterRenderType = RenderTypeAccessor.mcphy$create(
+				"mcphy_ocean_water",
+				RenderTypesAccessor.mcphy$createMovingBlockSetup(RenderPipelines.TRANSLUCENT_TERRAIN, true)
+			);
+		}
+		return irisWaterRenderType;
 	}
 
 	public static void beginWaterBlock(VertexConsumer vc, int x, int y, int z) {

@@ -6,6 +6,8 @@
 	"client": [
 		"FluidRendererMixin",
 		"SodiumFluidRendererMixin",
+		"RenderTypeAccessor",
+		"RenderTypesAccessor",
 		"CameraMixin",
 		"WeatherLevelMixin",
 		"WeatherSkyFogMixin",
