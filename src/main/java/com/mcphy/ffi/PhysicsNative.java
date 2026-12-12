@@ -114,6 +114,14 @@ public final class PhysicsNative {
 	private static MethodHandle simRemoveTether;
 	private static MethodHandle simRemoveTethersForBody;
 	private static MethodHandle simGetTethers;
+	private static MethodHandle simSetDebrisConfig;
+	private static MethodHandle simUpdateTopSolid;
+	private static MethodHandle simPushDebrisCandidates;
+	private static MethodHandle simStepDebris;
+	private static MethodHandle simSpawnDebrisBody;
+	private static MethodHandle simReadDebrisDetachEvents;
+	private static MethodHandle simReadDebrisReintegrateEvents;
+	private static MethodHandle simReadDebrisPoses;
 	private static MethodHandle simDestroy;
 
 	private PhysicsNative() {
@@ -460,6 +468,55 @@ public final class PhysicsNative {
 				ValueLayout.ADDRESS,
 				ValueLayout.JAVA_INT
 			)
+		);
+		simSetDebrisConfig = linker.downcallHandle(
+			lookup.find("sim_set_debris_config").orElseThrow(),
+			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+		);
+		simUpdateTopSolid = linker.downcallHandle(
+			lookup.find("sim_update_top_solid").orElseThrow(),
+			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
+		);
+		simPushDebrisCandidates = linker.downcallHandle(
+			lookup.find("sim_push_debris_candidates").orElseThrow(),
+			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+		);
+		simStepDebris = linker.downcallHandle(
+			lookup.find("sim_step_debris").orElseThrow(),
+			FunctionDescriptor.ofVoid(
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT,
+				ValueLayout.ADDRESS,
+				ValueLayout.ADDRESS
+			)
+		);
+		simSpawnDebrisBody = linker.downcallHandle(
+			lookup.find("sim_spawn_debris_body").orElseThrow(),
+			FunctionDescriptor.of(
+				ValueLayout.JAVA_LONG,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_BYTE,
+				ValueLayout.JAVA_BYTE
+			)
+		);
+		simReadDebrisDetachEvents = linker.downcallHandle(
+			lookup.find("sim_read_debris_detach_events").orElseThrow(),
+			FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+		);
+		simReadDebrisReintegrateEvents = linker.downcallHandle(
+			lookup.find("sim_read_debris_reintegrate_events").orElseThrow(),
+			FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+		);
+		simReadDebrisPoses = linker.downcallHandle(
+			lookup.find("sim_read_debris_poses").orElseThrow(),
+			FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
 		);
 		simDestroy = linker.downcallHandle(
 			lookup.find("sim_destroy").orElseThrow(),
@@ -960,6 +1017,86 @@ public final class PhysicsNative {
 	public static int simGetTethers(MemorySegment world, MemorySegment outIds, int maxCount) {
 		try {
 			return (int) simGetTethers.invokeExact(world, outIds, maxCount);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simSetDebrisConfig(MemorySegment world, int maxFg, int maxMed, int maxCand) {
+		try {
+			simSetDebrisConfig.invokeExact(world, maxFg, maxMed, maxCand);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simUpdateTopSolid(MemorySegment world, int originX, int originZ, int size, MemorySegment yValues) {
+		try {
+			simUpdateTopSolid.invokeExact(world, originX, originZ, size, yValues);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simPushDebrisCandidates(MemorySegment world, MemorySegment candidates, int count) {
+		try {
+			simPushDebrisCandidates.invokeExact(world, candidates, count);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simStepDebris(
+		MemorySegment world,
+		float dt,
+		float seaLevel,
+		MemorySegment anchors,
+		int anchorCount,
+		MemorySegment outDetachCount,
+		MemorySegment outReintegrateCount
+	) {
+		try {
+			simStepDebris.invokeExact(world, dt, seaLevel, anchors, anchorCount, outDetachCount, outReintegrateCount);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static long simSpawnDebrisBody(
+		MemorySegment world,
+		float px, float py, float pz,
+		float vx, float vy, float vz,
+		float hx, float hy, float hz,
+		float mass,
+		byte kind,
+		byte isForeground
+	) {
+		try {
+			return (long) simSpawnDebrisBody.invokeExact(world, px, py, pz, vx, vy, vz, hx, hy, hz, mass, kind, isForeground);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static int simReadDebrisDetachEvents(MemorySegment world, MemorySegment out, int maxCount) {
+		try {
+			return (int) simReadDebrisDetachEvents.invokeExact(world, out, maxCount);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static int simReadDebrisReintegrateEvents(MemorySegment world, MemorySegment out, int maxCount) {
+		try {
+			return (int) simReadDebrisReintegrateEvents.invokeExact(world, out, maxCount);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static int simReadDebrisPoses(MemorySegment world, MemorySegment out, int maxCount) {
+		try {
+			return (int) simReadDebrisPoses.invokeExact(world, out, maxCount);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}

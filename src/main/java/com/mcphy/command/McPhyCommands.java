@@ -3,6 +3,7 @@ package com.mcphy.command;
 import com.mcphy.sim.PhysicsWorldManager;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.FloatArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.minecraft.commands.CommandSourceStack;
@@ -35,23 +36,29 @@ public final class McPhyCommands {
 							.then(Commands.argument("breeze", FloatArgumentType.floatArg(0.0f, 1.0f))
 								.executes(McPhyCommands::weatherWind))))
 					.then(Commands.literal("spawn")
-						.then(Commands.literal("cyclone")
-							.executes(ctx -> spawnStorm(ctx, (byte) 2, 120.0f, 1.0f))
-							.then(Commands.argument("distance", FloatArgumentType.floatArg(0.0f, 800.0f))
-								.executes(ctx -> spawnStorm(ctx, (byte) 2, FloatArgumentType.getFloat(ctx, "distance"), 1.0f))
-								.then(Commands.argument("intensity", FloatArgumentType.floatArg(0.2f, 2.0f))
-									.executes(ctx -> spawnStorm(ctx, (byte) 2, FloatArgumentType.getFloat(ctx, "distance"), FloatArgumentType.getFloat(ctx, "intensity"))))))
-						.then(Commands.literal("squall")
-							.executes(ctx -> spawnStorm(ctx, (byte) 1, 120.0f, 1.0f))
-							.then(Commands.argument("distance", FloatArgumentType.floatArg(0.0f, 800.0f))
-								.executes(ctx -> spawnStorm(ctx, (byte) 1, FloatArgumentType.getFloat(ctx, "distance"), 1.0f))
-								.then(Commands.argument("intensity", FloatArgumentType.floatArg(0.2f, 2.0f))
-									.executes(ctx -> spawnStorm(ctx, (byte) 1, FloatArgumentType.getFloat(ctx, "distance"), FloatArgumentType.getFloat(ctx, "intensity"))))))
-						.then(Commands.literal("doldrums")
-							.executes(ctx -> spawnStorm(ctx, (byte) 0, 0.0f, 1.0f))
-							.then(Commands.argument("distance", FloatArgumentType.floatArg(0.0f, 800.0f))
-								.executes(ctx -> spawnStorm(ctx, (byte) 0, FloatArgumentType.getFloat(ctx, "distance"), 1.0f))))))
+						.then(stormSubcommand("high_pressure", (byte) 0, 0.0f, 1.0f))
+						.then(stormSubcommand("doldrums", (byte) 0, 0.0f, 1.0f))
+						.then(stormSubcommand("squall", (byte) 1, 120.0f, 1.0f))
+						.then(stormSubcommand("cyclone", (byte) 2, 120.0f, 1.0f))
+						.then(stormSubcommand("fair_cumulus", (byte) 3, 0.0f, 0.7f))
+						.then(stormSubcommand("cold_front", (byte) 4, 160.0f, 1.0f))
+						.then(stormSubcommand("supercell", (byte) 5, 100.0f, 1.2f))
+						.then(stormSubcommand("super_cyclone", (byte) 6, 180.0f, 1.6f))))
 		);
+	}
+
+	private static LiteralArgumentBuilder<CommandSourceStack> stormSubcommand(
+		String name,
+		byte kind,
+		float defaultDistance,
+		float defaultIntensity
+	) {
+		return Commands.literal(name)
+			.executes(ctx -> spawnStorm(ctx, kind, defaultDistance, defaultIntensity))
+			.then(Commands.argument("distance", FloatArgumentType.floatArg(0.0f, 800.0f))
+				.executes(ctx -> spawnStorm(ctx, kind, FloatArgumentType.getFloat(ctx, "distance"), defaultIntensity))
+				.then(Commands.argument("intensity", FloatArgumentType.floatArg(0.2f, 2.2f))
+					.executes(ctx -> spawnStorm(ctx, kind, FloatArgumentType.getFloat(ctx, "distance"), FloatArgumentType.getFloat(ctx, "intensity")))));
 	}
 
 	private static int weatherStatus(CommandContext<CommandSourceStack> ctx) {
@@ -107,14 +114,35 @@ public final class McPhyCommands {
 		float cx = (float) (pos.x + dirX * distance);
 		float cz = (float) (pos.z + dirZ * distance);
 		// Move storm at a realistic synoptic pace toward the player's position if spawned at a distance
-		float velScale = kind == 1 ? 1.6f : (kind == 2 ? 1.0f : 0.6f);
+		float velScale = switch (kind) {
+			case 1 -> 1.8f;
+			case 2, 6 -> 1.0f;
+			case 4 -> 1.1f;
+			case 5 -> 1.3f;
+			default -> 0.6f;
+		};
 		float vx = (float) ((distance > 10.0f ? -dirX : dirX) * velScale);
 		float vz = (float) ((distance > 10.0f ? -dirZ : dirZ) * velScale);
-		float radius = kind == 1 ? 120.0f : (kind == 2 ? 320.0f : 280.0f);
-		float halfLength = kind == 1 ? 320.0f : 0.0f;
+		float radius = switch (kind) {
+			case 1, 5 -> 120.0f;
+			case 2 -> 320.0f;
+			case 4 -> 140.0f;
+			case 6 -> 480.0f;
+			default -> 280.0f;
+		};
+		float halfLength = (kind == 1 || kind == 4) ? (kind == 4 ? 480.0f : 320.0f) : 0.0f;
 
 		int id = mgr.spawnWeatherCell(overworld, kind, cx, cz, vx, vz, radius, halfLength, intensity);
-		String label = kind == 2 ? "Cyclone" : (kind == 1 ? "SquallLine" : "Doldrums");
+		String label = switch (kind) {
+			case 0 -> "HighPressure";
+			case 1 -> "SquallLine";
+			case 2 -> "Cyclone";
+			case 3 -> "FairCumulus";
+			case 4 -> "ColdFront";
+			case 5 -> "Supercell";
+			case 6 -> "SuperCyclone";
+			default -> "Storm";
+		};
 		src.sendSuccess(
 			() -> Component.literal(String.format("Spawned %s #%d at (%.0f, %.0f) [r=%.0f, int=%.2f].", label, id, cx, cz, radius, intensity)),
 			true

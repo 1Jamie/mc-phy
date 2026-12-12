@@ -502,11 +502,85 @@ public final class ModPayloads {
 		}
 	}
 
+	public record DebrisVoxelInfo(byte dx, byte dy, byte dz, int blockStateId) {
+	}
+
+	public record DebrisPoseInfo(
+		long debrisId,
+		double x,
+		double y,
+		double z,
+		float qx,
+		float qy,
+		float qz,
+		float qw,
+		float reintegrateT,
+		List<DebrisVoxelInfo> voxels
+	) {
+	}
+
+	public record DebrisSyncPayload(List<DebrisPoseInfo> debris) implements CustomPacketPayload {
+		public static final Type<DebrisSyncPayload> TYPE = new Type<>(McPhyMod.id("debris_sync"));
+		public static final StreamCodec<RegistryFriendlyByteBuf, DebrisSyncPayload> CODEC =
+			StreamCodec.of(DebrisSyncPayload::write, DebrisSyncPayload::read);
+
+		private static void write(RegistryFriendlyByteBuf buf, DebrisSyncPayload p) {
+			buf.writeVarInt(p.debris.size());
+			for (DebrisPoseInfo d : p.debris) {
+				buf.writeVarLong(d.debrisId);
+				buf.writeDouble(d.x);
+				buf.writeDouble(d.y);
+				buf.writeDouble(d.z);
+				buf.writeFloat(d.qx);
+				buf.writeFloat(d.qy);
+				buf.writeFloat(d.qz);
+				buf.writeFloat(d.qw);
+				buf.writeFloat(d.reintegrateT);
+				buf.writeVarInt(d.voxels.size());
+				for (DebrisVoxelInfo v : d.voxels) {
+					buf.writeByte(v.dx);
+					buf.writeByte(v.dy);
+					buf.writeByte(v.dz);
+					buf.writeVarInt(v.blockStateId);
+				}
+			}
+		}
+
+		private static DebrisSyncPayload read(RegistryFriendlyByteBuf buf) {
+			int count = buf.readVarInt();
+			List<DebrisPoseInfo> list = new ArrayList<>(count);
+			for (int i = 0; i < count; i++) {
+				long id = buf.readVarLong();
+				double x = buf.readDouble();
+				double y = buf.readDouble();
+				double z = buf.readDouble();
+				float qx = buf.readFloat();
+				float qy = buf.readFloat();
+				float qz = buf.readFloat();
+				float qw = buf.readFloat();
+				float rt = buf.readFloat();
+				int vc = buf.readVarInt();
+				List<DebrisVoxelInfo> voxels = new ArrayList<>(vc);
+				for (int j = 0; j < vc; j++) {
+					voxels.add(new DebrisVoxelInfo(buf.readByte(), buf.readByte(), buf.readByte(), buf.readVarInt()));
+				}
+				list.add(new DebrisPoseInfo(id, x, y, z, qx, qy, qz, qw, rt, voxels));
+			}
+			return new DebrisSyncPayload(list);
+		}
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
 	public static void initialize() {
 		PayloadTypeRegistry.clientboundPlay().register(VesselSyncPayload.TYPE, VesselSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(RegionalWavePayload.TYPE, RegionalWavePayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(WeatherSyncPayload.TYPE, WeatherSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(TetherSyncPayload.TYPE, TetherSyncPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(DebrisSyncPayload.TYPE, DebrisSyncPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(VesselControlPayload.TYPE, VesselControlPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(VesselRayPayload.TYPE, VesselRayPayload.CODEC);
 

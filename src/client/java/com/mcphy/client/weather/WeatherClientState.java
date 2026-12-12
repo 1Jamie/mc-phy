@@ -109,7 +109,7 @@ public final class WeatherClientState {
 		float best = 0.0f;
 
 		for (ModPayloads.StormCellInfo c : p.cells()) {
-			if (c.kind() == 0) { // skip Doldrums
+			if (c.kind() == 0 || c.kind() == 3) { // skip HighPressure / FairCumulus
 				continue;
 			}
 			float dx = c.centerX() - camX;
@@ -187,7 +187,7 @@ public final class WeatherClientState {
 		}
 		float best = 0.0f;
 		for (ModPayloads.StormCellInfo c : p.cells()) {
-			if (c.kind() != 2 || c.radius() < 10.0f) {
+			if ((c.kind() != 2 && c.kind() != 6) || c.radius() < 10.0f) {
 				continue;
 			}
 			float dist = (float) Math.hypot(camX - c.centerX(), camZ - c.centerZ());
@@ -228,7 +228,7 @@ public final class WeatherClientState {
 		}
 		float best = 0.0f;
 		for (ModPayloads.StormCellInfo c : p.cells()) {
-			if (c.kind() == 0 || c.radius() < 10.0f) {
+			if ((c.kind() == 0 || c.kind() == 3) || c.radius() < 10.0f) {
 				continue;
 			}
 			float dist = (float) Math.hypot(camX - c.centerX(), camZ - c.centerZ());

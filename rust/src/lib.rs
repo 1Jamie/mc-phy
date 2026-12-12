@@ -1,3 +1,4 @@
+pub mod debris;
 pub mod fluid;
 pub mod hull;
 pub mod regional_water;
@@ -29,6 +30,10 @@ pub(crate) fn worker_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+use debris::{
+    DebrisAnchor, DebrisCandidateFfi, DebrisPool, DebrisPoolConfig, DebrisPoseOutFfi,
+    DetachEventFfi, ReintegrateEventFfi,
+};
 use fluid::LocalFluid;
 use hull::HullGrid;
 use regional_water::RegionalWaterManager;
@@ -140,6 +145,7 @@ pub struct SimWorld {
     pub regional_water: RegionalWaterManager,
     pub bodies: HashMap<u64, AssemblyBody>,
     pub weather: WeatherSystem,
+    pub debris: DebrisPool,
     pub last_anchors: Vec<(i32, i32)>,
     pub tethers: Vec<TetherLine>,
     pub next_tether_id: u32,
@@ -168,6 +174,7 @@ impl SimWorld {
             regional_water: RegionalWaterManager::new(),
             bodies: HashMap::new(),
             weather: WeatherSystem::new(seed),
+            debris: DebrisPool::new(seed),
             last_anchors: Vec::new(),
             tethers: Vec::new(),
             next_tether_id: 1,
@@ -586,7 +593,22 @@ pub unsafe extern "C" fn sim_step_weather(
         &world.last_anchors,
         rain_level,
         thunder_level,
-        |x, z| regional_ref.is_open_ocean(x, z),
+        |x, z, core_r| {
+            let r = core_r.max(16.0);
+            let d = r * 0.7071;
+            let pts = [
+                (x, z),
+                (x + r, z), (x - r, z), (x, z + r), (x, z - r),
+                (x + d, z + d), (x - d, z + d), (x + d, z - d), (x - d, z - d),
+            ];
+            let mut wet = 0.0f32;
+            for (px, pz) in pts {
+                if regional_ref.is_open_ocean(px, pz) {
+                    wet += 1.0;
+                }
+            }
+            wet / 9.0
+        },
     );
 
     for _ in 0..substeps {
@@ -958,9 +980,13 @@ pub unsafe extern "C" fn sim_spawn_weather_cell(
     world.weather.next_cell_id = world.weather.next_cell_id.wrapping_add(1).max(1);
     let storm_kind = StormKind::from_u8(kind);
     let (swirl, updraft, max_age) = match storm_kind {
-        StormKind::Doldrums => (0.0, 0.0, 400.0),
-        StormKind::SquallLine => (0.0, 3.5, 360.0),
-        StormKind::Cyclone => (11.0, 4.2, 520.0),
+        StormKind::HighPressure => (0.0, -0.6, 500.0),
+        StormKind::SquallLine => (0.0, 3.5, 420.0),
+        StormKind::Cyclone => (11.0, 4.2, 620.0),
+        StormKind::FairCumulus => (0.0, 0.4, 420.0),
+        StormKind::ColdFront => (0.0, 2.2, 650.0),
+        StormKind::Supercell => (4.0, 5.0, 450.0),
+        StormKind::SuperCyclone => (16.5, 5.8, 900.0),
     };
     world.weather.cells.push(StormCell {
         id,
@@ -1479,6 +1505,179 @@ pub unsafe extern "C" fn sim_pour_water(world: *mut SimWorld, body_id: u64, amou
 
 /// # Safety
 /// `world` must be a valid pointer previously returned by `sim_create`.
+#[no_mangle]
+pub unsafe extern "C" fn sim_set_debris_config(
+    world: *mut SimWorld,
+    max_fg: u32,
+    max_med: u32,
+    max_candidates: u32,
+) {
+    if world.is_null() {
+        return;
+    }
+    let world = &mut *world;
+    world.debris.config = DebrisPoolConfig {
+        max_foreground_6dof: max_fg,
+        max_medium_analytic: max_med,
+        max_candidates,
+    };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sim_update_top_solid(
+    world: *mut SimWorld,
+    origin_x: i32,
+    origin_z: i32,
+    size: u32,
+    y_values: *const f32,
+) {
+    if world.is_null() || y_values.is_null() || size == 0 {
+        return;
+    }
+    let world = &mut *world;
+    let len = (size as usize) * (size as usize);
+    let src = slice::from_raw_parts(y_values, len);
+    world.debris.top_solid.origin_x = origin_x;
+    world.debris.top_solid.origin_z = origin_z;
+    if world.debris.top_solid.size != size as usize {
+        world.debris.top_solid.size = size as usize;
+        world.debris.top_solid.y_values.resize(len, -64.0);
+    }
+    world.debris.top_solid.y_values.copy_from_slice(src);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sim_push_debris_candidates(
+    world: *mut SimWorld,
+    candidates: *const DebrisCandidateFfi,
+    count: u32,
+) {
+    if world.is_null() || candidates.is_null() || count == 0 {
+        return;
+    }
+    let world = &mut *world;
+    let slice_in = slice::from_raw_parts(candidates, count as usize);
+    world.debris.push_candidates(slice_in);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sim_step_debris(
+    world: *mut SimWorld,
+    dt: f32,
+    sea_level: f32,
+    anchors: *const DebrisAnchor,
+    anchor_count: u32,
+    out_detach_count: *mut u32,
+    out_reintegrate_count: *mut u32,
+) {
+    if world.is_null() {
+        return;
+    }
+    let world = &mut *world;
+    let anchor_slice = if anchors.is_null() || anchor_count == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(anchors, anchor_count as usize)
+    };
+    world.debris.step(
+        dt,
+        sea_level,
+        anchor_slice,
+        &world.weather,
+        &world.regional_water,
+        &mut world.rigid_body_set,
+        &mut world.collider_set,
+        &mut world.island_manager,
+        &mut world.impulse_joint_set,
+        &mut world.multibody_joint_set,
+    );
+    if !out_detach_count.is_null() {
+        *out_detach_count = world.debris.pending_detaches.len() as u32;
+    }
+    if !out_reintegrate_count.is_null() {
+        *out_reintegrate_count = world.debris.pending_reintegrates.len() as u32;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sim_spawn_debris_body(
+    world: *mut SimWorld,
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    vel_x: f32,
+    vel_y: f32,
+    vel_z: f32,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    mass: f32,
+    kind: u8,
+    is_foreground: u8,
+) -> u64 {
+    if world.is_null() {
+        return 0;
+    }
+    let world = &mut *world;
+    world.debris.spawn_body(
+        &mut world.rigid_body_set,
+        &mut world.collider_set,
+        &mut world.island_manager,
+        &mut world.impulse_joint_set,
+        &mut world.multibody_joint_set,
+        Vec3::new(pos_x, pos_y, pos_z),
+        Vec3::new(vel_x, vel_y, vel_z),
+        Vec3::new(hx, hy, hz),
+        mass,
+        kind,
+        is_foreground != 0,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sim_read_debris_detach_events(
+    world: *mut SimWorld,
+    out: *mut DetachEventFfi,
+    max_count: u32,
+) -> u32 {
+    if world.is_null() || out.is_null() || max_count == 0 {
+        return 0;
+    }
+    let world = &mut *world;
+    let n = world.debris.pending_detaches.len().min(max_count as usize);
+    std::ptr::copy_nonoverlapping(world.debris.pending_detaches.as_ptr(), out, n);
+    n as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sim_read_debris_reintegrate_events(
+    world: *mut SimWorld,
+    out: *mut ReintegrateEventFfi,
+    max_count: u32,
+) -> u32 {
+    if world.is_null() || out.is_null() || max_count == 0 {
+        return 0;
+    }
+    let world = &mut *world;
+    let n = world.debris.pending_reintegrates.len().min(max_count as usize);
+    std::ptr::copy_nonoverlapping(world.debris.pending_reintegrates.as_ptr(), out, n);
+    n as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sim_read_debris_poses(
+    world: *mut SimWorld,
+    out: *mut DebrisPoseOutFfi,
+    max_count: u32,
+) -> u32 {
+    if world.is_null() || out.is_null() || max_count == 0 {
+        return 0;
+    }
+    let world = &mut *world;
+    let out_slice = slice::from_raw_parts_mut(out, max_count as usize);
+    world.debris.read_poses(out_slice) as u32
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn sim_destroy(world: *mut SimWorld) {
     if !world.is_null() {

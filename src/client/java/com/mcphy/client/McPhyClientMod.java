@@ -1,5 +1,6 @@
 package com.mcphy.client;
 
+import com.mcphy.client.render.DebrisRenderer;
 import com.mcphy.client.render.MooringLineRenderer;
 import com.mcphy.client.render.PhysicsVesselRenderer;
 import com.mcphy.client.render.RegionalWaveRenderer;
@@ -42,6 +43,7 @@ public class McPhyClientMod implements ClientModInitializer {
 		StormCloudRenderer.initialize();
 		StormRainRenderer.initialize();
 		MooringLineRenderer.initialize();
+		DebrisRenderer.initialize();
 		WaveHeightBridge.setClientSampler(RegionalWaveRenderer::sampleWaveHeight);
 		HudElementRegistry.attachElementAfter(
 			VanillaHudElements.HOTBAR,
@@ -73,8 +75,13 @@ public class McPhyClientMod implements ClientModInitializer {
 			context.client().execute(() -> MooringLineRenderer.update(payload));
 		});
 
+		ClientPlayNetworking.registerGlobalReceiver(ModPayloads.DebrisSyncPayload.TYPE, (payload, context) -> {
+			context.client().execute(() -> DebrisRenderer.update(payload));
+		});
+
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
 			RegionalWaveRenderer.reset();
+			DebrisRenderer.reset();
 			DeckCollisionHandler.onClientDisconnect();
 		});
 

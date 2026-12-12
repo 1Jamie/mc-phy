@@ -18,6 +18,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.data.AtlasIds;
 import net.minecraft.resources.Identifier;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
@@ -66,6 +67,7 @@ public final class RegionalWaveRenderer {
 	private static int cachedMacroColorOriginZ = Integer.MIN_VALUE;
 	private static long lastMacroColorSampleNanos = 0L;
 	private static final Set<Long> CLAIMED_CHUNKS = ConcurrentHashMap.newKeySet();
+	private static final java.util.Map<Long, Integer> CLAIMED_CHUNK_COUNTS = new java.util.HashMap<>();
 
 	// Reusable per-frame scratch buffers (eliminates ~400 KB/frame GC pressure)
 	private static float[] scratchMCornerY = new float[0];
@@ -102,6 +104,17 @@ public final class RegionalWaveRenderer {
 	private static final int FINE_TILE_SIZE = 8;
 	private static boolean[] fineTileVis = new boolean[0];
 	private static boolean[] fineTileHaloVis = new boolean[0];
+	private static int[] scratchSeamDist = new int[0];
+	private static float[] scratchSeamRestY = new float[0];
+	private static ModPayloads.RegionalWavePayload cachedSeamPayload = null;
+	private static final BlockPos.MutableBlockPos SEAM_CURSOR = new BlockPos.MutableBlockPos();
+	private static float[] cellWakeStartTick = new float[0];
+	private static float[] scratchWakeStartTick = new float[0];
+	private static int wakeGridOriginX = Integer.MIN_VALUE;
+	private static int wakeGridOriginZ = Integer.MIN_VALUE;
+	private static int wakeGridSizeX = 0;
+	private static int wakeGridSizeZ = 0;
+	private static float renderTickClock = 0.0f;
 
 	private RegionalWaveRenderer() {
 	}
@@ -133,7 +146,16 @@ public final class RegionalWaveRenderer {
 		cachedMacroColorOriginZ = Integer.MIN_VALUE;
 		lastMacroColorSampleNanos = 0L;
 		CLAIMED_CHUNKS.clear();
+		CLAIMED_CHUNK_COUNTS.clear();
 		cachedMidMacroSnapB = null;
+		cachedSeamPayload = null;
+		cellWakeStartTick = new float[0];
+		scratchWakeStartTick = new float[0];
+		wakeGridOriginX = Integer.MIN_VALUE;
+		wakeGridOriginZ = Integer.MIN_VALUE;
+		wakeGridSizeX = 0;
+		wakeGridSizeZ = 0;
+		renderTickClock = 0.0f;
 	}
 
 	public static void update(ModPayloads.RegionalWavePayload payload) {
@@ -165,40 +187,59 @@ public final class RegionalWaveRenderer {
 		int pChunkZ = ((int) Math.floor(mc.player.getZ())) >> 4;
 		int secY = ((int) Math.floor(payload.seaLevel())) >> 4;
 
-		Set<Long> hasClaimedCols = new HashSet<>();
+		java.util.Map<Long, Integer> claimedColCounts = new java.util.HashMap<>();
 		int sx = payload.sizeX();
 		int sz = payload.sizeZ();
 
-		for (int x = 0; x < sx; x++) {
-			int wx = payload.originX() + x;
-			for (int z = 0; z < sz; z++) {
-				if (payload.isClaimed(x * sz + z)) {
-					int cx = wx >> 4;
-					int cz = (payload.originZ() + z) >> 4;
-					hasClaimedCols.add((((long) cx) << 32) | (cz & 0xFFFFFFFFL));
+		int minFCx = payload.originX() >> 4;
+		int maxFCx = (payload.originX() + sx - 1) >> 4;
+		int minFCz = payload.originZ() >> 4;
+		int maxFCz = (payload.originZ() + sz - 1) >> 4;
+		for (int cx = minFCx; cx <= maxFCx; cx++) {
+			int x0 = Math.max(0, (cx << 4) - payload.originX());
+			int x1 = Math.min(sx, ((cx + 1) << 4) - payload.originX());
+			for (int cz = minFCz; cz <= maxFCz; cz++) {
+				int z0 = Math.max(0, (cz << 4) - payload.originZ());
+				int z1 = Math.min(sz, ((cz + 1) << 4) - payload.originZ());
+				int cnt = 0;
+				for (int x = x0; x < x1; x++) {
+					int row = x * sz;
+					for (int z = z0; z < z1; z++) {
+						if (payload.isClaimed(row + z)) {
+							cnt++;
+						}
+					}
+				}
+				if (cnt > 0) {
+					claimedColCounts.put((((long) cx) << 32) | (cz & 0xFFFFFFFFL), cnt);
 				}
 			}
 		}
-		// Also promote mid-LOD (256x256) and macro (16x16) ocean chunks so vanilla water does not double-layer
+		// Also promote mid-LOD (384x384) and macro (1024x1024) ocean chunks so vanilla water does not double-layer
 		int cs = payload.coarseSize();
+		int cStepUpdate = (cs > 0 && cs <= 48) ? 8 : 4;
 		for (int x = 0; x < cs; x++) {
-			int wx = payload.coarseOriginX() + x * 4;
+			int wx = payload.coarseOriginX() + x * cStepUpdate;
+			int cx = wx >> 4;
 			for (int z = 0; z < cs; z++) {
 				if (payload.isCoarseWet(x * cs + z)) {
-					int cx = wx >> 4;
-					int cz = (payload.coarseOriginZ() + z * 4) >> 4;
-					hasClaimedCols.add((((long) cx) << 32) | (cz & 0xFFFFFFFFL));
+					int cz = (payload.coarseOriginZ() + z * cStepUpdate) >> 4;
+					long ck = (((long) cx) << 32) | (cz & 0xFFFFFFFFL);
+					Integer cur = claimedColCounts.get(ck);
+					claimedColCounts.put(ck, cur == null ? 1 : cur + 1);
 				}
 			}
 		}
 		int ms = payload.macroSize();
 		for (int x = 0; x < ms; x++) {
 			int wx = payload.macroOriginX() + x * 16;
+			int cx = wx >> 4;
 			for (int z = 0; z < ms; z++) {
 				if (payload.isMacroWet(x * ms + z)) {
-					int cx = wx >> 4;
 					int cz = (payload.macroOriginZ() + z * 16) >> 4;
-					hasClaimedCols.add((((long) cx) << 32) | (cz & 0xFFFFFFFFL));
+					long ck = (((long) cx) << 32) | (cz & 0xFFFFFFFFL);
+					Integer cur = claimedColCounts.get(ck);
+					claimedColCounts.put(ck, cur == null ? 1 : cur + 1);
 				}
 			}
 		}
@@ -214,8 +255,9 @@ public final class RegionalWaveRenderer {
 			int cz = (int) key;
 			int dx = cx - pChunkX;
 			int dz = cz - pChunkZ;
-			if (!hasClaimedCols.contains(key) || (dx * dx + dz * dz) > demoteDistSq) {
+			if (!claimedColCounts.containsKey(key) || (dx * dx + dz * dz) > demoteDistSq) {
 				it.remove();
+				CLAIMED_CHUNK_COUNTS.remove(key);
 				mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
 			}
 		}
@@ -232,18 +274,26 @@ public final class RegionalWaveRenderer {
 		int prevMinFineCz = prev != null ? (prev.originZ() >> 4) : Integer.MAX_VALUE;
 		int prevMaxFineCz = prev != null ? ((prev.originZ() + prev.sizeZ() - 1) >> 4) : Integer.MIN_VALUE;
 
-		for (long key : hasClaimedCols) {
+		for (java.util.Map.Entry<Long, Integer> entry : claimedColCounts.entrySet()) {
+			long key = entry.getKey();
+			int newCount = entry.getValue();
 			int cx = (int) (key >> 32);
 			int cz = (int) key;
+			if (!mc.level.hasChunk(cx, cz)) {
+				continue;
+			}
 			if (CLAIMED_CHUNKS.contains(key)) {
-				// Only re-mesh chunks that just crossed the Fine <-> Mid boundary so walking
-				// doesn't trigger a 49-chunk rebuild flicker.
+				Integer prevCount = CLAIMED_CHUNK_COUNTS.get(key);
+				boolean countChanged = prevCount == null || prevCount.intValue() != newCount;
+				boolean crossedFineMid = false;
 				if (fineOriginMoved) {
 					boolean inNow = cx >= minFineCx && cx <= maxFineCx && cz >= minFineCz && cz <= maxFineCz;
 					boolean inPrev = cx >= prevMinFineCx && cx <= prevMaxFineCx && cz >= prevMinFineCz && cz <= prevMaxFineCz;
-					if (inNow != inPrev) {
-						mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
-					}
+					crossedFineMid = (inNow != inPrev);
+				}
+				if (countChanged || crossedFineMid) {
+					CLAIMED_CHUNK_COUNTS.put(key, newCount);
+					mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
 				}
 				continue;
 			}
@@ -251,6 +301,7 @@ public final class RegionalWaveRenderer {
 			int dz = cz - pChunkZ;
 			if (dx * dx + dz * dz <= promoteDistSq) {
 				CLAIMED_CHUNKS.add(key);
+				CLAIMED_CHUNK_COUNTS.put(key, newCount);
 				mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
 			}
 		}
@@ -274,9 +325,10 @@ public final class RegionalWaveRenderer {
 		if (gx >= 0 && gz >= 0 && gx < data.sizeX() && gz < data.sizeZ()) {
 			return data.isClaimed(gx * data.sizeZ() + gz);
 		}
-		int cx = Math.floorDiv(wx - data.coarseOriginX(), 4);
-		int cz = Math.floorDiv(wz - data.coarseOriginZ(), 4);
 		int cs = data.coarseSize();
+		int cStepCol = (cs > 0 && cs <= 48) ? 8 : 4;
+		int cx = Math.floorDiv(wx - data.coarseOriginX(), cStepCol);
+		int cz = Math.floorDiv(wz - data.coarseOriginZ(), cStepCol);
 		if (cx >= 0 && cz >= 0 && cx < cs && cz < cs) {
 			return data.isCoarseWet(cx * cs + cz);
 		}
@@ -304,9 +356,10 @@ public final class RegionalWaveRenderer {
 			int idx = gx * data.sizeZ() + gz;
 			return data.isWet(idx) ? data.heights()[idx] : fallback;
 		}
-		int cx = Math.floorDiv((int) Math.floor(worldX) - data.coarseOriginX(), 4);
-		int cz = Math.floorDiv((int) Math.floor(worldZ) - data.coarseOriginZ(), 4);
 		int cs = data.coarseSize();
+		int cStepSamp = (cs > 0 && cs <= 48) ? 8 : 4;
+		int cx = Math.floorDiv((int) Math.floor(worldX) - data.coarseOriginX(), cStepSamp);
+		int cz = Math.floorDiv((int) Math.floor(worldZ) - data.coarseOriginZ(), cStepSamp);
 		if (cx >= 0 && cz >= 0 && cx < cs && cz < cs) {
 			int cidx = cx * cs + cz;
 			return data.isCoarseWet(cidx) ? data.coarseHeights()[cidx] : fallback;
@@ -635,6 +688,7 @@ public final class RegionalWaveRenderer {
 		float frameDt = (float) (frameDtNanos / 1_000_000_000.0);
 		lastRenderNanos = nowNanos;
 		frameTimeSec = (frameTimeSec + frameDt) % 4096.0f;
+		renderTickClock += frameDt * 20.0f;
 		frameWindSpeed = WeatherClientState.hasData() ? WeatherClientState.getWindSpeedHoriz() : 4.5f;
 
 		WaveSnapshot snap0 = null;
@@ -719,7 +773,7 @@ public final class RegionalWaveRenderer {
 		boolean hasMacro = ms > 2 && mh.length >= ms * ms;
 		int cs = data.coarseSize();
 		float[] ch = data.coarseHeights();
-		int cStep = 4;
+		int cStep = (cs > 0 && cs <= 48) ? 8 : 4;
 		boolean hasCoarse = cs > 2 && ch.length >= cs * cs;
 		boolean needMidMacroPrep = (snapB != cachedMidMacroSnapB)
 			|| (hasMacro && scratchMCornerY.length < (ms + 1) * (ms + 1))
@@ -880,7 +934,7 @@ public final class RegionalWaveRenderer {
 						if (interpCoarseWet[i01]) { sum += interpCoarseY[i01]; wetCount++; }
 						if (interpCoarseWet[i10]) { sum += interpCoarseY[i10]; wetCount++; }
 						if (interpCoarseWet[i11]) { sum += interpCoarseY[i11]; wetCount++; }
-						cCornerY[vIdx] = wetCount > 0 ? (sum / wetCount) + 0.004f : sea + 0.004f;
+						cCornerY[vIdx] = wetCount == 4 ? (sum * 0.25f) + 0.004f : sea + 0.004f;
 						cAnyWet[vIdx] = wetCount > 0;
 					}
 				}
@@ -937,6 +991,7 @@ public final class RegionalWaveRenderer {
 		// Precompute 8x8 tile visibility + 1-tile halo so fInterp, stokes, and Fine skip off-screen tiles
 		float rightX = -lookZ;
 		float rightZ = lookX;
+		float heightMargin = Math.max(0.0f, camY - sea) * 0.75f;
 		int tilesX = (sx + FINE_TILE_SIZE - 1) / FINE_TILE_SIZE;
 		int tilesZ = (sz + FINE_TILE_SIZE - 1) / FINE_TILE_SIZE;
 		int totalTiles = tilesX * tilesZ;
@@ -953,10 +1008,10 @@ public final class RegionalWaveRenderer {
 				int z1 = Math.min(sz, z0 + FINE_TILE_SIZE);
 				float relZ = (data.originZ() + (z0 + z1) * 0.5f) - camZ;
 				float fwdDot = relX * lookX + relZ * lookZ;
-				boolean vis = fwdDot >= -10.0f;
+				boolean vis = fwdDot >= -(10.0f + heightMargin);
 				if (vis && fwdDot > 10.0f) {
 					float sideDot = Math.abs(relX * rightX + relZ * rightZ);
-					if (sideDot > fwdDot * 1.35f + 10.0f) {
+					if (sideDot > fwdDot * 1.35f + 10.0f + heightMargin) {
 						vis = false;
 					}
 				}
@@ -1284,6 +1339,196 @@ public final class RegionalWaveRenderer {
 			}
 		}
 
+		// Feather active sim cells bordering unsimmed water (role == 0 with water) over 5 blocks
+		// toward vanilla source height (block_y + 8/9) so awake/asleep seams disappear.
+		// Cached per snapshot (20 Hz) with zero per-frame allocations.
+		if (scratchSeamDist.length < fineCells) {
+			scratchSeamDist = new int[fineCells];
+			scratchSeamRestY = new float[fineCells];
+		}
+		int[] seamDist = scratchSeamDist;
+		float[] seamRestY = scratchSeamRestY;
+		int seaBlockY = (int) Math.floor(sea);
+		float defaultRestY = seaBlockY + 8.0f / 9.0f;
+		if (cachedSeamPayload != data) {
+			cachedSeamPayload = data;
+			java.util.Arrays.fill(seamDist, 0, fineCells, 0);
+			BlockPos.MutableBlockPos seamCursor = SEAM_CURSOR;
+			int oxBase = data.originX();
+			int ozBase = data.originZ();
+			for (int x = 0; x < sx; x++) {
+				int row = x * sz;
+				for (int z = 0; z < sz; z++) {
+					int idx = row + z;
+					if (!data.isClaimed(idx)) {
+						continue;
+					}
+					boolean bordersUnsimmedWater =
+						(x > 0 && !data.isClaimed((x - 1) * sz + z) && mc.level.getFluidState(seamCursor.set(oxBase + x - 1, seaBlockY, ozBase + z)).is(FluidTags.WATER))
+						|| (x + 1 < sx && !data.isClaimed((x + 1) * sz + z) && mc.level.getFluidState(seamCursor.set(oxBase + x + 1, seaBlockY, ozBase + z)).is(FluidTags.WATER))
+						|| (z > 0 && !data.isClaimed(row + z - 1) && mc.level.getFluidState(seamCursor.set(oxBase + x, seaBlockY, ozBase + z - 1)).is(FluidTags.WATER))
+						|| (z + 1 < sz && !data.isClaimed(row + z + 1) && mc.level.getFluidState(seamCursor.set(oxBase + x, seaBlockY, ozBase + z + 1)).is(FluidTags.WATER));
+					if (bordersUnsimmedWater) {
+						seamDist[idx] = 1;
+						seamRestY[idx] = defaultRestY;
+					}
+				}
+			}
+			for (int stepDist = 1; stepDist < 5; stepDist++) {
+				int nextDist = stepDist + 1;
+				for (int x = 0; x < sx; x++) {
+					int row = x * sz;
+					for (int z = 0; z < sz; z++) {
+						int idx = row + z;
+						if (seamDist[idx] != 0 || !data.isClaimed(idx)) {
+							continue;
+						}
+						float rest = defaultRestY;
+						boolean adj = false;
+						if (x > 0 && seamDist[(x - 1) * sz + z] == stepDist) { adj = true; rest = seamRestY[(x - 1) * sz + z]; }
+						else if (x + 1 < sx && seamDist[(x + 1) * sz + z] == stepDist) { adj = true; rest = seamRestY[(x + 1) * sz + z]; }
+						else if (z > 0 && seamDist[row + z - 1] == stepDist) { adj = true; rest = seamRestY[row + z - 1]; }
+						else if (z + 1 < sz && seamDist[row + z + 1] == stepDist) { adj = true; rest = seamRestY[row + z + 1]; }
+						if (adj) {
+							seamDist[idx] = nextDist;
+							seamRestY[idx] = rest;
+						}
+					}
+				}
+			}
+		}
+		for (int tx = 0; tx < tilesX; tx++) {
+			int vxStart = tx * FINE_TILE_SIZE;
+			int vxEnd = (tx == tilesX - 1) ? sx : (vxStart + FINE_TILE_SIZE - 1);
+			for (int tz = 0; tz < tilesZ; tz++) {
+				if (!fineTileVis[tx * tilesZ + tz]) {
+					continue;
+				}
+				int vzStart = tz * FINE_TILE_SIZE;
+				int vzEnd = (tz == tilesZ - 1) ? sz : (vzStart + FINE_TILE_SIZE - 1);
+				for (int vx = vxStart; vx <= vxEnd; vx++) {
+					int cx0 = Math.max(0, vx - 1);
+					int cx1 = Math.min(sx - 1, vx);
+					int vRow = vx * (sz + 1);
+					for (int vz = vzStart; vz <= vzEnd; vz++) {
+						int vIdx = vRow + vz;
+						if (!cornerWet[vIdx]) {
+							continue;
+						}
+						int cz0 = Math.max(0, vz - 1);
+						int cz1 = Math.min(sz - 1, vz);
+						int minD = 99;
+						float restY = defaultRestY;
+						int[] cIdx = {cx0 * sz + cz0, cx0 * sz + cz1, cx1 * sz + cz0, cx1 * sz + cz1};
+						for (int ci : cIdx) {
+							int d = seamDist[ci];
+							if (d > 0 && d < minD) {
+								minD = d;
+								restY = seamRestY[ci];
+							}
+						}
+						if (minD <= 5) {
+							float feather = smoothstep(0.0f, 5.0f, minD - 0.5f);
+							cornerY[vIdx] = restY + (cornerY[vIdx] - restY) * feather;
+							cornerCurv[vIdx] *= feather;
+							cornerWakeFoam[vIdx] *= feather;
+						}
+					}
+				}
+			}
+		}
+
+		// Visual OG-surface-to-sim lerp over 12.0 ticks for newly woken cells (zero per-frame allocation)
+		if (cellWakeStartTick.length < fineCells) {
+			cellWakeStartTick = new float[fineCells];
+			scratchWakeStartTick = new float[fineCells];
+			java.util.Arrays.fill(cellWakeStartTick, 0, fineCells, -1.0f);
+		}
+		if (wakeGridOriginX != data.originX() || wakeGridOriginZ != data.originZ()
+			|| wakeGridSizeX != sx || wakeGridSizeZ != sz) {
+			if (wakeGridOriginX == Integer.MIN_VALUE || wakeGridSizeX != sx || wakeGridSizeZ != sz
+				|| Math.abs(data.originX() - wakeGridOriginX) >= sx || Math.abs(data.originZ() - wakeGridOriginZ) >= sz) {
+				float initTick = (wakeGridOriginX == Integer.MIN_VALUE) ? (renderTickClock - 12.0f) : renderTickClock;
+				for (int i = 0; i < fineCells; i++) {
+					cellWakeStartTick[i] = data.isClaimed(i) ? initTick : -1.0f;
+				}
+			} else {
+				int dx = data.originX() - wakeGridOriginX;
+				int dz = data.originZ() - wakeGridOriginZ;
+				for (int nx = 0; nx < sx; nx++) {
+					int ox = nx + dx;
+					int nRow = nx * sz;
+					for (int nz = 0; nz < sz; nz++) {
+						int oz = nz + dz;
+						int nIdx = nRow + nz;
+						if (ox >= 0 && ox < sx && oz >= 0 && oz < sz) {
+							float prevT = cellWakeStartTick[ox * sz + oz];
+							scratchWakeStartTick[nIdx] = data.isClaimed(nIdx) ? (prevT >= 0.0f ? prevT : renderTickClock) : -1.0f;
+						} else {
+							// Scrolled-in cells already inherit Tier 2 waves if active, else ramp from OG
+							scratchWakeStartTick[nIdx] = data.isClaimed(nIdx) ? (renderTickClock - 12.0f) : -1.0f;
+						}
+					}
+				}
+				System.arraycopy(scratchWakeStartTick, 0, cellWakeStartTick, 0, fineCells);
+			}
+			wakeGridOriginX = data.originX();
+			wakeGridOriginZ = data.originZ();
+			wakeGridSizeX = sx;
+			wakeGridSizeZ = sz;
+		} else {
+			for (int i = 0; i < fineCells; i++) {
+				if (!data.isClaimed(i)) {
+					cellWakeStartTick[i] = -1.0f;
+				} else if (cellWakeStartTick[i] < 0.0f) {
+					cellWakeStartTick[i] = renderTickClock;
+				}
+			}
+		}
+		for (int tx = 0; tx < tilesX; tx++) {
+			int vxStart = tx * FINE_TILE_SIZE;
+			int vxEnd = (tx == tilesX - 1) ? sx : (vxStart + FINE_TILE_SIZE - 1);
+			for (int tz = 0; tz < tilesZ; tz++) {
+				if (!fineTileVis[tx * tilesZ + tz]) {
+					continue;
+				}
+				int vzStart = tz * FINE_TILE_SIZE;
+				int vzEnd = (tz == tilesZ - 1) ? sz : (vzStart + FINE_TILE_SIZE - 1);
+				for (int vx = vxStart; vx <= vxEnd; vx++) {
+					int cx0 = Math.max(0, vx - 1);
+					int cx1 = Math.min(sx - 1, vx);
+					int vRow = vx * (sz + 1);
+					for (int vz = vzStart; vz <= vzEnd; vz++) {
+						int vIdx = vRow + vz;
+						if (!cornerWet[vIdx]) {
+							continue;
+						}
+						int cz0 = Math.max(0, vz - 1);
+						int cz1 = Math.min(sz - 1, vz);
+						float st = Math.max(
+							Math.max(cellWakeStartTick[cx0 * sz + cz0], cellWakeStartTick[cx0 * sz + cz1]),
+							Math.max(cellWakeStartTick[cx1 * sz + cz0], cellWakeStartTick[cx1 * sz + cz1])
+						);
+						if (st < 0.0f) {
+							continue;
+						}
+						float t = Math.max(0.0f, Math.min(1.0f, (renderTickClock - st) / 12.0f));
+						if (t < 1.0f) {
+							float w = t * t * (3.0f - 2.0f * t);
+							cornerY[vIdx] = defaultRestY + (cornerY[vIdx] - defaultRestY) * w;
+							float nx = vtxNx[vIdx] * w;
+							float ny = 1.0f + (vtxNy[vIdx] - 1.0f) * w;
+							float nz = vtxNz[vIdx] * w;
+							float invL = 1.0f / (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+							vtxNx[vIdx] = nx * invL;
+							vtxNy[vIdx] = ny * invL;
+							vtxNz[vIdx] = nz * invL;
+						}
+					}
+				}
+			}
+		}
+
 		// Update persistent beach swash foam (~2.0s fade) & vessel wake trail (~2.4s fade),
 		// using smooth temporal attack/decay + 5-tap spatial feathering so foam never ticks.
 		int totalVerts = (sx + 1) * (sz + 1);
@@ -1498,7 +1743,11 @@ public final class RegionalWaveRenderer {
 					if (wx >= fineMinX && wx < fineMaxX && wz >= fineMinZ && wz < fineMaxZ) {
 						continue;
 					}
-					if ((wx + 2.0f - camX) * lookX + (wz + 2.0f - camZ) * lookZ < -12.0f) {
+					float cRelX = wx + cStep * 0.5f - camX;
+					float cRelZ = wz + cStep * 0.5f - camZ;
+					float cFwd = cRelX * lookX + cRelZ * lookZ;
+					if (cFwd < -(12.0f + heightMargin)
+						|| (cFwd > 16.0f && Math.abs(cRelX * rightX + cRelZ * rightZ) > cFwd * 1.35f + 16.0f + heightMargin)) {
 						continue;
 					}
 					int i00 = x * (cs + 1) + z;
@@ -1506,17 +1755,14 @@ public final class RegionalWaveRenderer {
 					int i11 = (x + 1) * (cs + 1) + (z + 1);
 					int i10 = (x + 1) * (cs + 1) + z;
 
-					int midRgb = sampleBilerpColor(coarseColor, csx, csz, (wx + 2.0f - data.originX()) / step, (wz + 2.0f - data.originZ()) / step);
+					int midRgb = sampleBilerpColor(coarseColor, csx, csz, (wx + cStep * 0.5f - data.originX()) / step, (wz + cStep * 0.5f - data.originZ()) / step);
 					int mr = (midRgb >> 16) & 0xFF;
 					int mg = (midRgb >> 8) & 0xFF;
 					int mb = midRgb & 0xFF;
-					int lx = Math.max(0, Math.min(csx - 1, Math.round((wx + 2.0f - data.originX()) / step)));
-					int lz = Math.max(0, Math.min(csz - 1, Math.round((wz + 2.0f - data.originZ()) / step)));
+					int lx = Math.max(0, Math.min(csx - 1, Math.round((wx + cStep * 0.5f - data.originX()) / step)));
+					int lz = Math.max(0, Math.min(csz - 1, Math.round((wz + cStep * 0.5f - data.originZ()) / step)));
 					int midLight = coarseLight[lx * csz + lz];
-					emitWaveVertexPrecomp(vc, mat, pose, wx, cCornerY[i00], wz, u0, v0, mr, mg, mb, 255, midLight, i00, 0.0f);
-					emitWaveVertexPrecomp(vc, mat, pose, wx, cCornerY[i01], wz + cStep, u0, v1, mr, mg, mb, 255, midLight, i01, 0.0f);
-					emitWaveVertexPrecomp(vc, mat, pose, wx + cStep, cCornerY[i11], wz + cStep, u1, v1, mr, mg, mb, 255, midLight, i11, 0.0f);
-					emitWaveVertexPrecomp(vc, mat, pose, wx + cStep, cCornerY[i10], wz, u1, v0, mr, mg, mb, 255, midLight, i10, 0.0f);
+					emitTiledCoarseQuad(vc, mat, pose, wx, wz, cStep, cCornerY[i00], cCornerY[i01], cCornerY[i11], cCornerY[i10], i00, i01, i11, i10, u0, u1, v0, v1, mr, mg, mb, midLight);
 				}
 			}
 		}
@@ -1567,7 +1813,10 @@ public final class RegionalWaveRenderer {
 					}
 					float dx = (wx + 8.0f) - camX;
 					float dz = (wz + 8.0f) - camZ;
-					if (dx * dx + dz * dz > maxDistSq || dx * lookX + dz * lookZ < -24.0f) {
+					float mFwd = dx * lookX + dz * lookZ;
+					if (dx * dx + dz * dz > maxDistSq
+						|| mFwd < -(24.0f + heightMargin)
+						|| (mFwd > 24.0f && Math.abs(dx * rightX + dz * rightZ) > mFwd * 1.35f + 24.0f + heightMargin)) {
 						continue;
 					}
 					int i00 = x * (ms + 1) + z;
@@ -1587,10 +1836,7 @@ public final class RegionalWaveRenderer {
 					int mg = (macroRgb >> 8) & 0xFF;
 					int mb = macroRgb & 0xFF;
 
-					emitWaveVertexPrecomp(vc, mat, pose, wx, mCornerY[i00], wz, u0, v0, mr, mg, mb, 255, centerLight, i00, 0.0f);
-					emitWaveVertexPrecomp(vc, mat, pose, wx, mCornerY[i01], wz + mStep, u0, v1, mr, mg, mb, 255, centerLight, i01, 0.0f);
-					emitWaveVertexPrecomp(vc, mat, pose, wx + mStep, mCornerY[i11], wz + mStep, u1, v1, mr, mg, mb, 255, centerLight, i11, 0.0f);
-					emitWaveVertexPrecomp(vc, mat, pose, wx + mStep, mCornerY[i10], wz, u1, v0, mr, mg, mb, 255, centerLight, i10, 0.0f);
+					emitTiledCoarseQuad(vc, mat, pose, wx, wz, mStep, mCornerY[i00], mCornerY[i01], mCornerY[i11], mCornerY[i10], i00, i01, i11, i10, u0, u1, v0, v1, mr, mg, mb, centerLight);
 				}
 			}
 		}
@@ -2173,6 +2419,111 @@ public final class RegionalWaveRenderer {
 			.setOverlay(OverlayTexture.NO_OVERLAY)
 			.setLight(light)
 			.setNormal(pose, vtxNx[vIdx], vtxNy[vIdx], vtxNz[vIdx]);
+	}
+
+	private static void emitTiledCoarseQuad(
+		VertexConsumer vc,
+		Matrix4f mat,
+		PoseStack.Pose pose,
+		int wx,
+		int wz,
+		int step,
+		float y00,
+		float y01,
+		float y11,
+		float y10,
+		int i00,
+		int i01,
+		int i11,
+		int i10,
+		float u0,
+		float u1,
+		float v0,
+		float v1,
+		int baseR,
+		int baseG,
+		int baseB,
+		int light
+	) {
+		float invStep = 1.0f / step;
+		float sh00 = vtxShade[i00], sh01 = vtxShade[i01], sh11 = vtxShade[i11], sh10 = vtxShade[i10];
+		float f00 = Math.min(0.88f, vtxWhitecap[i00]), f01 = Math.min(0.88f, vtxWhitecap[i01]);
+		float f11 = Math.min(0.88f, vtxWhitecap[i11]), f10 = Math.min(0.88f, vtxWhitecap[i10]);
+		float nx00 = vtxNx[i00], nx01 = vtxNx[i01], nx11 = vtxNx[i11], nx10 = vtxNx[i10];
+		float ny00 = vtxNy[i00], ny01 = vtxNy[i01], ny11 = vtxNy[i11], ny10 = vtxNy[i10];
+		float nz00 = vtxNz[i00], nz01 = vtxNz[i01], nz11 = vtxNz[i11], nz10 = vtxNz[i10];
+
+		for (int dx = 0; dx < step; dx++) {
+			float tx0 = dx * invStep;
+			float tx1 = (dx + 1) * invStep;
+			float bx0 = wx + dx;
+			float bx1 = bx0 + 1.0f;
+			// Hoist X-interpolation for rows dx (A) and dx+1 (B)
+			float yA0 = y00 + (y10 - y00) * tx0, yA1 = y01 + (y11 - y01) * tx0;
+			float yB0 = y00 + (y10 - y00) * tx1, yB1 = y01 + (y11 - y01) * tx1;
+			float shA0 = sh00 + (sh10 - sh00) * tx0, shA1 = sh01 + (sh11 - sh01) * tx0;
+			float shB0 = sh00 + (sh10 - sh00) * tx1, shB1 = sh01 + (sh11 - sh01) * tx1;
+			float fA0 = f00 + (f10 - f00) * tx0, fA1 = f01 + (f11 - f01) * tx0;
+			float fB0 = f00 + (f10 - f00) * tx1, fB1 = f01 + (f11 - f01) * tx1;
+			float nxA0 = nx00 + (nx10 - nx00) * tx0, nxA1 = nx01 + (nx11 - nx01) * tx0;
+			float nxB0 = nx00 + (nx10 - nx00) * tx1, nxB1 = nx01 + (nx11 - nx01) * tx1;
+			float nyA0 = ny00 + (ny10 - ny00) * tx0, nyA1 = ny01 + (ny11 - ny01) * tx0;
+			float nyB0 = ny00 + (ny10 - ny00) * tx1, nyB1 = ny01 + (ny11 - ny01) * tx1;
+			float nzA0 = nz00 + (nz10 - nz00) * tx0, nzA1 = nz01 + (nz11 - nz01) * tx0;
+			float nzB0 = nz00 + (nz10 - nz00) * tx1, nzB1 = nz01 + (nz11 - nz01) * tx1;
+
+			for (int dz = 0; dz < step; dz++) {
+				float tz0 = dz * invStep;
+				float tz1 = (dz + 1) * invStep;
+				float bz0 = wz + dz;
+				float bz1 = bz0 + 1.0f;
+				emitRowCoarseVtx(vc, mat, pose, bx0, bz0, u0, v0, baseR, baseG, baseB, light,
+					yA0 + (yA1 - yA0) * tz0, shA0 + (shA1 - shA0) * tz0, fA0 + (fA1 - fA0) * tz0,
+					nxA0 + (nxA1 - nxA0) * tz0, nyA0 + (nyA1 - nyA0) * tz0, nzA0 + (nzA1 - nzA0) * tz0);
+				emitRowCoarseVtx(vc, mat, pose, bx0, bz1, u0, v1, baseR, baseG, baseB, light,
+					yA0 + (yA1 - yA0) * tz1, shA0 + (shA1 - shA0) * tz1, fA0 + (fA1 - fA0) * tz1,
+					nxA0 + (nxA1 - nxA0) * tz1, nyA0 + (nyA1 - nyA0) * tz1, nzA0 + (nzA1 - nzA0) * tz1);
+				emitRowCoarseVtx(vc, mat, pose, bx1, bz1, u1, v1, baseR, baseG, baseB, light,
+					yB0 + (yB1 - yB0) * tz1, shB0 + (shB1 - shB0) * tz1, fB0 + (fB1 - fB0) * tz1,
+					nxB0 + (nxB1 - nxB0) * tz1, nyB0 + (nyB1 - nyB0) * tz1, nzB0 + (nzB1 - nzB0) * tz1);
+				emitRowCoarseVtx(vc, mat, pose, bx1, bz0, u1, v0, baseR, baseG, baseB, light,
+					yB0 + (yB1 - yB0) * tz0, shB0 + (shB1 - shB0) * tz0, fB0 + (fB1 - fB0) * tz0,
+					nxB0 + (nxB1 - nxB0) * tz0, nyB0 + (nyB1 - nyB0) * tz0, nzB0 + (nzB1 - nzB0) * tz0);
+			}
+		}
+	}
+
+	private static void emitRowCoarseVtx(
+		VertexConsumer vc,
+		Matrix4f mat,
+		PoseStack.Pose pose,
+		float wx,
+		float wz,
+		float u,
+		float v,
+		int baseR,
+		int baseG,
+		int baseB,
+		int light,
+		float wy,
+		float shade,
+		float foam,
+		float nx,
+		float ny,
+		float nz
+	) {
+		int sr = Math.min(255, (int) (baseR * shade));
+		int sg = Math.min(255, (int) (baseG * shade));
+		int sb = Math.min(255, (int) (baseB * shade));
+		int r = (int) (sr + (225 - sr) * foam);
+		int g = (int) (sg + (236 - sg) * foam);
+		int b = (int) (sb + (248 - sb) * foam);
+		vc.addVertex(mat, wx, wy, wz)
+			.setColor(r, g, b, 255)
+			.setUv(u, v)
+			.setOverlay(OverlayTexture.NO_OVERLAY)
+			.setLight(light)
+			.setNormal(pose, nx, ny, nz);
 	}
 
 	private static boolean isPointInDryPocket(

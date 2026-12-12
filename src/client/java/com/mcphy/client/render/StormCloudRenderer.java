@@ -111,7 +111,7 @@ public final class StormCloudRenderer {
 		}
 		for (int ci = 0; ci < cellCount; ci++) {
 			ModPayloads.StormCellInfo c = cells.get(ci);
-			if (c.kind() == 1) {
+			if (c.kind() == 1 || c.kind() == 4 || c.kind() == 5) {
 				float vLen = (float) Math.hypot(c.velX(), c.velZ());
 				float dirX = vLen > 1e-4f ? c.velX() / vLen : 1.0f;
 				float dirZ = vLen > 1e-4f ? c.velZ() / vLen : 0.0f;
@@ -144,42 +144,80 @@ public final class StormCloudRenderer {
 					float cx = c.centerX();
 					float cz = c.centerZ();
 					if (c.kind() == 0) {
-						// Doldrums: clears clouds for calm sunny skies
+						// HighPressure: clear subsidence dome
 						float dist = (float) Math.hypot(wx - cx, wz - cz);
-						float clear = 1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.1f, dist);
-						d *= (1.0f - clear * 0.88f);
-					} else if (c.kind() == 1) {
-						// SquallLine: dense oriented wall-cloud band + leading anvil shelf
-						float dirX = cellDirX[ci];
-						float dirZ = cellDirZ[ci];
-						float perpX = cellPerpX[ci];
-						float perpZ = cellPerpZ[ci];
-						float relX = wx - cx;
-						float relZ = wz - cz;
+						float clear = 1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.15f, dist);
+						d *= (1.0f - clear * 0.90f);
+					} else if (c.kind() == 3) {
+						// FairCumulus: drifting scattered fair-weather cumulus cells
+						float dist = (float) Math.hypot(wx - cx, wz - cz);
+						if (dist < c.radius()) {
+							float env = 1.0f - smoothstep(c.radius() * 0.40f, c.radius(), dist);
+							float puffs = Math.max(0.0f, n2 - 0.35f) * 1.45f;
+							d = Math.min(0.85f, d + env * puffs * 0.45f);
+						}
+					} else if (c.kind() == 4) {
+						// ColdFront: elongated linear convergence band + trailing stratiform deck
+						float dirX = cellDirX[ci], dirZ = cellDirZ[ci];
+						float perpX = cellPerpX[ci], perpZ = cellPerpZ[ci];
+						float relX = wx - cx, relZ = wz - cz;
 						float alongFront = relX * perpX + relZ * perpZ;
 						float acrossFront = relX * dirX + relZ * dirZ;
 						float clampedAlong = Math.max(-c.halfLength(), Math.min(c.halfLength(), alongFront));
 						float segDist = (float) Math.hypot(alongFront - clampedAlong, acrossFront);
-						float anvilAhead = (acrossFront > 0.0f && acrossFront < c.radius() * 1.6f)
-							? (1.0f - acrossFront / (c.radius() * 1.6f)) * (1.0f - smoothstep(c.halfLength() * 0.7f, c.halfLength() + c.radius(), Math.abs(alongFront))) * 0.55f
+						float band = (1.0f - smoothstep(c.radius() * 0.30f, c.radius() * 1.45f, segDist)) * Math.min(1.1f, c.intensity());
+						float frontD = Math.min(0.95f, band * (0.78f + 0.22f * n2));
+						if (frontD > d) d = frontD;
+						st = Math.max(st, Math.min(0.75f, band * 0.80f));
+					} else if (c.kind() == 5) {
+						// Supercell: compact rotating core + strongly sheared downstream anvil plume
+						float dirX = cellDirX[ci], dirZ = cellDirZ[ci];
+						float relX = wx - cx, relZ = wz - cz;
+						float dist = (float) Math.hypot(relX, relZ);
+						float alongShear = relX * dirX + relZ * dirZ;
+						float perpShear = Math.abs(-relX * dirZ + relZ * dirX);
+						float core = (1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.05f, dist)) * Math.min(1.25f, c.intensity());
+						float anvil = (alongShear > 0.0f && alongShear < c.radius() * 2.4f)
+							? (1.0f - smoothstep(c.radius() * 0.6f, c.radius() * 2.4f, alongShear))
+								* (1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.15f, perpShear)) * 0.72f
 							: 0.0f;
-						float wall = (1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.35f, segDist)) * Math.min(1.25f, c.intensity());
+						float scD = Math.min(1.0f, Math.max(core, anvil) * (0.85f + 0.15f * n2));
+						if (scD > d) d = scD;
+						st = Math.max(st, Math.min(1.0f, core * 1.15f));
+					} else if (c.kind() == 1) {
+						// SquallLine: bowing linear convective arc + leading shelf cloud
+						float dirX = cellDirX[ci], dirZ = cellDirZ[ci];
+						float perpX = cellPerpX[ci], perpZ = cellPerpZ[ci];
+						float relX = wx - cx, relZ = wz - cz;
+						float alongFront = relX * perpX + relZ * perpZ;
+						float acrossFront = relX * dirX + relZ * dirZ;
+						float normAlong = Math.min(1.0f, Math.abs(alongFront) / Math.max(1.0f, c.halfLength()));
+						float bowOffset = c.radius() * 0.38f * (1.0f - normAlong * normAlong);
+						float bowedAcross = acrossFront - bowOffset;
+						float clampedAlong = Math.max(-c.halfLength(), Math.min(c.halfLength(), alongFront));
+						float segDist = (float) Math.hypot(alongFront - clampedAlong, bowedAcross);
+						float anvilAhead = (bowedAcross > 0.0f && bowedAcross < c.radius() * 1.6f)
+							? (1.0f - bowedAcross / (c.radius() * 1.6f)) * (1.0f - smoothstep(c.halfLength() * 0.7f, c.halfLength() + c.radius(), Math.abs(alongFront))) * 0.58f
+							: 0.0f;
+						float wall = (1.0f - smoothstep(c.radius() * 0.32f, c.radius() * 1.32f, segDist)) * Math.min(1.25f, c.intensity());
 						float squallD = Math.min(1.0f, Math.max(wall, anvilAhead) * (0.82f + 0.18f * n2));
 						if (squallD > d) {
 							d = squallD;
 						}
 						st = Math.max(st, Math.min(1.0f, wall * 1.1f));
-					} else if (c.kind() == 2) {
-						// Cyclone: clear calm eye + dense spiral eyewall & outer rainbands
+					} else if (c.kind() == 2 || c.kind() == 6) {
+						// Cyclone / SuperCyclone: open eye + spiral eyewall & outer rainbands
 						float dx = wx - cx;
 						float dz = wz - cz;
 						float r = (float) Math.hypot(dx, dz);
-						if (r < c.radius() * 1.45f) {
+						float reachMult = c.kind() == 6 ? 1.55f : 1.45f;
+						if (r < c.radius() * reachMult) {
 							float theta = (float) Math.atan2(dz, dx);
-							float spiral = 0.5f + 0.5f * (float) Math.sin(3.0f * theta - r * 0.032f + timeSec * 0.22f);
+							float arms = c.kind() == 6 ? 4.0f : 3.0f;
+							float spiral = 0.5f + 0.5f * (float) Math.sin(arms * theta - r * 0.032f + timeSec * 0.25f);
 							float eyeClear = smoothstep(c.radius() * 0.10f, c.radius() * 0.24f, r);
-							float envelope = 1.0f - smoothstep(c.radius() * 0.45f, c.radius() * 1.45f, r);
-							float cycD = envelope * eyeClear * (0.65f + 0.35f * spiral) * Math.min(1.2f, c.intensity());
+							float envelope = 1.0f - smoothstep(c.radius() * 0.45f, c.radius() * reachMult, r);
+							float cycD = envelope * eyeClear * (0.65f + 0.35f * spiral) * Math.min(1.3f, c.intensity());
 							cycD = Math.min(1.0f, cycD);
 							if (cycD > d) {
 								d = cycD;
