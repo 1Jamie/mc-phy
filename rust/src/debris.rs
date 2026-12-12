@@ -337,15 +337,15 @@ impl DebrisPool {
                     let wind_xz = Vec3::new(sample.wind_3d.x, 0.0, sample.wind_3d.z);
                     let speed = wind_xz.length();
 
-                    let shear_thresh = if c.kind == 1 { 11.5 } else { 9.5 };
+                    let shear_thresh = shear_threshold(c.kind);
                     if speed > shear_thresh {
                         let excess = speed - shear_thresh;
                         c.stress += (excess * excess * 0.012) * step_dt;
                     } else {
-                        c.stress = (c.stress - 0.05 * step_dt).max(0.0);
+                        c.stress = 0.0; // below threshold: fatigue fully resets
                     }
 
-                    if sample.thunder > 0.65 && c.kind == 1 {
+                    if sample.thunder > 0.65 && c.kind == 1 && speed > shear_thresh {
                         let h = (rng_seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                             .wrapping_mul(6364136223846793005);
                         let roll = ((h >> 40) as f32) / 16_777_216.0;
@@ -585,6 +585,19 @@ impl DebrisPool {
             count += 1;
         }
         count
+    }
+}
+
+/// Local wind speed (m/s) required to tear a block loose, by candidate kind.
+/// 1 log/wood 42, 2 wood 34, 3 supported wood 39, 4 foliage 16, 5 masonry 58.
+fn shear_threshold(kind: u8) -> f32 {
+    match kind {
+        1 => 42.0,
+        2 => 34.0,
+        3 => 39.0,
+        4 => 16.0,
+        5 => 58.0,
+        _ => 34.0,
     }
 }
 

@@ -1209,8 +1209,10 @@ public final class PhysicsWorldManager {
 							byte cKind = 0;
 							if (bs.is(BlockTags.LOGS)) {
 								cKind = 1;
+							} else if (bs.is(BlockTags.LEAVES) || bs.is(BlockTags.CROPS)) {
+								cKind = 4; // foliage ~16 m/s
 							} else if (bs.is(BlockTags.WOODEN_SLABS) || bs.is(BlockTags.WOODEN_STAIRS)
-								|| bs.is(BlockTags.PLANKS) || bs.is(BlockTags.FENCES)
+								|| bs.is(BlockTags.PLANKS) || bs.is(BlockTags.FENCES) || bs.is(BlockTags.DOORS)
 								|| bs.is(Blocks.GLASS_PANE)) {
 								int sky = level.getBrightness(LightLayer.SKY, cursor.above());
 								if (sky > 0) {
@@ -1221,10 +1223,15 @@ public final class PhysicsWorldManager {
 											solidNbrs++;
 										}
 									}
-									if (solidNbrs < 3) {
-										cKind = 2;
+									if (solidNbrs < 2) {
+										cKind = 2; // wood >= 34 m/s
+									} else if (solidNbrs == 2) {
+										cKind = 3; // supported wood, extra resistance
 									}
 								}
+							} else if (bs.is(BlockTags.STONE_BRICKS) || bs.is(Blocks.COBBLESTONE) || bs.is(Blocks.BRICKS)
+								|| bs.is(Blocks.SMOOTH_STONE)) {
+								cKind = 5; // masonry >= 58 m/s
 							}
 							if (cKind != 0) {
 								int ci = cached.candCount++;
