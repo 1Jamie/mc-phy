@@ -563,30 +563,7 @@ pub unsafe extern "C" fn sim_step(world: *mut SimWorld, dt: f32, boundary_height
     sim_step_weather(world, dt, boundary_heights, 0.0, 0.0);
 }
 
-/// # Safety
-/// `world` must be a valid pointer; `boundary_heights` may be null (defaults to 63.0).
-#[no_mangle]
-pub unsafe extern "C" fn sim_step_weather(
-    world: *mut SimWorld,
-    dt: f32,
-    boundary_heights: *const f32,
-    rain_level: f32,
-    thunder_level: f32,
-) {
-    if world.is_null() {
-        return;
-    }
-    let world = &mut *world;
-    let substeps = 4;
-    let sub_dt = (dt / substeps as f32).max(1e-4);
-    world.integration_params.dt = sub_dt;
-
-    let ambient_sea_level = if boundary_heights.is_null() {
-        63.0
-    } else {
-        *boundary_heights
-    };
-
+fn step_weather_only(world: &mut SimWorld, dt: f32, rain_level: f32, thunder_level: f32) {
     let regional_ref = &world.regional_water;
     world.weather.step(
         dt,
@@ -610,6 +587,56 @@ pub unsafe extern "C" fn sim_step_weather(
             wet / 9.0
         },
     );
+}
+
+/// # Safety
+/// `world` must be a valid pointer; advances only the weather system (used for sleep/time-skip).
+#[no_mangle]
+pub unsafe extern "C" fn sim_advance_weather(
+    world: *mut SimWorld,
+    total_dt: f32,
+    rain_level: f32,
+    thunder_level: f32,
+) {
+    if world.is_null() {
+        return;
+    }
+    let world = &mut *world;
+    let mut rem = total_dt.clamp(0.0, 1200.0);
+    while rem > 0.0 {
+        let step_dt = rem.min(2.0);
+        world.sim_time += step_dt;
+        step_weather_only(world, step_dt, rain_level, thunder_level);
+        rem -= step_dt;
+    }
+}
+
+/// # Safety
+/// `world` must be a valid pointer; `boundary_heights` may be null (defaults to 63.0).
+#[no_mangle]
+pub unsafe extern "C" fn sim_step_weather(
+    world: *mut SimWorld,
+    dt: f32,
+    boundary_heights: *const f32,
+    rain_level: f32,
+    thunder_level: f32,
+) {
+    if world.is_null() {
+        return;
+    }
+    let world = &mut *world;
+    let dt = dt.clamp(0.0, 0.1);
+    let substeps = 4;
+    let sub_dt = (dt / substeps as f32).max(1e-4);
+    world.integration_params.dt = sub_dt;
+
+    let ambient_sea_level = if boundary_heights.is_null() {
+        63.0
+    } else {
+        *boundary_heights
+    };
+
+    step_weather_only(world, dt, rain_level, thunder_level);
 
     for _ in 0..substeps {
         world.sim_time += sub_dt;

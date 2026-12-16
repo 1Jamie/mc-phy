@@ -6,6 +6,8 @@ import com.mcphy.entity.PhysicsVesselEntity;
 import com.mcphy.ffi.PhysicsNative;
 import com.mcphy.network.ModPayloads;
 import com.mcphy.physics.DeckCollisionHandler;
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
@@ -104,10 +106,35 @@ public final class PhysicsWorldManager {
 	private final Map<Integer, ModPayloads.TetherEntry> activeTethers = new HashMap<>();
 	private final Map<Integer, Long> tetherBodyA = new HashMap<>();
 	private final Map<Integer, Long> tetherBodyB = new HashMap<>();
+	private final Map<Integer, UUID[]> activeTetherUuids = new HashMap<>();
+	private record SavedTether(
+		UUID uuidA, short lxA, short lyA, short lzA,
+		UUID uuidB, short lxB, short lyB, short lzB,
+		float worldBX, float worldBY, float worldBZ, float restLen
+	) {}
+	private final List<SavedTether> pendingTethers = new ArrayList<>();
+	private static final class SavedVesselRespawn {
+		final UUID vesselUuid;
+		final short bx, by, bz;
+		double lastX, lastY, lastZ;
+		SavedVesselRespawn(UUID vesselUuid, short bx, short by, short bz, double lastX, double lastY, double lastZ) {
+			this.vesselUuid = vesselUuid;
+			this.bx = bx;
+			this.by = by;
+			this.bz = bz;
+			this.lastX = lastX;
+			this.lastY = lastY;
+			this.lastZ = lastZ;
+		}
+	}
+	private final Map<UUID, SavedVesselRespawn> vesselRespawns = new HashMap<>();
 	private final Map<UUID, Float> playerPressureEma = new HashMap<>();
 	private final Map<UUID, float[]> playerLookCache = new HashMap<>();
 	private Path weatherSavePath;
+	private Path tetherSavePath;
+	private Path respawnSavePath;
 	private long lastDayTime = Long.MIN_VALUE;
+	private boolean anyPlayerSleeping = false;
 	private int tickCounter;
 	private int waveBroadcastAccum = 0;
 	private int activeClusterCount = 0;
@@ -223,7 +250,11 @@ public final class PhysicsWorldManager {
 		ServerLifecycleEvents.SERVER_STARTED.register(server -> {
 			PhysicsWorldManager mgr = new PhysicsWorldManager(server.overworld().getSeed());
 			mgr.weatherSavePath = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("mc-phy-weather.properties");
+			mgr.tetherSavePath = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("mc-phy-tethers.properties");
+			mgr.respawnSavePath = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("mc-phy-respawns.properties");
 			mgr.loadWeather();
+			mgr.loadTethers();
+			mgr.loadRespawns();
 			INSTANCES.put(server, mgr);
 			DeckCollisionHandler.onServerStarted(server);
 		});
@@ -231,6 +262,8 @@ public final class PhysicsWorldManager {
 			PhysicsWorldManager mgr = INSTANCES.remove(server);
 			if (mgr != null) {
 				mgr.saveWeather();
+				mgr.saveTethers();
+				mgr.saveRespawns();
 				DeckCollisionHandler.onServerStopping(server, mgr.vessels.values());
 				mgr.close();
 			}
@@ -255,10 +288,63 @@ public final class PhysicsWorldManager {
 				mgr != null ? mgr.vessels.values() : java.util.List.of()
 			);
 		});
+		ServerTickEvents.START_SERVER_TICK.register(server -> {
+			PhysicsWorldManager mgr = INSTANCES.get(server);
+			if (mgr != null) {
+				for (ServerLevel level : server.getAllLevels()) {
+					DeckCollisionHandler.tickPendingReattachStart(level, mgr.vessels.values());
+				}
+			}
+		});
 		ServerTickEvents.END_SERVER_TICK.register(server -> {
 			PhysicsWorldManager mgr = INSTANCES.get(server);
 			if (mgr != null) {
 				mgr.tick(server);
+			}
+		});
+		ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> {
+			if (alive) {
+				return;
+			}
+			PhysicsWorldManager mgr = INSTANCES.get(newPlayer.level().getServer());
+			if (mgr != null) {
+				mgr.handlePlayerRespawn(newPlayer);
+			}
+		});
+		ServerEntityEvents.ENTITY_LOAD.register((entity, world) -> {
+			if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity item)
+				|| item.getAge() != 0 || item.tickCount != 0) {
+				return;
+			}
+			PhysicsWorldManager mgr = INSTANCES.get(world.getServer());
+			if (mgr == null || mgr.vessels.isEmpty()) {
+				return;
+			}
+			net.minecraft.world.entity.Entity owner = item.getOwner();
+			PhysicsVesselEntity bestVessel = null;
+			double bestDistSq = Double.MAX_VALUE;
+			for (PhysicsVesselEntity v : mgr.vessels.values()) {
+				if (v.level() != world || v.isRemoved()) {
+					continue;
+				}
+				if (owner instanceof net.minecraft.world.entity.player.Player ownerPlayer) {
+					if (DeckCollisionHandler.isPlayerAnchoredTo(ownerPlayer, v.getBodyId())) {
+						bestVessel = v;
+						break;
+					}
+				} else if (v.getBoundingBox().contains(item.position())) {
+					double dSq = v.distanceToSqr(item);
+					if (dSq < bestDistSq) {
+						bestDistSq = dSq;
+						bestVessel = v;
+					}
+				}
+			}
+			if (bestVessel != null) {
+				var lv = bestVessel.getLinVel();
+				if (lv.lengthSquared() > 0.04f) {
+					item.setDeltaMovement(item.getDeltaMovement().add(lv.x * 0.05, Math.max(0.0, lv.y * 0.05), lv.z * 0.05));
+				}
 			}
 		});
 		PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, blockEntity) -> {
@@ -297,6 +383,7 @@ public final class PhysicsWorldManager {
 
 	public void registerVessel(long bodyId, PhysicsVesselEntity entity) {
 		vessels.put(bodyId, entity);
+		tryRestorePendingTethers(entity);
 	}
 
 	public void removeVessel(long bodyId) {
@@ -309,12 +396,14 @@ public final class PhysicsWorldManager {
 			if (ba == bodyId || bb == bodyId) {
 				tetherBodyA.remove(e.getKey());
 				tetherBodyB.remove(e.getKey());
+				activeTetherUuids.remove(e.getKey());
 				return true;
 			}
 			return false;
 		});
 		if (removedAny) {
 			broadcastTethersToAll();
+			saveTethers();
 		}
 	}
 
@@ -342,7 +431,9 @@ public final class PhysicsWorldManager {
 			));
 			tetherBodyA.put(id, vessel.getBodyId());
 			tetherBodyB.put(id, 0L);
+			activeTetherUuids.put(id, new UUID[]{vessel.getUUID(), null});
 			broadcastTethers(level);
+			saveTethers();
 		}
 		return id;
 	}
@@ -372,7 +463,9 @@ public final class PhysicsWorldManager {
 			));
 			tetherBodyA.put(id, vesselA.getBodyId());
 			tetherBodyB.put(id, vesselB.getBodyId());
+			activeTetherUuids.put(id, new UUID[]{vesselA.getUUID(), vesselB.getUUID()});
 			broadcastTethers(level);
+			saveTethers();
 		}
 		return id;
 	}
@@ -394,9 +487,11 @@ public final class PhysicsWorldManager {
 			activeTethers.remove(id);
 			tetherBodyA.remove(id);
 			tetherBodyB.remove(id);
+			activeTetherUuids.remove(id);
 		}
 		if (!toRemove.isEmpty()) {
 			broadcastTethers(level);
+			saveTethers();
 		}
 		return toRemove.size();
 	}
@@ -410,6 +505,7 @@ public final class PhysicsWorldManager {
 			if (ba == bodyId || bb == bodyId) {
 				tetherBodyA.remove(e.getKey());
 				tetherBodyB.remove(e.getKey());
+				activeTetherUuids.remove(e.getKey());
 				return true;
 			}
 			return false;
@@ -417,6 +513,7 @@ public final class PhysicsWorldManager {
 		int removed = before - activeTethers.size();
 		if (removed > 0) {
 			broadcastTethers(level);
+			saveTethers();
 		}
 		return removed;
 	}
@@ -589,20 +686,23 @@ public final class PhysicsWorldManager {
 		long skippedTicks = (lastDayTime != Long.MIN_VALUE) ? (curDayTime - lastDayTime - 1L) : 0L;
 		lastDayTime = curDayTime;
 		if (prof) {
-			tickStartNs = System.nanoTime();
+			simNs = System.nanoTime();
 		}
-		if (skippedTicks > 1L) {
-			float remainingSec = Math.min(skippedTicks * 0.05f, 1200.0f);
-			while (remainingSec > 0.0f) {
-				float stepDt = Math.min(remainingSec, 2.0f);
-				PhysicsNative.simStepWeather(simWorld, stepDt, boundaryHeightSeg, rain, thunder);
-				remainingSec -= stepDt;
+		boolean sleepingNow = false;
+		for (ServerPlayer sp : overworld.players()) {
+			if (sp.isSleeping()) {
+				sleepingNow = true;
+				break;
 			}
 		}
+		if (skippedTicks > 1L && anyPlayerSleeping) {
+			PhysicsNative.simAdvanceWeather(simWorld, Math.min(skippedTicks * 0.05f, 1200.0f), rain, thunder);
+		}
+		anyPlayerSleeping = sleepingNow;
 		PhysicsNative.simStepWeather(simWorld, 0.05f, boundaryHeightSeg, rain, thunder);
 		stepDebris(overworld);
 		if (prof) {
-			simNs = System.nanoTime() - tickStartNs;
+			simNs = System.nanoTime() - simNs;
 		}
 
 		if (!overworld.players().isEmpty()) {
@@ -630,6 +730,8 @@ public final class PhysicsWorldManager {
 		}
 		if ((tickCounter % 600) == 0) {
 			saveWeather();
+			saveTethers();
+			saveRespawns();
 		}
 
 		if (vessels.isEmpty()) {
@@ -1533,12 +1635,14 @@ public final class PhysicsWorldManager {
 				}
 				tetherBodyA.remove(e.getKey());
 				tetherBodyB.remove(e.getKey());
+				activeTetherUuids.remove(e.getKey());
 				return true;
 			}
 			return false;
 		});
 		if (anySnapped) {
 			broadcastTethers(overworld);
+			saveTethers();
 		}
 	}
 
@@ -1740,6 +1844,243 @@ public final class PhysicsWorldManager {
 				loaded++;
 			}
 			PhysicsNative.simImportWeather(simWorld, simTime, baseAngle, weatherCellsSeg, loaded);
+		} catch (Exception ignored) {
+		}
+	}
+
+	private void tryRestorePendingTethers(PhysicsVesselEntity vessel) {
+		if (pendingTethers.isEmpty() || !(vessel.level() instanceof ServerLevel level)) {
+			return;
+		}
+		UUID vUuid = vessel.getUUID();
+		var it = pendingTethers.iterator();
+		while (it.hasNext()) {
+			SavedTether st = it.next();
+			if (st.uuidB() == null) {
+				if (st.uuidA().equals(vUuid)) {
+					it.remove();
+					addDockMooring(level, vessel, st.lxA(), st.lyA(), st.lzA(), st.worldBX(), st.worldBY(), st.worldBZ(), st.restLen());
+				}
+			} else if (st.uuidA().equals(vUuid) || st.uuidB().equals(vUuid)) {
+				PhysicsVesselEntity vA = null;
+				PhysicsVesselEntity vB = null;
+				for (PhysicsVesselEntity candidate : vessels.values()) {
+					if (candidate.getUUID().equals(st.uuidA())) {
+						vA = candidate;
+					} else if (candidate.getUUID().equals(st.uuidB())) {
+						vB = candidate;
+					}
+				}
+				if (vA != null && vB != null) {
+					it.remove();
+					addTowLine(level, vA, st.lxA(), st.lyA(), st.lzA(), vB, st.lxB(), st.lyB(), st.lzB(), st.restLen());
+				}
+			}
+		}
+	}
+
+	private void saveTethers() {
+		if (tetherSavePath == null) {
+			return;
+		}
+		try {
+			Properties props = new Properties();
+			int idx = 0;
+			for (ModPayloads.TetherEntry t : activeTethers.values()) {
+				UUID[] uuids = activeTetherUuids.get(t.id());
+				if (uuids == null || uuids[0] == null) {
+					continue;
+				}
+				String uuidBStr = uuids[1] != null ? uuids[1].toString() : "none";
+				props.setProperty("tether." + idx,
+					uuids[0] + "," + t.lxA() + "," + t.lyA() + "," + t.lzA() + ","
+						+ uuidBStr + "," + t.lxB() + "," + t.lyB() + "," + t.lzB() + ","
+						+ t.worldBX() + "," + t.worldBY() + "," + t.worldBZ() + "," + t.restLen()
+				);
+				idx++;
+			}
+			for (SavedTether st : pendingTethers) {
+				String uuidBStr = st.uuidB() != null ? st.uuidB().toString() : "none";
+				props.setProperty("tether." + idx,
+					st.uuidA() + "," + st.lxA() + "," + st.lyA() + "," + st.lzA() + ","
+						+ uuidBStr + "," + st.lxB() + "," + st.lyB() + "," + st.lzB() + ","
+						+ st.worldBX() + "," + st.worldBY() + "," + st.worldBZ() + "," + st.restLen()
+				);
+				idx++;
+			}
+			props.setProperty("tetherCount", Integer.toString(idx));
+			Files.createDirectories(tetherSavePath.getParent());
+			try (OutputStream out = Files.newOutputStream(tetherSavePath)) {
+				props.store(out, "MC-Phy persistent mooring & tow tethers");
+			}
+		} catch (Exception ignored) {
+		}
+	}
+
+	private void loadTethers() {
+		if (tetherSavePath == null || !Files.exists(tetherSavePath)) {
+			return;
+		}
+		try (InputStream in = Files.newInputStream(tetherSavePath)) {
+			Properties props = new Properties();
+			props.load(in);
+			int count = Integer.parseInt(props.getProperty("tetherCount", "0"));
+			pendingTethers.clear();
+			for (int i = 0; i < count; i++) {
+				String raw = props.getProperty("tether." + i);
+				if (raw == null) {
+					continue;
+				}
+				String[] p = raw.split(",");
+				if (p.length < 12) {
+					continue;
+				}
+				UUID uuidA = UUID.fromString(p[0]);
+				short lxA = Short.parseShort(p[1]);
+				short lyA = Short.parseShort(p[2]);
+				short lzA = Short.parseShort(p[3]);
+				UUID uuidB = "none".equals(p[4]) ? null : UUID.fromString(p[4]);
+				short lxB = Short.parseShort(p[5]);
+				short lyB = Short.parseShort(p[6]);
+				short lzB = Short.parseShort(p[7]);
+				float worldBX = Float.parseFloat(p[8]);
+				float worldBY = Float.parseFloat(p[9]);
+				float worldBZ = Float.parseFloat(p[10]);
+				float restLen = Float.parseFloat(p[11]);
+				pendingTethers.add(new SavedTether(uuidA, lxA, lyA, lzA, uuidB, lxB, lyB, lzB, worldBX, worldBY, worldBZ, restLen));
+			}
+		} catch (Exception ignored) {
+		}
+	}
+
+	public void setVesselRespawn(UUID playerUuid, PhysicsVesselEntity vessel, short bx, short by, short bz) {
+		vesselRespawns.put(playerUuid, new SavedVesselRespawn(
+			vessel.getUUID(), bx, by, bz, vessel.getX(), vessel.getY(), vessel.getZ()
+		));
+		saveRespawns();
+	}
+
+	private void handlePlayerRespawn(ServerPlayer player) {
+		if (player.getRespawnConfig() != null) {
+			if (vesselRespawns.remove(player.getUUID()) != null) {
+				saveRespawns();
+			}
+			return;
+		}
+		SavedVesselRespawn vr = vesselRespawns.get(player.getUUID());
+		if (vr == null) {
+			return;
+		}
+		ServerLevel overworld = player.level().getServer().overworld();
+		PhysicsVesselEntity target = null;
+		for (PhysicsVesselEntity v : vessels.values()) {
+			if (v.getUUID().equals(vr.vesselUuid)) {
+				target = v;
+				break;
+			}
+		}
+		if (target == null) {
+			// Force-load the chunk at the vessel's last known position so it can rehydrate
+			overworld.getChunkAt(BlockPos.containing(vr.lastX, vr.lastY, vr.lastZ));
+			for (var e : overworld.getEntitiesOfClass(
+				PhysicsVesselEntity.class,
+				new net.minecraft.world.phys.AABB(
+					vr.lastX - 32.0, vr.lastY - 32.0, vr.lastZ - 32.0,
+					vr.lastX + 32.0, vr.lastY + 32.0, vr.lastZ + 32.0
+				)
+			)) {
+				if (e.getUUID().equals(vr.vesselUuid)) {
+					target = e;
+					break;
+				}
+			}
+		}
+		if (target == null || target.isRemoved()) {
+			vesselRespawns.remove(player.getUUID());
+			saveRespawns();
+			player.sendSystemMessage(net.minecraft.network.chat.Component.literal("Your vessel bed was missing or destroyed"));
+			return;
+		}
+		org.joml.Vector3f localSpawn = target.findBedSafeLocalPos(vr.bx, vr.by, vr.bz);
+		if (localSpawn == null) {
+			vesselRespawns.remove(player.getUUID());
+			saveRespawns();
+			player.sendSystemMessage(net.minecraft.network.chat.Component.literal("Your vessel bed was missing or obstructed"));
+			return;
+		}
+		org.joml.Vector3f worldSpawn = new org.joml.Vector3f(localSpawn)
+			.sub(target.getComLocal())
+			.rotate(target.getRotation())
+			.add((float) target.getX(), (float) target.getY(), (float) target.getZ());
+		vr.lastX = target.getX();
+		vr.lastY = target.getY();
+		vr.lastZ = target.getZ();
+		player.teleportTo(overworld, worldSpawn.x, worldSpawn.y, worldSpawn.z, java.util.Set.of(), player.getYRot(), player.getXRot(), false);
+		target.syncToPlayer(player);
+		DeckCollisionHandler.bindPlayerToVessel(player, target);
+	}
+
+	private void saveRespawns() {
+		if (respawnSavePath == null) {
+			return;
+		}
+		try {
+			Properties props = new Properties();
+			int idx = 0;
+			for (Map.Entry<UUID, SavedVesselRespawn> e : vesselRespawns.entrySet()) {
+				SavedVesselRespawn vr = e.getValue();
+				for (PhysicsVesselEntity v : vessels.values()) {
+					if (v.getUUID().equals(vr.vesselUuid)) {
+						vr.lastX = v.getX();
+						vr.lastY = v.getY();
+						vr.lastZ = v.getZ();
+						break;
+					}
+				}
+				props.setProperty("respawn." + idx,
+					e.getKey() + "," + vr.vesselUuid + ","
+						+ vr.bx + "," + vr.by + "," + vr.bz + ","
+						+ vr.lastX + "," + vr.lastY + "," + vr.lastZ
+				);
+				idx++;
+			}
+			props.setProperty("respawnCount", Integer.toString(idx));
+			Files.createDirectories(respawnSavePath.getParent());
+			try (OutputStream out = Files.newOutputStream(respawnSavePath)) {
+				props.store(out, "MC-Phy persistent vessel bed respawns");
+			}
+		} catch (Exception ignored) {
+		}
+	}
+
+	private void loadRespawns() {
+		if (respawnSavePath == null || !Files.exists(respawnSavePath)) {
+			return;
+		}
+		try (InputStream in = Files.newInputStream(respawnSavePath)) {
+			Properties props = new Properties();
+			props.load(in);
+			int count = Integer.parseInt(props.getProperty("respawnCount", "0"));
+			vesselRespawns.clear();
+			for (int i = 0; i < count; i++) {
+				String raw = props.getProperty("respawn." + i);
+				if (raw == null) {
+					continue;
+				}
+				String[] p = raw.split(",");
+				if (p.length < 8) {
+					continue;
+				}
+				UUID playerUuid = UUID.fromString(p[0]);
+				UUID vesselUuid = UUID.fromString(p[1]);
+				short bx = Short.parseShort(p[2]);
+				short by = Short.parseShort(p[3]);
+				short bz = Short.parseShort(p[4]);
+				double lx = Double.parseDouble(p[5]);
+				double ly = Double.parseDouble(p[6]);
+				double lz = Double.parseDouble(p[7]);
+				vesselRespawns.put(playerUuid, new SavedVesselRespawn(vesselUuid, bx, by, bz, lx, ly, lz));
+			}
 		} catch (Exception ignored) {
 		}
 	}

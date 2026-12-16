@@ -19,6 +19,7 @@ public final class PerfProfiler {
 	private static final int CLIENT_WINDOW = 300;
 	private static int cliWaveCount = 0;
 	private static long cliWaveTotalNs, cliWaveMaxNs;
+	private static long cliWavePrepNs, cliWaveStokesNs, cliWaveFineNs, cliWaveFarNs;
 	private static int cliVesselCount = 0;
 	private static long cliVesselTotalNs, cliVesselMaxNs;
 	private static int cliCloudCount = 0;
@@ -89,10 +90,18 @@ public final class PerfProfiler {
 	}
 
 	public static void recordWave(long ns) {
+		recordWave(ns, 0L, 0L, 0L, 0L);
+	}
+
+	public static void recordWave(long ns, long prepNs, long stokesNs, long fineNs, long farNs) {
 		if (!enabled) {
 			return;
 		}
 		cliWaveTotalNs += ns;
+		cliWavePrepNs += prepNs;
+		cliWaveStokesNs += stokesNs;
+		cliWaveFineNs += fineNs;
+		cliWaveFarNs += farNs;
 		if (ns > cliWaveMaxNs) {
 			cliWaveMaxNs = ns;
 		}
@@ -139,6 +148,10 @@ public final class PerfProfiler {
 		}
 		double waveAvg = cliWaveTotalNs / (cliWaveCount * 1_000_000.0);
 		double waveMax = cliWaveMaxNs / 1_000_000.0;
+		double wavePrep = cliWavePrepNs / (cliWaveCount * 1_000_000.0);
+		double waveStokes = cliWaveStokesNs / (cliWaveCount * 1_000_000.0);
+		double waveFine = cliWaveFineNs / (cliWaveCount * 1_000_000.0);
+		double waveFar = cliWaveFarNs / (cliWaveCount * 1_000_000.0);
 		double vesselAvg = cliVesselCount > 0 ? cliVesselTotalNs / (cliWaveCount * 1_000_000.0) : 0.0;
 		double vesselMax = cliVesselMaxNs / 1_000_000.0;
 		double cloudAvg = cliCloudCount > 0 ? cliCloudTotalNs / (cliCloudCount * 1_000_000.0) : 0.0;
@@ -148,13 +161,14 @@ public final class PerfProfiler {
 
 		LOGGER.info(
 			String.format(
-				"[mc-phy-perf][client %df] wave=%.2fms(max=%.2f) | vessels=%.2fms/f(calls=%d,max=%.2f) | clouds=%.2fms(max=%.2f) | rain=%.2fms(max=%.2f)",
-				cliWaveCount, waveAvg, waveMax, vesselAvg, cliVesselCount, vesselMax, cloudAvg, cloudMax, rainAvg, rainMax
+				"[mc-phy-perf][client %df] wave=%.2fms(max=%.2f | prep=%.2f stokes=%.2f fine=%.2f far=%.2f) | vessels=%.2fms/f(calls=%d,max=%.2f) | clouds=%.2fms(max=%.2f) | rain=%.2fms(max=%.2f)",
+				cliWaveCount, waveAvg, waveMax, wavePrep, waveStokes, waveFine, waveFar, vesselAvg, cliVesselCount, vesselMax, cloudAvg, cloudMax, rainAvg, rainMax
 			)
 		);
 
 		cliWaveCount = 0;
 		cliWaveTotalNs = cliWaveMaxNs = 0L;
+		cliWavePrepNs = cliWaveStokesNs = cliWaveFineNs = cliWaveFarNs = 0L;
 		cliVesselCount = 0;
 		cliVesselTotalNs = cliVesselMaxNs = 0L;
 		cliCloudCount = 0;

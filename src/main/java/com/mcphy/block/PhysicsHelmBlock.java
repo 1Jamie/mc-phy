@@ -15,17 +15,24 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
+import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.BaseTorchBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.ComparatorBlock;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.LecternBlock;
 import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.LightningRodBlock;
+import net.minecraft.world.level.block.PressurePlateBlock;
+import net.minecraft.world.level.block.RedstoneLampBlock;
+import net.minecraft.world.level.block.RedstoneTorchBlock;
 import net.minecraft.world.level.block.RepeaterBlock;
 import net.minecraft.world.level.block.TorchBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.WeightedPressurePlateBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.RedstoneSide;
@@ -221,6 +228,24 @@ public class PhysicsHelmBlock extends Block {
 			}
 
 			long bodyId = outId.get(ValueLayout.JAVA_LONG, 0);
+			PhysicsVesselEntity vessel = PhysicsVesselEntity.create(level, bodyId, origin, captured);
+
+			// Import any container/furnace/brewing/jukebox/campfire/sign data and clear world block entities before removing blocks
+			for (CapturedVoxel v : captured) {
+				var be = level.getBlockEntity(v.worldPos);
+				if (be instanceof net.minecraft.world.level.block.entity.JukeboxBlockEntity jbe) {
+					vessel.importJukeboxOnAssemble(v.lx, v.ly, v.lz, jbe.getTheItem());
+					jbe.setTheItem(net.minecraft.world.item.ItemStack.EMPTY);
+				} else if (be instanceof net.minecraft.world.level.block.entity.CampfireBlockEntity cbe) {
+					vessel.importCampfireOnAssemble(v.lx, v.ly, v.lz, cbe.getItems());
+					cbe.getItems().clear();
+				} else if (be instanceof net.minecraft.world.Container worldContainer) {
+					vessel.importContainerOnAssemble(v.lx, v.ly, v.lz, Block.stateById(v.blockStateId), worldContainer);
+					worldContainer.clearContent();
+				} else if (be instanceof net.minecraft.world.level.block.entity.SignBlockEntity sbe) {
+					vessel.importSignOnAssemble(v.lx, v.ly, v.lz, sbe);
+				}
+			}
 
 			// Clear captured blocks without triggering item drops
 			for (CapturedVoxel v : captured) {
@@ -230,7 +255,6 @@ public class PhysicsHelmBlock extends Block {
 				level.updateNeighborsAt(v.worldPos, Blocks.AIR);
 			}
 
-			PhysicsVesselEntity vessel = PhysicsVesselEntity.create(level, bodyId, origin, captured);
 			level.addFreshEntity(vessel);
 			manager.registerVessel(bodyId, vessel);
 
@@ -241,7 +265,9 @@ public class PhysicsHelmBlock extends Block {
 	}
 
 	public static int flagsFor(BlockState state, int ly, BlockState belowState) {
-		int flags = (state.is(Blocks.REDSTONE_WIRE) || state.getBlock() instanceof BaseTorchBlock) ? 0 : FLAG_SOLID;
+		boolean openPortal = (state.getBlock() instanceof TrapDoorBlock && state.getValue(TrapDoorBlock.OPEN))
+			|| (state.getBlock() instanceof net.minecraft.world.level.block.DoorBlock && state.getValue(net.minecraft.world.level.block.DoorBlock.OPEN));
+		int flags = (state.is(Blocks.REDSTONE_WIRE) || state.getBlock() instanceof BaseTorchBlock || openPortal) ? 0 : FLAG_SOLID;
 		if (state.is(ModBlocks.PHYSICS_HELM)) {
 			flags |= FLAG_HELM;
 		}
@@ -326,6 +352,16 @@ public class PhysicsHelmBlock extends Block {
 				srcPower = 15;
 			} else if (bs.getBlock() instanceof AbstractFurnaceBlock && bs.getValue(AbstractFurnaceBlock.LIT)) {
 				srcPower = 10;
+			} else if (bs.getBlock() instanceof RedstoneTorchBlock && bs.getValue(RedstoneTorchBlock.LIT)) {
+				srcPower = 15;
+			} else if (bs.getBlock() instanceof BasePressurePlateBlock) {
+				if (bs.hasProperty(PressurePlateBlock.POWERED) && bs.getValue(PressurePlateBlock.POWERED)) {
+					srcPower = 15;
+				} else if (bs.hasProperty(WeightedPressurePlateBlock.POWER)) {
+					srcPower = bs.getValue(WeightedPressurePlateBlock.POWER);
+				}
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.DaylightDetectorBlock) {
+				srcPower = bs.getValue(net.minecraft.world.level.block.DaylightDetectorBlock.POWER);
 			} else if (bs.getBlock() instanceof LecternBlock) {
 				int dial = (v.flags() >> 16) & 0xF;
 				if (dial == 0 && bs.getValue(LecternBlock.POWERED)) {
@@ -360,12 +396,17 @@ public class PhysicsHelmBlock extends Block {
 			boolean isWire = cState.is(Blocks.REDSTONE_WIRE);
 			boolean isBalloon = cState.is(ModBlocks.LIFT_BALLOON);
 			boolean isRepeater = cState.getBlock() instanceof RepeaterBlock;
+			boolean isComparator = cState.getBlock() instanceof ComparatorBlock;
 			boolean conducts = (cState.getBlock() instanceof LeverBlock && cState.getValue(LeverBlock.POWERED))
 				|| (cState.getBlock() instanceof ButtonBlock && cState.getValue(ButtonBlock.POWERED))
+				|| (cState.getBlock() instanceof RedstoneTorchBlock && cState.getValue(RedstoneTorchBlock.LIT))
+				|| (cState.getBlock() instanceof BasePressurePlateBlock && cPower > 0)
+				|| (cState.getBlock() instanceof net.minecraft.world.level.block.DaylightDetectorBlock && cPower > 0)
 				|| cState.is(Blocks.REDSTONE_BLOCK)
 				|| isWire
 				|| isBalloon
 				|| isRepeater
+				|| isComparator
 				|| (cState.getBlock() instanceof LecternBlock)
 				|| (cState.getBlock() instanceof AbstractFurnaceBlock && cState.getValue(AbstractFurnaceBlock.LIT));
 			if (!conducts) {
@@ -377,7 +418,7 @@ public class PhysicsHelmBlock extends Block {
 				continue;
 			}
 
-			if (isRepeater) {
+			if (isRepeater || isComparator) {
 				Direction outDir = cState.getValue(RepeaterBlock.FACING).getOpposite();
 				int nx = cx + outDir.getStepX();
 				int ny = cy + outDir.getStepY();
@@ -386,7 +427,7 @@ public class PhysicsHelmBlock extends Block {
 				Integer nIdx = indexByPos.get(nKey);
 				if (nIdx != null && outPower > powerLevel.getOrDefault(nKey, 0)) {
 					BlockState nState = Block.stateById(voxels.get(nIdx).blockStateId());
-					if (!(nState.getBlock() instanceof RepeaterBlock)
+					if ((!(nState.getBlock() instanceof RepeaterBlock) && !(nState.getBlock() instanceof ComparatorBlock))
 						|| nState.getValue(RepeaterBlock.FACING) == outDir.getOpposite()) {
 						powerLevel.put(nKey, outPower);
 						queue.add(new long[]{nx, ny, nz});
@@ -409,8 +450,8 @@ public class PhysicsHelmBlock extends Block {
 					continue;
 				}
 				BlockState nState = Block.stateById(voxels.get(nIdx).blockStateId());
-				// Repeaters only accept power from their input (FACING) side
-				if (nState.getBlock() instanceof RepeaterBlock) {
+				// Repeaters and Comparators only accept power from their input (FACING) side
+				if (nState.getBlock() instanceof RepeaterBlock || nState.getBlock() instanceof ComparatorBlock) {
 					Direction inDir = nState.getValue(RepeaterBlock.FACING);
 					if (cx != nx + inDir.getStepX() || cy != ny + inDir.getStepY() || cz != nz + inDir.getStepZ()) {
 						continue;
@@ -481,6 +522,26 @@ public class PhysicsHelmBlock extends Block {
 					.setValue(BlockStateProperties.EAST_REDSTONE, wireSide(v, attach, 1, 0, indexByPos, voxels));
 			} else if (bs.getBlock() instanceof RepeaterBlock) {
 				bs = bs.setValue(RepeaterBlock.POWERED, pwrLevel > 0);
+			} else if (bs.getBlock() instanceof ComparatorBlock) {
+				bs = bs.setValue(ComparatorBlock.POWERED, pwrLevel > 0);
+			} else if (bs.is(Blocks.REDSTONE_LAMP)) {
+				bs = bs.setValue(RedstoneLampBlock.LIT, pwrLevel > 0);
+			} else if (bs.getBlock() instanceof DoorBlock) {
+				if (pwrLevel > 0) {
+					bs = bs.setValue(DoorBlock.OPEN, true);
+					flags = (flags & ~FLAG_SOLID) | (1 << 12);
+				} else if ((flags & (1 << 12)) != 0) {
+					bs = bs.setValue(DoorBlock.OPEN, false);
+					flags = (flags | FLAG_SOLID) & ~(1 << 12);
+				}
+			} else if (bs.getBlock() instanceof TrapDoorBlock) {
+				if (pwrLevel > 0) {
+					bs = bs.setValue(TrapDoorBlock.OPEN, true);
+					flags = (flags & ~FLAG_SOLID) | (1 << 12);
+				} else if ((flags & (1 << 12)) != 0) {
+					bs = bs.setValue(TrapDoorBlock.OPEN, false);
+					flags = (flags | FLAG_SOLID) & ~(1 << 12);
+				}
 			} else if ((flags & FLAG_TRIM_BALLAST) != 0) {
 				if (pwrLevel > 0) {
 					int trimLevel = Math.round((pwrLevel - 1) * 8.0f / 14.0f);
@@ -576,14 +637,20 @@ public class PhysicsHelmBlock extends Block {
 			|| state.getBlock() instanceof LeverBlock
 			|| state.getBlock() instanceof ButtonBlock
 			|| state.getBlock() instanceof RepeaterBlock
+			|| state.getBlock() instanceof ComparatorBlock
 			|| state.getBlock() instanceof LecternBlock
 			|| state.getBlock() instanceof TrapDoorBlock
+			|| state.getBlock() instanceof DoorBlock
+			|| state.getBlock() instanceof net.minecraft.world.level.block.SignBlock
 			|| state.getBlock() instanceof FenceGateBlock
 			|| state.is(Blocks.REDSTONE_WIRE)
 			|| state.is(Blocks.REDSTONE_BLOCK)
 			|| state.is(Blocks.GRINDSTONE)
 			|| state.getBlock() instanceof LightningRodBlock
-			|| state.getBlock() instanceof BaseTorchBlock;
+			|| state.getBlock() instanceof BaseTorchBlock
+			|| state.getBlock() instanceof BasePressurePlateBlock
+			|| state.getBlock() instanceof net.minecraft.world.level.block.DaylightDetectorBlock
+			|| state.is(Blocks.REDSTONE_LAMP);
 	}
 
 	private static boolean isIgnoredForConnectivity(ServerLevel level, BlockPos pos, BlockState state) {
@@ -617,8 +684,10 @@ public class PhysicsHelmBlock extends Block {
 		}
 		if (state.getBlock() instanceof LeverBlock
 			|| state.getBlock() instanceof RepeaterBlock
+			|| state.getBlock() instanceof ComparatorBlock
 			|| state.is(BlockTags.BUTTONS)
 			|| state.is(BlockTags.PRESSURE_PLATES)
+			|| state.getBlock() instanceof net.minecraft.world.level.block.SignBlock
 			|| state.is(BlockTags.BANNERS)
 			|| state.is(BlockTags.WOOL_CARPETS)) {
 			return 0.05f;

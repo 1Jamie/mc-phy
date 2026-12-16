@@ -77,6 +77,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		super.extractRenderState(entity, state, partialTick);
 		entity.getInterpolatedRotation(partialTick, state.rotation);
 		state.comLocal.set(entity.getComLocal());
+		state.entityRef = entity;
 		state.voxels = entity.getExposedVoxels();
 		state.solidSet = entity.getSolidVoxelSet();
 		state.breakPosKey = entity.getBreakPosKey();
@@ -205,6 +206,12 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 			mbs.lightEngine = level.getLightEngine();
 
 			collector.submitMovingBlock(poseStack, mbs, state.lightCoords);
+			if (blk instanceof net.minecraft.world.level.block.SignBlock && state.entityRef != null) {
+				String[] lines = state.entityRef.getSignText(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
+				if (lines != null) {
+					renderSignText(poseStack, collector, blockState, lines, state.lightCoords);
+				}
+			}
 			if (state.breakStage >= 0 && state.breakStage < ModelBakery.DESTROY_TYPES.size()
 				&& HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()) == state.breakPosKey) {
 				collector.submitCustomGeometry(
@@ -527,26 +534,26 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 			int holeY = col.minDryY();
 			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx(), col.lz() - 1))
 				&& !solid.contains(HullPocketHelper.packPos(col.lx(), holeY, col.lz() - 1))) {
-				float sy0 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z0, col);
-				float sy1 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z0, col);
+				float sy0 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z0, col), y00 + 0.06f);
+				float sy1 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z0, col), y10 + 0.06f);
 				addWaterEdgeQuad(vc, mat, pose, x0, y00, z0, x0, sy0, z0, x1, sy1, z0, x1, y10, z0, 0.0f, 0.003f, u0, u1, v0, v1, state.lightCoords);
 			}
 			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx(), col.lz() + 1))
 				&& !solid.contains(HullPocketHelper.packPos(col.lx(), holeY, col.lz() + 1))) {
-				float sy1 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z1, col);
-				float sy0 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z1, col);
+				float sy1 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z1, col), y11 + 0.06f);
+				float sy0 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z1, col), y01 + 0.06f);
 				addWaterEdgeQuad(vc, mat, pose, x1, y11, z1, x1, sy1, z1, x0, sy0, z1, x0, y01, z1, 0.0f, -0.003f, u0, u1, v0, v1, state.lightCoords);
 			}
 			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx() - 1, col.lz()))
 				&& !solid.contains(HullPocketHelper.packPos(col.lx() - 1, holeY, col.lz()))) {
-				float sy1 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z1, col);
-				float sy0 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z0, col);
+				float sy1 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z1, col), y01 + 0.06f);
+				float sy0 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z0, col), y00 + 0.06f);
 				addWaterEdgeQuad(vc, mat, pose, x0, y01, z1, x0, sy1, z1, x0, sy0, z0, x0, y00, z0, 0.003f, 0.0f, u0, u1, v0, v1, state.lightCoords);
 			}
 			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx() + 1, col.lz()))
 				&& !solid.contains(HullPocketHelper.packPos(col.lx() + 1, holeY, col.lz()))) {
-				float sy0 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z0, col);
-				float sy1 = clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z1, col);
+				float sy0 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z0, col), y10 + 0.06f);
+				float sy1 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z1, col), y11 + 0.06f);
 				addWaterEdgeQuad(vc, mat, pose, x1, y10, z0, x1, sy0, z0, x1, sy1, z1, x1, y11, z1, -0.003f, 0.0f, u0, u1, v0, v1, state.lightCoords);
 			}
 		}
@@ -692,6 +699,48 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		}
 	}
 
+	private static void renderSignText(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		BlockState blockState,
+		String[] lines,
+		int lightCoords
+	) {
+		var font = net.minecraft.client.Minecraft.getInstance().font;
+		poseStack.pushPose();
+		if (blockState.getBlock() instanceof net.minecraft.world.level.block.WallSignBlock) {
+			net.minecraft.core.Direction f = blockState.getValue(net.minecraft.world.level.block.WallSignBlock.FACING);
+			float yawDeg = switch (f) {
+				case NORTH -> 180.0f;
+				case WEST -> 90.0f;
+				case EAST -> -90.0f;
+				default -> 0.0f;
+			};
+			poseStack.rotateAround(Axis.YP.rotationDegrees(yawDeg), 0.5f, 0.5f, 0.5f);
+			poseStack.translate(0.5f, 0.53f, 0.09f);
+		} else if (blockState.hasProperty(net.minecraft.world.level.block.StandingSignBlock.ROTATION)) {
+			int rot = blockState.getValue(net.minecraft.world.level.block.StandingSignBlock.ROTATION);
+			poseStack.rotateAround(Axis.YP.rotationDegrees(-rot * 22.5f), 0.5f, 0.5f, 0.5f);
+			poseStack.translate(0.5f, 0.94f, 0.545f);
+		} else {
+			poseStack.popPose();
+			return;
+		}
+		float s = 0.010416667f;
+		poseStack.scale(s, -s, s);
+		for (int i = 0; i < 4; i++) {
+			String text = lines[i];
+			if (text == null || text.isEmpty()) {
+				continue;
+			}
+			var seq = net.minecraft.network.chat.Component.literal(text).getVisualOrderText();
+			float x = -font.width(seq) * 0.5f;
+			float y = (i - 1.5f) * 10.0f;
+			collector.submitText(poseStack, x, y, seq, false, net.minecraft.client.gui.Font.DisplayMode.POLYGON_OFFSET, lightCoords, 0xFF000000, 0, 0);
+		}
+		poseStack.popPose();
+	}
+
 	private static void emitBreakCube(PoseStack.Pose pose, VertexConsumer vc, int light) {
 		Matrix4f mat = pose.pose();
 		float e0 = -0.002f;
@@ -732,6 +781,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 	public static class VesselRenderState extends EntityRenderState {
 		public final Quaternionf rotation = new Quaternionf();
 		public final Vector3f comLocal = new Vector3f();
+		public PhysicsVesselEntity entityRef;
 		public List<ModPayloads.VoxelEntry> voxels = List.of();
 		public LongOpenHashSet solidSet = LongOpenHashSet.of();
 		public long breakPosKey;

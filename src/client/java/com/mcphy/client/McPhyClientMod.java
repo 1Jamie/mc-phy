@@ -79,6 +79,21 @@ public class McPhyClientMod implements ClientModInitializer {
 			context.client().execute(() -> DebrisRenderer.update(payload));
 		});
 
+		ClientPlayNetworking.registerGlobalReceiver(ModPayloads.VesselSignSyncPayload.TYPE, (payload, context) -> {
+			context.client().execute(() -> {
+				if (context.client().level != null
+					&& context.client().level.getEntity(payload.entityId()) instanceof PhysicsVesselEntity vessel) {
+					vessel.setClientSignTexts(payload.signs());
+				}
+			});
+		});
+
+		ClientPlayNetworking.registerGlobalReceiver(ModPayloads.VesselSignOpenPayload.TYPE, (payload, context) -> {
+			context.client().execute(() -> {
+				context.client().setScreenAndShow(new VesselSignEditScreen(payload.entityId(), payload.posKey(), payload.lines()));
+			});
+		});
+
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
 			RegionalWaveRenderer.reset();
 			DebrisRenderer.reset();

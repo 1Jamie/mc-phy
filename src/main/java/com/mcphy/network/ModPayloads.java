@@ -575,14 +575,118 @@ public final class ModPayloads {
 		}
 	}
 
+	public record VesselSignEntry(long posKey, String[] lines) {
+	}
+
+	public record VesselSignSyncPayload(int entityId, List<VesselSignEntry> signs) implements CustomPacketPayload {
+		public static final Type<VesselSignSyncPayload> TYPE = new Type<>(McPhyMod.id("vessel_sign_sync"));
+		public static final StreamCodec<RegistryFriendlyByteBuf, VesselSignSyncPayload> CODEC = StreamCodec.of(
+			(buf, p) -> {
+				buf.writeVarInt(p.entityId);
+				buf.writeVarInt(p.signs.size());
+				for (VesselSignEntry s : p.signs) {
+					buf.writeLong(s.posKey);
+					for (int i = 0; i < 4; i++) {
+						buf.writeUtf(s.lines[i] != null ? s.lines[i] : "", 64);
+					}
+				}
+			},
+			buf -> {
+				int entityId = buf.readVarInt();
+				int count = Math.min(buf.readVarInt(), 256);
+				List<VesselSignEntry> list = new ArrayList<>(count);
+				for (int i = 0; i < count; i++) {
+					long key = buf.readLong();
+					String[] lines = new String[4];
+					for (int l = 0; l < 4; l++) {
+						lines[l] = buf.readUtf(64);
+					}
+					list.add(new VesselSignEntry(key, lines));
+				}
+				return new VesselSignSyncPayload(entityId, list);
+			}
+		);
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
+	public record VesselSignOpenPayload(int entityId, long posKey, String[] lines) implements CustomPacketPayload {
+		public static final Type<VesselSignOpenPayload> TYPE = new Type<>(McPhyMod.id("vessel_sign_open"));
+		public static final StreamCodec<RegistryFriendlyByteBuf, VesselSignOpenPayload> CODEC = StreamCodec.of(
+			(buf, p) -> {
+				buf.writeVarInt(p.entityId);
+				buf.writeLong(p.posKey);
+				for (int i = 0; i < 4; i++) {
+					buf.writeUtf(p.lines[i] != null ? p.lines[i] : "", 64);
+				}
+			},
+			buf -> {
+				int entityId = buf.readVarInt();
+				long posKey = buf.readLong();
+				String[] lines = new String[4];
+				for (int l = 0; l < 4; l++) {
+					lines[l] = buf.readUtf(64);
+				}
+				return new VesselSignOpenPayload(entityId, posKey, lines);
+			}
+		);
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
+	public record VesselSignUpdatePayload(int entityId, long posKey, String[] lines) implements CustomPacketPayload {
+		public static final Type<VesselSignUpdatePayload> TYPE = new Type<>(McPhyMod.id("vessel_sign_update"));
+		public static final StreamCodec<RegistryFriendlyByteBuf, VesselSignUpdatePayload> CODEC = StreamCodec.of(
+			(buf, p) -> {
+				buf.writeVarInt(p.entityId);
+				buf.writeLong(p.posKey);
+				for (int i = 0; i < 4; i++) {
+					buf.writeUtf(p.lines[i] != null ? p.lines[i] : "", 64);
+				}
+			},
+			buf -> {
+				int entityId = buf.readVarInt();
+				long posKey = buf.readLong();
+				String[] lines = new String[4];
+				for (int l = 0; l < 4; l++) {
+					lines[l] = buf.readUtf(64);
+				}
+				return new VesselSignUpdatePayload(entityId, posKey, lines);
+			}
+		);
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
 	public static void initialize() {
 		PayloadTypeRegistry.clientboundPlay().register(VesselSyncPayload.TYPE, VesselSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(RegionalWavePayload.TYPE, RegionalWavePayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(WeatherSyncPayload.TYPE, WeatherSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(TetherSyncPayload.TYPE, TetherSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(DebrisSyncPayload.TYPE, DebrisSyncPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(VesselSignSyncPayload.TYPE, VesselSignSyncPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(VesselSignOpenPayload.TYPE, VesselSignOpenPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(VesselControlPayload.TYPE, VesselControlPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(VesselRayPayload.TYPE, VesselRayPayload.CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(VesselSignUpdatePayload.TYPE, VesselSignUpdatePayload.CODEC);
+
+		ServerPlayNetworking.registerGlobalReceiver(VesselSignUpdatePayload.TYPE, (payload, context) -> {
+			context.server().execute(() -> {
+				Entity target = context.player().level().getEntity(payload.entityId());
+				if (target instanceof PhysicsVesselEntity vessel) {
+					vessel.setSignText(payload.posKey(), payload.lines());
+				}
+			});
+		});
 
 		ServerPlayNetworking.registerGlobalReceiver(VesselRayPayload.TYPE, (payload, context) -> {
 			context.server().execute(() -> {

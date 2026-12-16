@@ -184,8 +184,8 @@ public final class HullPocketHelper {
 	private static boolean isNonSealantFixture(BlockState state) {
 		Block b = state.getBlock();
 		return b instanceof LadderBlock
-			|| b instanceof TrapDoorBlock
-			|| b instanceof DoorBlock
+			|| (b instanceof TrapDoorBlock && state.getValue(TrapDoorBlock.OPEN))
+			|| (b instanceof DoorBlock && state.getValue(DoorBlock.OPEN))
 			|| b instanceof FenceGateBlock
 			|| b instanceof FenceBlock
 			|| b instanceof BaseTorchBlock

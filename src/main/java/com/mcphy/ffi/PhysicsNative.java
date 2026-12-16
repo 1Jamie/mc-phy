@@ -86,6 +86,7 @@ public final class PhysicsNative {
 	private static MethodHandle simApplyImpulseAtPoint;
 	private static MethodHandle simStep;
 	private static MethodHandle simStepWeather;
+	private static MethodHandle simAdvanceWeather;
 	private static MethodHandle simUpdateRegionalBed;
 	private static MethodHandle simReadRegionalWaves;
 	private static MethodHandle simSyncRegionalClusters;
@@ -178,6 +179,15 @@ public final class PhysicsNative {
 				ValueLayout.ADDRESS,
 				ValueLayout.JAVA_FLOAT,
 				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT
+			)
+		);
+		simAdvanceWeather = linker.downcallHandle(
+			lookup.find("sim_advance_weather").orElseThrow(),
+			FunctionDescriptor.ofVoid(
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT,
 				ValueLayout.JAVA_FLOAT,
 				ValueLayout.JAVA_FLOAT
 			)
@@ -640,6 +650,19 @@ public final class PhysicsNative {
 	) {
 		try {
 			simStepWeather.invokeExact(world, dt, boundaryHeights, rainLevel, thunderLevel);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simAdvanceWeather(
+		MemorySegment world,
+		float totalDt,
+		float rainLevel,
+		float thunderLevel
+	) {
+		try {
+			simAdvanceWeather.invokeExact(world, totalDt, rainLevel, thunderLevel);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}

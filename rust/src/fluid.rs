@@ -536,7 +536,7 @@ impl LocalFluid {
 
             if submerged_breaches > 0 && max_head > 0.0 && *flood < max_vol {
                 let inflow =
-                    (submerged_breaches as f32) * 0.65 * max_head.sqrt().max(0.15) * sub_dt;
+                    (submerged_breaches as f32) * 0.22 * max_head.sqrt().max(0.15) * sub_dt;
                 *flood = (*flood + inflow).min(max_vol);
             } else if drain_breaches > 0 && *flood > 0.0 {
                 let outflow = (drain_breaches as f32) * 0.65 * max_drain_head.sqrt() * sub_dt;
@@ -782,7 +782,7 @@ impl LocalFluid {
                     let coupling = if edge_dist <= 4 {
                         0.15 * (5 - edge_dist) as f32 * sub_dt * 10.0
                     } else if vessel_static {
-                        (2.5 * sub_dt).min(0.25)
+                        (6.0 * sub_dt).min(0.45)
                     } else {
                         (0.55 * sub_dt).min(0.05)
                     };

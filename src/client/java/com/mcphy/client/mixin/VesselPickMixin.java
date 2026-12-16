@@ -22,7 +22,7 @@ public abstract class VesselPickMixin {
 		CallbackInfoReturnable<HitResult> cir
 	) {
 		HitResult current = cir.getReturnValue();
-		if (!(current instanceof EntityHitResult ehr) || !(ehr.getEntity() instanceof PhysicsVesselEntity vessel)) {
+		if (!(current instanceof EntityHitResult ehr) || !(ehr.getEntity() instanceof PhysicsVesselEntity)) {
 			return;
 		}
 		LocalPlayer self = (LocalPlayer) (Object) this;
@@ -30,10 +30,21 @@ public abstract class VesselPickMixin {
 		Vec3 eye = cameraEntity.getEyePosition(partialTick);
 		Vec3 look = cameraEntity.getViewVector(partialTick);
 
-		float voxelDist = vessel.raycastClientVoxelDistance(eye, look, reach, partialTick);
-		HitResult worldHit = cameraEntity.pick(reach, partialTick, false);
+		PhysicsVesselEntity bestVessel = null;
+		float bestDist = Float.MAX_VALUE;
+		for (PhysicsVesselEntity candidate : self.level().getEntitiesOfClass(
+			PhysicsVesselEntity.class,
+			cameraEntity.getBoundingBox().inflate(reach + 24.0)
+		)) {
+			float d = candidate.raycastClientVoxelDistance(eye, look, reach, partialTick);
+			if (d >= 0.0f && d < bestDist) {
+				bestDist = d;
+				bestVessel = candidate;
+			}
+		}
 
-		if (voxelDist < 0.0f) {
+		HitResult worldHit = cameraEntity.pick(reach, partialTick, false);
+		if (bestVessel == null) {
 			// Aim ray missed all vessel voxels: fall back to the main world hit (e.g. pier fence post)
 			cir.setReturnValue(worldHit);
 			return;
@@ -41,9 +52,11 @@ public abstract class VesselPickMixin {
 
 		if (worldHit != null && worldHit.getType() != HitResult.Type.MISS) {
 			double worldDistSq = worldHit.getLocation().distanceToSqr(eye);
-			if (worldDistSq < (double) voxelDist * (double) voxelDist) {
+			if (worldDistSq < (double) bestDist * (double) bestDist) {
 				cir.setReturnValue(worldHit);
+				return;
 			}
 		}
+		cir.setReturnValue(new EntityHitResult(bestVessel, eye.add(look.scale(bestDist))));
 	}
 }
