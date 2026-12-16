@@ -13,7 +13,7 @@
     },
     "has_the_recipe": {
       "conditions": {
-        "recipe": "mc-phy:ballast_block"
+        "recipes": "mc-phy:ballast_block"
       },
       "trigger": "minecraft:recipe_unlocked"
     }

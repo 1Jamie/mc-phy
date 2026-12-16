@@ -13,7 +13,7 @@
     },
     "has_the_recipe": {
       "conditions": {
-        "recipe": "mc-phy:trim_ballast"
+        "recipes": "mc-phy:trim_ballast"
       },
       "trigger": "minecraft:recipe_unlocked"
     }

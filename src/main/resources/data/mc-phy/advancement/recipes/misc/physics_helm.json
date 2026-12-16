@@ -13,7 +13,7 @@
     },
     "has_the_recipe": {
       "conditions": {
-        "recipe": "mc-phy:physics_helm"
+        "recipes": "mc-phy:physics_helm"
       },
       "trigger": "minecraft:recipe_unlocked"
     }

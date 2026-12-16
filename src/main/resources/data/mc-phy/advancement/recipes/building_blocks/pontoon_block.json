@@ -13,7 +13,7 @@
     },
     "has_the_recipe": {
       "conditions": {
-        "recipe": "mc-phy:pontoon_block"
+        "recipes": "mc-phy:pontoon_block"
       },
       "trigger": "minecraft:recipe_unlocked"
     }

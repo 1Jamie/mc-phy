@@ -13,7 +13,7 @@
     },
     "has_the_recipe": {
       "conditions": {
-        "recipe": "mc-phy:aero_rod"
+        "recipes": "mc-phy:aero_rod"
       },
       "trigger": "minecraft:recipe_unlocked"
     }
