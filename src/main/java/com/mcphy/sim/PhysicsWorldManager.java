@@ -107,6 +107,7 @@ public final class PhysicsWorldManager {
 	private final Map<UUID, Float> playerPressureEma = new HashMap<>();
 	private final Map<UUID, float[]> playerLookCache = new HashMap<>();
 	private Path weatherSavePath;
+	private long lastDayTime = Long.MIN_VALUE;
 	private int tickCounter;
 	private int waveBroadcastAccum = 0;
 	private int activeClusterCount = 0;
@@ -584,8 +585,19 @@ public final class PhysicsWorldManager {
 
 		float rain = overworld.getRainLevel(1.0f);
 		float thunder = overworld.getThunderLevel(1.0f);
+		long curDayTime = overworld.getOverworldClockTime();
+		long skippedTicks = (lastDayTime != Long.MIN_VALUE) ? (curDayTime - lastDayTime - 1L) : 0L;
+		lastDayTime = curDayTime;
 		if (prof) {
 			tickStartNs = System.nanoTime();
+		}
+		if (skippedTicks > 1L) {
+			float remainingSec = Math.min(skippedTicks * 0.05f, 1200.0f);
+			while (remainingSec > 0.0f) {
+				float stepDt = Math.min(remainingSec, 2.0f);
+				PhysicsNative.simStepWeather(simWorld, stepDt, boundaryHeightSeg, rain, thunder);
+				remainingSec -= stepDt;
+			}
 		}
 		PhysicsNative.simStepWeather(simWorld, 0.05f, boundaryHeightSeg, rain, thunder);
 		stepDebris(overworld);
@@ -606,7 +618,7 @@ public final class PhysicsWorldManager {
 				}
 			}
 		}
-		if ((tickCounter % 10) == 0 && !overworld.players().isEmpty()) {
+		if ((tickCounter % 10 == 0 || skippedTicks > 1L) && !overworld.players().isEmpty()) {
 			if (prof) {
 				bcastStartNs = System.nanoTime();
 			}
