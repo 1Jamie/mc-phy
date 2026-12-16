@@ -1,0 +1,34 @@
+{
+  "parent": "mc-phy:root",
+  "display": {
+    "icon": {
+      "id": "mc-phy:physics_helm"
+    },
+    "title": {
+      "translate": "advancements.mc-phy.craft_helm.title"
+    },
+    "description": {
+      "translate": "advancements.mc-phy.craft_helm.description"
+    },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true
+  },
+  "criteria": {
+    "has_physics_helm": {
+      "conditions": {
+        "items": [
+          {
+            "items": "mc-phy:physics_helm"
+          }
+        ]
+      },
+      "trigger": "minecraft:inventory_changed"
+    }
+  },
+  "requirements": [
+    [
+      "has_physics_helm"
+    ]
+  ]
+}

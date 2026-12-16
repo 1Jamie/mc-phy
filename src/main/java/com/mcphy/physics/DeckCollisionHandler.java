@@ -288,6 +288,7 @@ public final class DeckCollisionHandler {
 			VESSEL_POSITIONS.put(v.getUUID(), new double[]{v.getX(), v.getY(), v.getZ()});
 		}
 		for (ServerPlayer player : level.players()) {
+			MooringHandler.clearIfNotHoldingLead(player);
 			SavedAnchor pending = PENDING_REATTACH.get(player.getUUID());
 			if (pending != null) {
 				if (!tryReattachPlayer(player, pending, vessels, level)) {
@@ -840,11 +841,15 @@ public final class DeckCollisionHandler {
 			Vector3f carriedWorld = new Vector3f(prevLocal).rotate(vesselRot).add(vesselPos);
 			Vector3f shipDelta = carriedWorld.sub(anchor.lastPlayerPos);
 
-			player.setPos(
-				player.getX() + shipDelta.x,
-				player.getY() + shipDelta.y,
-				player.getZ() + shipDelta.z
-			);
+			double moveDistSq = shipDelta.x * shipDelta.x + shipDelta.y * shipDelta.y + shipDelta.z * shipDelta.z;
+			if (moveDistSq > 1e-10
+				&& player.level().noCollision(player, player.getBoundingBox().move(shipDelta.x, shipDelta.y, shipDelta.z))) {
+				player.setPos(
+					player.getX() + shipDelta.x,
+					player.getY() + shipDelta.y,
+					player.getZ() + shipDelta.z
+				);
+			}
 
 			// Rotate player yaw along with the turning ship so facing stays relative to the hull
 			Vector3f curFwd = new Vector3f(0.0f, 0.0f, 1.0f).rotate(vesselRot);
@@ -980,7 +985,12 @@ public final class DeckCollisionHandler {
 		Vector3f resolvedLocal = depenetrateLocalXZ(player, vessel, new Vector3f(rx, ry, rz), playerHeight);
 		Vector3f resolvedWorld = new Vector3f(resolvedLocal).sub(com).rotate(vesselRot).add(vesselPos);
 
-		player.setPos(resolvedWorld.x, resolvedWorld.y, resolvedWorld.z);
+		double moveDx = resolvedWorld.x - player.getX();
+		double moveDy = resolvedWorld.y - player.getY();
+		double moveDz = resolvedWorld.z - player.getZ();
+		if (player.level().noCollision(player, player.getBoundingBox().move(moveDx, moveDy, moveDz))) {
+			player.setPos(resolvedWorld.x, resolvedWorld.y, resolvedWorld.z);
+		}
 		if (hitWallX || hitWallZ) {
 			player.horizontalCollision = true;
 		}

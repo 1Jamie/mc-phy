@@ -15,6 +15,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
+import net.minecraft.world.level.block.BaseTorchBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ButtonBlock;
@@ -23,6 +24,7 @@ import net.minecraft.world.level.block.LecternBlock;
 import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.LightningRodBlock;
 import net.minecraft.world.level.block.RepeaterBlock;
+import net.minecraft.world.level.block.TorchBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
@@ -239,7 +241,7 @@ public class PhysicsHelmBlock extends Block {
 	}
 
 	public static int flagsFor(BlockState state, int ly, BlockState belowState) {
-		int flags = state.is(Blocks.REDSTONE_WIRE) ? 0 : FLAG_SOLID;
+		int flags = (state.is(Blocks.REDSTONE_WIRE) || state.getBlock() instanceof BaseTorchBlock) ? 0 : FLAG_SOLID;
 		if (state.is(ModBlocks.PHYSICS_HELM)) {
 			flags |= FLAG_HELM;
 		}
@@ -580,7 +582,8 @@ public class PhysicsHelmBlock extends Block {
 			|| state.is(Blocks.REDSTONE_WIRE)
 			|| state.is(Blocks.REDSTONE_BLOCK)
 			|| state.is(Blocks.GRINDSTONE)
-			|| state.getBlock() instanceof LightningRodBlock;
+			|| state.getBlock() instanceof LightningRodBlock
+			|| state.getBlock() instanceof BaseTorchBlock;
 	}
 
 	private static boolean isIgnoredForConnectivity(ServerLevel level, BlockPos pos, BlockState state) {
@@ -609,7 +612,7 @@ public class PhysicsHelmBlock extends Block {
 		if (state.is(Blocks.END_ROD) || state.is(ModBlocks.AERO_ROD)) {
 			return 0.45f;
 		}
-		if (state.is(Blocks.REDSTONE_WIRE)) {
+		if (state.is(Blocks.REDSTONE_WIRE) || state.getBlock() instanceof BaseTorchBlock) {
 			return 0.02f;
 		}
 		if (state.getBlock() instanceof LeverBlock

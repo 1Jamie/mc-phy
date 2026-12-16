@@ -1,0 +1,41 @@
+{
+  "display": {
+    "icon": {
+      "id": "mc-phy:physics_helm"
+    },
+    "title": {
+      "translate": "advancements.mc-phy.root.title"
+    },
+    "description": {
+      "translate": "advancements.mc-phy.root.description"
+    },
+    "background": "minecraft:gui/advancements/backgrounds/stone",
+    "show_toast": false,
+    "announce_to_chat": false
+  },
+  "criteria": {
+    "has_mc_phy_item": {
+      "conditions": {
+        "items": [
+          {
+            "items": [
+              "mc-phy:physics_helm",
+              "mc-phy:pontoon_block",
+              "mc-phy:ballast_block",
+              "mc-phy:anchor_block",
+              "mc-phy:lift_balloon",
+              "mc-phy:trim_ballast",
+              "mc-phy:aero_rod"
+            ]
+          }
+        ]
+      },
+      "trigger": "minecraft:inventory_changed"
+    }
+  },
+  "requirements": [
+    [
+      "has_mc_phy_item"
+    ]
+  ]
+}

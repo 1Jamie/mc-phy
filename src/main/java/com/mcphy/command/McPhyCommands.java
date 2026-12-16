@@ -1,5 +1,6 @@
 package com.mcphy.command;
 
+import com.mcphy.PerfProfiler;
 import com.mcphy.sim.PhysicsWorldManager;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.FloatArgumentType;
@@ -44,6 +45,25 @@ public final class McPhyCommands {
 						.then(stormSubcommand("cold_front", (byte) 4, 160.0f, 1.0f))
 						.then(stormSubcommand("supercell", (byte) 5, 100.0f, 1.2f))
 						.then(stormSubcommand("super_cyclone", (byte) 6, 180.0f, 1.6f))))
+					.then(Commands.literal("perf")
+						.then(Commands.literal("on")
+							.executes(ctx -> {
+								PerfProfiler.setEnabled(true);
+								ctx.getSource().sendSuccess(() -> Component.literal("MC-Phy perf logging enabled (logs every 200 ticks / 300 frames)."), false);
+								return 1;
+							}))
+						.then(Commands.literal("off")
+							.executes(ctx -> {
+								PerfProfiler.setEnabled(false);
+								ctx.getSource().sendSuccess(() -> Component.literal("MC-Phy perf logging disabled."), false);
+								return 1;
+							}))
+						.then(Commands.literal("status")
+							.executes(ctx -> {
+								CommandSourceStack src = ctx.getSource();
+								src.sendSuccess(() -> Component.literal("MC-Phy perf logging is " + (PerfProfiler.isEnabled() ? "ON" : "OFF")), false);
+								return 1;
+							})))
 		);
 	}
 

@@ -1,5 +1,6 @@
 package com.mcphy.client.render;
 
+import com.mcphy.PerfProfiler;
 import com.mcphy.client.weather.WeatherClientState;
 import com.mcphy.network.ModPayloads;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -41,6 +42,13 @@ public final class StormCloudRenderer {
 	private static long lastFrameNanos = 0L;
 	private static double cloudDriftX = 0.0;
 	private static double cloudDriftZ = 0.0;
+	private static int lastGridOriginX = Integer.MIN_VALUE;
+	private static int lastGridOriginZ = Integer.MIN_VALUE;
+	private static long lastGridRebuildMs = 0L;
+	private static double lastGridDriftX = 0.0;
+	private static double lastGridDriftZ = 0.0;
+	private static Object lastGridLevel = null;
+	private static boolean lastGridHasVisibleClouds = true;
 
 	private StormCloudRenderer() {
 	}
@@ -52,6 +60,8 @@ public final class StormCloudRenderer {
 	private static void onCollectSubmits(LevelRenderContext context) {
 		Minecraft mc = Minecraft.getInstance();
 		if (mc.level == null || mc.player == null || !WeatherClientState.hasData()) {
+			lastGridRebuildMs = 0L;
+			lastGridLevel = null;
 			return;
 		}
 		Vec3 cam = context.levelState().cameraRenderState.pos;
@@ -79,6 +89,7 @@ public final class StormCloudRenderer {
 		TextureAtlasSprite sprite = mc.getAtlasManager()
 			.getAtlasOrThrow(AtlasIds.BLOCKS)
 			.getSprite(CLOUD_TEX_ID);
+		long profT0 = PerfProfiler.isEnabled() ? System.nanoTime() : 0L;
 		float u0 = sprite.getU0();
 		float u1 = sprite.getU1();
 		float v0 = sprite.getV0();
@@ -102,42 +113,57 @@ public final class StormCloudRenderer {
 
 		float[] density = CLOUD_DENSITY;
 		float[] storminess = CLOUD_STORMINESS;
-		int cellCount = cells.size();
-		if (cellCount > cellDirX.length) {
-			cellDirX = new float[cellCount];
-			cellDirZ = new float[cellCount];
-			cellPerpX = new float[cellCount];
-			cellPerpZ = new float[cellCount];
-		}
-		for (int ci = 0; ci < cellCount; ci++) {
-			ModPayloads.StormCellInfo c = cells.get(ci);
-			if (c.kind() == 1 || c.kind() == 4 || c.kind() == 5) {
-				float vLen = (float) Math.hypot(c.velX(), c.velZ());
-				float dirX = vLen > 1e-4f ? c.velX() / vLen : 1.0f;
-				float dirZ = vLen > 1e-4f ? c.velZ() / vLen : 0.0f;
-				cellDirX[ci] = dirX;
-				cellDirZ[ci] = dirZ;
-				cellPerpX[ci] = -dirZ;
-				cellPerpZ[ci] = dirX;
+		long nowMs = System.currentTimeMillis();
+		boolean needRebuild = mc.level != lastGridLevel
+			|| originCellX != lastGridOriginX
+			|| originCellZ != lastGridOriginZ
+			|| (nowMs - lastGridRebuildMs) >= 50L;
+
+		if (needRebuild) {
+			lastGridOriginX = originCellX;
+			lastGridOriginZ = originCellZ;
+			lastGridRebuildMs = nowMs;
+			lastGridDriftX = cloudDriftX;
+			lastGridDriftZ = cloudDriftZ;
+			lastGridLevel = mc.level;
+
+			int cellCount = cells.size();
+			if (cellCount > cellDirX.length) {
+				cellDirX = new float[cellCount];
+				cellDirZ = new float[cellCount];
+				cellPerpX = new float[cellCount];
+				cellPerpZ = new float[cellCount];
 			}
-		}
-		float driftX = (float) cloudDriftX;
-		float driftZ = (float) cloudDriftZ;
+			for (int ci = 0; ci < cellCount; ci++) {
+				ModPayloads.StormCellInfo c = cells.get(ci);
+				if (c.kind() == 1 || c.kind() == 4 || c.kind() == 5) {
+					float vLen = (float) Math.hypot(c.velX(), c.velZ());
+					float dirX = vLen > 1e-4f ? c.velX() / vLen : 1.0f;
+					float dirZ = vLen > 1e-4f ? c.velZ() / vLen : 0.0f;
+					cellDirX[ci] = dirX;
+					cellDirZ[ci] = dirZ;
+					cellPerpX[ci] = -dirZ;
+					cellPerpZ[ci] = dirX;
+				}
+			}
+			float driftX = (float) lastGridDriftX;
+			float driftZ = (float) lastGridDriftZ;
+			boolean anyVisible = false;
 
-		for (int vx = 0; vx < vSize; vx++) {
-			float wx = (originCellX + vx) * CELL_SIZE;
-			for (int vz = 0; vz < vSize; vz++) {
-				float wz = (originCellZ + vz) * CELL_SIZE;
+			for (int vx = 0; vx < vSize; vx++) {
+				float wx = (originCellX + vx) * CELL_SIZE;
+				for (int vz = 0; vz < vSize; vz++) {
+					float wz = (originCellZ + vz) * CELL_SIZE;
 
-				// Fair-weather scattered cumulus noise + fine cloud detail octave (same drift frame)
-				float sx = (wx - driftX) * 0.0085f;
-				float sz = (wz - driftZ) * 0.0085f;
-				float n1 = valueNoise(sx, sz);
-				float n2 = valueNoise(sx * 2.3f + 17.3f, sz * 2.3f - 9.1f);
-				float n3 = valueNoise(sx * 4.7f - 31.7f, sz * 4.7f + 13.4f);
-				float baseCloud = Math.max(0.0f, (n1 * 0.62f + n2 * 0.26f + n3 * 0.12f) - 0.50f) * 2.1f;
-				float d = Math.min(0.70f, baseCloud);
-				float st = 0.0f;
+					// Fair-weather scattered cumulus noise + fine cloud detail octave (same drift frame)
+					float sx = (wx - driftX) * 0.0085f;
+					float sz = (wz - driftZ) * 0.0085f;
+					float n1 = valueNoise(sx, sz);
+					float n2 = valueNoise(sx * 2.3f + 17.3f, sz * 2.3f - 9.1f);
+					float n3 = valueNoise(sx * 4.7f - 31.7f, sz * 4.7f + 13.4f);
+					float baseCloud = Math.max(0.0f, (n1 * 0.62f + n2 * 0.26f + n3 * 0.12f) - 0.50f) * 2.1f;
+					float d = Math.min(0.70f, baseCloud);
+					float st = 0.0f;
 
 				for (int ci = 0; ci < cellCount; ci++) {
 					ModPayloads.StormCellInfo c = cells.get(ci);
@@ -229,16 +255,29 @@ public final class StormCloudRenderer {
 				int idx = vx * vSize + vz;
 				density[idx] = d;
 				storminess[idx] = st;
+				if (d > 0.08f) {
+					anyVisible = true;
+				}
 			}
 		}
+		lastGridHasVisibleClouds = anyVisible;
+		}
+		if (!lastGridHasVisibleClouds) {
+			if (profT0 != 0L) {
+				PerfProfiler.recordCloud(System.nanoTime() - profT0);
+			}
+			return;
+		}
 
+		float driftOffX = (float) (cloudDriftX - lastGridDriftX);
+		float driftOffZ = (float) (cloudDriftZ - lastGridDriftZ);
 		float maxCloudDist = GRID_RADIUS * CELL_SIZE * 0.98f;
 		float fadeStart = maxCloudDist * 0.88f;
 
 		Matrix4f mat = pose.pose();
 		int fullLight = LightCoordsUtil.pack(15, 15);
 		for (int gx = 0; gx < size; gx++) {
-			float x0 = (originCellX + gx) * CELL_SIZE;
+			float x0 = (originCellX + gx) * CELL_SIZE + driftOffX;
 			float x1 = x0 + CELL_SIZE;
 			for (int gz = 0; gz < size; gz++) {
 				int i00 = gx * vSize + gz;
@@ -250,7 +289,7 @@ public final class StormCloudRenderer {
 				if (d00 <= 0.08f && d01 <= 0.08f && d11 <= 0.08f && d10 <= 0.08f) {
 					continue;
 				}
-				float z0 = (originCellZ + gz) * CELL_SIZE;
+				float z0 = (originCellZ + gz) * CELL_SIZE + driftOffZ;
 				float z1 = z0 + CELL_SIZE;
 
 				float f00 = 1.0f - smoothstep(fadeStart, maxCloudDist, (float) Math.hypot(x0 - camX, z0 - camZ));
@@ -286,6 +325,9 @@ public final class StormCloudRenderer {
 					emitCloudVertex(vc, mat, pose, x1, y1_10, z0, u1, v0, d10, st10, sunFactor, flash, f10, false, fullLight, 0, 1, 0);
 				}
 			}
+		}
+		if (profT0 != 0L) {
+			PerfProfiler.recordCloud(System.nanoTime() - profT0);
 		}
 	}
 

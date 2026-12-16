@@ -110,10 +110,18 @@ public class McPhyClientMod implements ClientModInitializer {
 			if (!client.isPaused() && client.gameMode != null && client.options.keyAttack.isDown()
 				&& client.hitResult instanceof EntityHitResult ehr
 				&& ehr.getEntity() instanceof PhysicsVesselEntity vessel) {
-				int interval = client.player.getAbilities().instabuild ? 5 : 2;
+				int interval = client.player.getAbilities().instabuild ? 5 : 1;
 				vesselMineCooldown++;
 				if (vesselMineCooldown >= interval) {
+					sendClientVesselRay(client.player, vessel);
 					client.gameMode.attack(client.player, vessel);
+					if (!client.player.isSwinging()) {
+						client.player.swing(
+							net.minecraft.world.InteractionHand.MAIN_HAND,
+							net.minecraft.world.item.component.SwingAnimation.DEFAULT,
+							false
+						);
+					}
 					vesselMineCooldown = 0;
 				}
 			} else {

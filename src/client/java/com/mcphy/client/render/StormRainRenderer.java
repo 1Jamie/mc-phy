@@ -1,9 +1,11 @@
 package com.mcphy.client.render;
 
+import com.mcphy.PerfProfiler;
 import com.mcphy.client.weather.WeatherClientState;
 import com.mcphy.entity.PhysicsVesselEntity;
 import com.mcphy.network.ModPayloads;
 import com.mcphy.physics.HullPocketHelper;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
@@ -23,9 +25,7 @@ import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Renders wind-sheared, swirling rain curtains driven by WeatherClientState's local
@@ -33,6 +33,10 @@ import java.util.Map;
  */
 public final class StormRainRenderer {
 	private static final Identifier RAIN_TEX = Identifier.withDefaultNamespace("textures/environment/rain.png");
+
+	private static final Long2IntOpenHashMap ROOF_BY_COL = new Long2IntOpenHashMap();
+
+	static { ROOF_BY_COL.defaultReturnValue(Integer.MIN_VALUE); }
 
 	private StormRainRenderer() {
 	}
@@ -80,11 +84,12 @@ public final class StormRainRenderer {
 		float camZ,
 		float rain
 	) {
+		long profT0 = PerfProfiler.isEnabled() ? System.nanoTime() : 0L;
 		List<PhysicsVesselEntity> vessels = mc.level.getEntitiesOfClass(
 			PhysicsVesselEntity.class,
 			new AABB(camX - 24.0, camY - 24.0, camZ - 24.0, camX + 24.0, camY + 24.0, camZ + 24.0)
 		);
-		Map<Long, Integer> roofByCol = new HashMap<>();
+		ROOF_BY_COL.clear();
 		Vector3f rWorld = new Vector3f();
 		Quaternionf rot = new Quaternionf();
 		for (PhysicsVesselEntity v : vessels) {
@@ -105,9 +110,9 @@ public final class StormRainRenderer {
 				int wz = (int) Math.floor(vz + rWorld.z);
 				int wy = (int) Math.ceil(vy + rWorld.y);
 				long key = HullPocketHelper.packXZ(wx, wz);
-				Integer prev = roofByCol.get(key);
-				if (prev == null || wy > prev) {
-					roofByCol.put(key, wy);
+				int prev = ROOF_BY_COL.get(key);
+				if (prev == Integer.MIN_VALUE || wy > prev) {
+					ROOF_BY_COL.put(key, wy);
 				}
 			}
 		}
@@ -151,8 +156,8 @@ public final class StormRainRenderer {
 				}
 
 				int terrainY = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz);
-				Integer roofY = roofByCol.get(HullPocketHelper.packXZ(wx, wz));
-				int bottomY = roofY != null ? Math.max(terrainY, roofY) : terrainY;
+				int roofY = ROOF_BY_COL.get(HullPocketHelper.packXZ(wx, wz));
+				int bottomY = roofY != Integer.MIN_VALUE ? Math.max(terrainY, roofY) : terrainY;
 				float yBot = Math.max(bottomY, camY - 9.0f);
 				float yTop = camY + 11.0f;
 				if (yTop <= yBot + 0.5f) {
@@ -205,6 +210,9 @@ public final class StormRainRenderer {
 					px - halfW + topShiftX, yTop, pz + halfW + topShiftZ,
 					0.0f, 1.0f, v0 + 0.35f, v1 + 0.35f, alpha, light);
 			}
+		}
+		if (profT0 != 0L) {
+			PerfProfiler.recordRain(System.nanoTime() - profT0);
 		}
 	}
 

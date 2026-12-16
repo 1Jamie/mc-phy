@@ -49,21 +49,27 @@ public final class MooringHandler {
 
 	public static void initialize() {
 		UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
+			if (hand == net.minecraft.world.InteractionHand.OFF_HAND && player.getMainHandItem().is(Items.LEAD)) {
+				return InteractionResult.FAIL;
+			}
+			BlockPos pos = hitResult.getBlockPos();
+			BlockState state = world.getBlockState(pos);
+			if (!isMooringPost(state)) {
+				return InteractionResult.PASS;
+			}
+
+			ItemStack held = player.getItemInHand(hand);
 			if (!(world instanceof ServerLevel serverLevel)) {
+				// Prevent client-side off-hand (e.g. torch placement) from firing when clicking a mooring post with a lead
+				if (held.is(Items.LEAD) || held.isEmpty() || player.isShiftKeyDown()) {
+					return InteractionResult.SUCCESS;
+				}
 				return InteractionResult.PASS;
 			}
 			PhysicsWorldManager mgr = PhysicsWorldManager.get(serverLevel.getServer());
 			if (mgr == null) {
 				return InteractionResult.PASS;
 			}
-
-			BlockPos pos = hitResult.getBlockPos();
-			BlockState state = serverLevel.getBlockState(pos);
-			if (!isMooringPost(state)) {
-				return InteractionResult.PASS;
-			}
-
-			ItemStack held = player.getItemInHand(hand);
 			PendingAttachment pending = PENDING.get(player.getUUID());
 			if (pending != null && held.is(Items.LEAD)) {
 				if (!(serverLevel.getEntity(pending.entityId()) instanceof PhysicsVesselEntity vessel)) {
@@ -173,6 +179,15 @@ public final class MooringHandler {
 		level.playSound(null, vessel.getX(), vessel.getY(), vessel.getZ(), SoundEvents.LEAD_TIED, SoundSource.PLAYERS, 0.7f, 1.2f);
 		player.sendOverlayMessage(Component.literal("Lead attached — click a fence/post to moor, or another ship to tow"));
 		return true;
+	}
+
+	public static void clearIfNotHoldingLead(Player player) {
+		if (PENDING.containsKey(player.getUUID())
+			&& !player.getMainHandItem().is(Items.LEAD)
+			&& !player.getOffhandItem().is(Items.LEAD)) {
+			PENDING.remove(player.getUUID());
+			player.sendOverlayMessage(Component.literal("Mooring cancelled"));
+		}
 	}
 
 	private static boolean isMooringPost(BlockState state) {

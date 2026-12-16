@@ -1,5 +1,6 @@
 package com.mcphy.sim;
 
+import com.mcphy.PerfProfiler;
 import com.mcphy.block.PhysicsHelmBlock;
 import com.mcphy.entity.PhysicsVesselEntity;
 import com.mcphy.ffi.PhysicsNative;
@@ -104,6 +105,7 @@ public final class PhysicsWorldManager {
 	private final Map<Integer, Long> tetherBodyA = new HashMap<>();
 	private final Map<Integer, Long> tetherBodyB = new HashMap<>();
 	private final Map<UUID, Float> playerPressureEma = new HashMap<>();
+	private final Map<UUID, float[]> playerLookCache = new HashMap<>();
 	private Path weatherSavePath;
 	private int tickCounter;
 	private int waveBroadcastAccum = 0;
@@ -566,7 +568,15 @@ public final class PhysicsWorldManager {
 			return;
 		}
 
+		boolean prof = PerfProfiler.isEnabled();
+		long tickStartNs = prof ? System.nanoTime() : -1L;
+		long bcastStartNs = -1L;
+		long bedNs = 0L, terrainNs = 0L, simNs = 0L, bcastNs = 0L, deckNs = 0L;
+
 		syncRegionalBed(overworld);
+		if (prof) {
+			bedNs = System.nanoTime() - tickStartNs;
+		}
 		if (!vessels.isEmpty()) {
 			syncTerrainColliders();
 			sampleAmbientWaterLevel();
@@ -574,19 +584,37 @@ public final class PhysicsWorldManager {
 
 		float rain = overworld.getRainLevel(1.0f);
 		float thunder = overworld.getThunderLevel(1.0f);
+		if (prof) {
+			tickStartNs = System.nanoTime();
+		}
 		PhysicsNative.simStepWeather(simWorld, 0.05f, boundaryHeightSeg, rain, thunder);
 		stepDebris(overworld);
+		if (prof) {
+			simNs = System.nanoTime() - tickStartNs;
+		}
 
 		if (!overworld.players().isEmpty()) {
 			waveBroadcastAccum++;
 			if (waveBroadcastAccum >= WAVE_BROADCAST_INTERVAL_TICKS) {
 				waveBroadcastAccum = 0;
+				if (prof) {
+					bcastStartNs = System.nanoTime();
+				}
 				broadcastRegionalWaves(overworld);
+				if (prof) {
+					bcastNs = System.nanoTime() - bcastStartNs;
+				}
 			}
 		}
 		if ((tickCounter % 10) == 0 && !overworld.players().isEmpty()) {
+			if (prof) {
+				bcastStartNs = System.nanoTime();
+			}
 			broadcastWeather(overworld);
 			syncSnappedTethers(overworld);
+			if (prof) {
+				bcastNs = System.nanoTime() - bcastStartNs;
+			}
 		}
 		if ((tickCounter % 600) == 0) {
 			saveWeather();
@@ -595,6 +623,11 @@ public final class PhysicsWorldManager {
 		if (vessels.isEmpty()) {
 			for (ServerLevel level : server.getAllLevels()) {
 				DeckCollisionHandler.tickPlayers(level, vessels.values());
+			}
+			if (prof) {
+				deckNs = System.nanoTime() - tickStartNs;
+				PerfProfiler.recordServer(
+					System.nanoTime() - tickStartNs, bedNs, terrainNs, simNs, bcastNs, deckNs, vessels.size());
 			}
 			return;
 		}
@@ -663,6 +696,11 @@ public final class PhysicsWorldManager {
 		for (ServerLevel level : server.getAllLevels()) {
 			DeckCollisionHandler.tickPlayers(level, vessels.values());
 		}
+		if (prof) {
+			deckNs = System.nanoTime() - tickStartNs;
+			PerfProfiler.recordServer(
+				System.nanoTime() - tickStartNs, bedNs, terrainNs, simNs, bcastNs, deckNs, vessels.size());
+		}
 	}
 
 	private void syncRegionalBed(ServerLevel level) {
@@ -691,6 +729,37 @@ public final class PhysicsWorldManager {
 		activeClusterCount = PhysicsNative.simSyncRegionalClusters(
 			simWorld, regAnchorsSeg, anchorCount, regCentersSeg, MAX_CLUSTERS
 		);
+
+		// Track per-player horizontal look direction via ServerPlayer.getLookAngle()
+		// entry = { lastLookX, lastLookZ, rotatedThisTick (1f if yaw changed > ~7.5 deg) }
+		for (ServerPlayer player : level.players()) {
+			Vec3 look = player.getLookAngle();
+			double hLen = Math.hypot(look.x, look.z);
+			if (hLen < 1e-4) {
+				float[] prev = playerLookCache.get(player.getUUID());
+				if (prev != null) {
+					prev[2] = 0.0f;
+				}
+				continue;
+			}
+			float lx = (float) (look.x / hLen);
+			float lz = (float) (look.z / hLen);
+			UUID uuid = player.getUUID();
+			float[] cached = playerLookCache.get(uuid);
+			if (cached == null) {
+				playerLookCache.put(uuid, new float[] { lx, lz, 1.0f });
+			} else {
+				float dot = cached[0] * lx + cached[1] * lz;
+				if (dot < 0.991f) { // > ~7.68 degrees
+					cached[0] = lx;
+					cached[1] = lz;
+					cached[2] = 1.0f;
+				} else {
+					cached[2] = 0.0f;
+				}
+			}
+		}
+
 		float seaLevel = boundaryHeightSeg.get(ValueLayout.JAVA_FLOAT, 0);
 		int minAnchorY = (int) Math.floor(seaLevel);
 		int maxAnchorY = (int) Math.floor(seaLevel);
@@ -705,6 +774,7 @@ public final class PhysicsWorldManager {
 		int coarseHalfSpan = (COARSE_SIZE * COARSE_STEP) / 2;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		int panBoostRemaining = 2;
 		boolean wasPendingResync = pendingBedResync;
 		pendingBedResync = false;
 
@@ -725,27 +795,69 @@ public final class PhysicsWorldManager {
 			int ox = Math.floorDiv(cx - half, 16) * 16;
 			int oz = Math.floorDiv(cz - half, 16) * 16;
 			boolean moved = ox != lastClusterOx[c] || oz != lastClusterOz[c];
-			if (!moved && !wasPendingResync && ((tickCounter + c * 3) % 20) != 1) {
-				continue;
-			}
-			if (moved) {
-				// Ensure newly entered 16-block border chunks are scanned in the same tick
-				chunkScanBudget = Math.max(chunkScanBudget, (REGIONAL_SIZE / 16) * 2 + 2);
-			}
-			lastClusterOx[c] = ox;
-			lastClusterOz[c] = oz;
 
 			int cox = Math.floorDiv(cx - coarseHalfSpan, 16) * 16;
 			int coz = Math.floorDiv(cz - coarseHalfSpan, 16) * 16;
-
-			// Scan pending/expired chunks strictly closest-first from the player so nearby shorelines
-			// never stall behind distant chunks in the scan budget.
 			int pCx = cx >> 4;
 			int pCz = cz >> 4;
 			int scanMinCx = cox >> 4;
 			int scanMaxCx = (cox + COARSE_SIZE * COARSE_STEP - 1) >> 4;
 			int scanMinCz = coz >> 4;
 			int scanMaxCz = (coz + COARSE_SIZE * COARSE_STEP - 1) >> 4;
+
+			// Reverse-frustum pan wakeup: if a nearby player rotated >7.5 deg this tick and has
+			// unscanned/expired chunks in their view cone, trigger resync and cap pan boost at +2.
+			boolean panWakeup = false;
+			if (!moved && !wasPendingResync) {
+				for (ServerPlayer player : level.players()) {
+					double pdx = player.getX() - cx;
+					double pdz = player.getZ() - cz;
+					if (pdx * pdx + pdz * pdz > 140.0 * 140.0) {
+						continue;
+					}
+					float[] lk = playerLookCache.get(player.getUUID());
+					if (lk == null || lk[2] < 0.5f) {
+						continue;
+					}
+					for (int scx = scanMinCx; scx <= scanMaxCx && !panWakeup; scx++) {
+						for (int scz = scanMinCz; scz <= scanMaxCz; scz++) {
+							if (!level.hasChunk(scx, scz)) {
+								continue;
+							}
+							long sk = ((long) scx << 32) | (scz & 0xFFFFFFFFL);
+							CachedChunk existing = terrainCache.get(sk);
+							if (existing != null && (tickCounter - existing.lastRefreshTick) < 100
+								&& existing.minY <= deepMinY && existing.maxY >= maxY) {
+								continue;
+							}
+							if (isChunkInCone(scx, scz, player.getX(), player.getZ(), lk[0], lk[1])) {
+								panWakeup = true;
+								pendingBedResync = true;
+								break;
+							}
+						}
+					}
+					if (panWakeup) {
+						break;
+					}
+				}
+			}
+
+			if (!moved && !wasPendingResync && !panWakeup && ((tickCounter + c * 3) % 20) != 1) {
+				continue;
+			}
+			if (moved) {
+				// Ensure newly entered 16-block border chunks are scanned in the same tick
+				chunkScanBudget = Math.max(chunkScanBudget, (REGIONAL_SIZE / 16) * 2 + 2);
+			} else if (panWakeup && panBoostRemaining > 0) {
+				chunkScanBudget += panBoostRemaining;
+				panBoostRemaining = 0;
+			}
+			lastClusterOx[c] = ox;
+			lastClusterOz[c] = oz;
+
+			// Scan pending/expired chunks with view-cone priority, closest-first within each group,
+			// so visible shorelines wake up promptly without stalling behind off-screen chunks.
 			int scanCandCount = 0;
 			for (int scx = scanMinCx; scx <= scanMaxCx; scx++) {
 				int dx = scx - pCx;
@@ -761,9 +873,10 @@ public final class PhysicsWorldManager {
 					}
 					if (scanCandCount < scanCandX.length) {
 						int dz = scz - pCz;
+						boolean inCone = isChunkInAnyPlayerCone(level, scx, scz, cx, cz);
 						scanCandX[scanCandCount] = scx;
 						scanCandZ[scanCandCount] = scz;
-						scanCandDistSq[scanCandCount] = dx * dx + dz * dz;
+						scanCandDistSq[scanCandCount] = (dx * dx + dz * dz) + (inCone ? 0 : 1_000_000);
 						scanCandCount++;
 					}
 				}
@@ -1126,6 +1239,38 @@ public final class PhysicsWorldManager {
 				seaLevel
 			);
 		}
+	}
+
+	private boolean isChunkInAnyPlayerCone(ServerLevel level, int chunkX, int chunkZ, int clusterCx, int clusterCz) {
+		for (ServerPlayer player : level.players()) {
+			double pdx = player.getX() - clusterCx;
+			double pdz = player.getZ() - clusterCz;
+			if (pdx * pdx + pdz * pdz > 140.0 * 140.0) {
+				continue;
+			}
+			float[] lk = playerLookCache.get(player.getUUID());
+			if (lk == null) {
+				continue;
+			}
+			if (isChunkInCone(chunkX, chunkZ, player.getX(), player.getZ(), lk[0], lk[1])) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean isChunkInCone(int chunkX, int chunkZ, double playerX, double playerZ, float lookX, float lookZ) {
+		double relX = (chunkX * 16.0 + 8.0) - playerX;
+		double relZ = (chunkZ * 16.0 + 8.0) - playerZ;
+		double fwdDot = relX * lookX + relZ * lookZ;
+		if (fwdDot < -20.0) {
+			return false;
+		}
+		if (fwdDot <= 16.0) {
+			return true;
+		}
+		double sideDot = Math.abs(relX * (-lookZ) + relZ * lookX);
+		return sideDot <= fwdDot * 1.65 + 24.0;
 	}
 
 	private CachedChunk getOrScanChunk(
@@ -1592,6 +1737,7 @@ public final class PhysicsWorldManager {
 		int samples = 0;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		int panBoostRemaining = 2;
 		boolean wasPendingResync = pendingBedResync;
 		pendingBedResync = false;
 		BlockPos.MutableBlockPos above = new BlockPos.MutableBlockPos();
@@ -1633,6 +1779,7 @@ public final class PhysicsWorldManager {
 		int count = 0;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		int panBoostRemaining = 2;
 		boolean wasPendingResync = pendingBedResync;
 		pendingBedResync = false;
 		BlockPos.MutableBlockPos neighbor = new BlockPos.MutableBlockPos();

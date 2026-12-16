@@ -1964,6 +1964,48 @@ mod tests {
     }
 
     #[test]
+    fn near_shore_cup_trapped_y_attenuates_while_inland_cup_retains_spill() {
+        unsafe {
+            let world_ptr = sim_create(19);
+            let world = &mut *world_ptr;
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![54.0f32; len];
+            let sea = 62.8889f32;
+            // Ocean at x < 40; 1-block coastal berm at x = 40 (63.6), near-shore depression at x = 41 (63.0),
+            // inland berm at x = 42 (63.6), inland depression at x = 43 (63.0), dry land at x >= 44 (66.0).
+            for z in 0..n {
+                let is_edge_z = z == 0 || z == n - 1;
+                bed[40 * n + z] = if is_edge_z { 66.0 } else { 63.6 };
+                bed[41 * n + z] = if is_edge_z { 66.0 } else { 63.0 };
+                bed[42 * n + z] = if is_edge_z { 66.0 } else { 63.6 };
+                bed[43 * n + z] = if is_edge_z { 66.0 } else { 63.0 };
+                for x in 44..n {
+                    bed[x * n + z] = 66.0;
+                }
+            }
+            let grid = world.regional_water.primary_mut();
+            grid.update_bed(0, 0, &bed, None, sea);
+
+            let mid = n / 2;
+            let near_spill = grid.spill_y[41 * n + mid];
+            let inland_spill = grid.spill_y[43 * n + mid];
+            assert!(
+                near_spill <= 63.0 + 0.25,
+                "near-shore cup spill_y should be attenuated near shoreline: near_spill={}",
+                near_spill
+            );
+            assert!(
+                (inland_spill - 63.6).abs() < 1e-4,
+                "inland 5-sided cup should retain full spill_y=63.6: got {}",
+                inland_spill
+            );
+
+            sim_destroy(world_ptr);
+        }
+    }
+
+    #[test]
     fn enclosed_puddle_stays_calm_while_ocean_surges() {
         unsafe {
             let world_ptr = sim_create(11);

@@ -13,8 +13,8 @@ use crate::{ControlInput, VoxelInput};
 const WATER_DENSITY: f32 = 1.0;
 const GRAVITY: f32 = 9.81;
 const CD_FORWARD: f32 = 0.25;
-const CD_LATERAL: f32 = 2.0;
-const CD_BALLAST_LATERAL: f32 = 3.2;
+const CD_LATERAL: f32 = 1.45;
+const CD_BALLAST_LATERAL: f32 = 2.6;
 const CD_VERTICAL: f32 = 2.2;
 const DEFAULT_SEA_LEVEL: f32 = 63.0;
 const HF_PAD: i32 = 12;
@@ -229,7 +229,7 @@ impl LocalFluid {
                     let form_z = if is_foil_blade { 0.35 } else { (lead_z * 0.72 + trail_z * 0.22).max(0.22) };
                     let form_x = if is_foil_blade { 0.35 } else { (lead_x * 0.72 + trail_x * 0.22).max(0.22) };
 
-                    let cd_fwd = CD_FORWARD * form_z;
+                    let cd_fwd = CD_FORWARD * hull.lateral_track_z * form_z;
                     let cd_lat = if (v.flags & FLAG_BALLAST) != 0 {
                         CD_BALLAST_LATERAL
                     } else {
@@ -278,7 +278,8 @@ impl LocalFluid {
                     let power_scale = prop_power_scale(v.flags);
                     let v_along = v_point.dot(thrust_dir);
                     let slip_factor = (1.0 - (v_along / 18.0)).clamp(0.0, 1.0);
-                    let thrust = thrust_dir * (45.0 * alpha * power_scale * slip_factor);
+                    let eff_alpha = if alpha > 0.05 { alpha.max(0.45) } else { 0.0 };
+                    let thrust = thrust_dir * (45.0 * eff_alpha * power_scale * slip_factor);
                     net_force += thrust;
                     net_torque += prop_lever_arm(r_world).cross(thrust);
                 }
@@ -786,7 +787,7 @@ impl LocalFluid {
 /// Keep full horizontal lever arm for clean differential yaw steering while attenuating
 /// vertical offset so low-mounted nacelles don't pitch-flip the hull.
 fn prop_lever_arm(r_world: Vec3) -> Vec3 {
-    Vec3::new(r_world.x, r_world.y * 0.25, r_world.z)
+    Vec3::new(r_world.x, r_world.y * 0.08, r_world.z)
 }
 
 /// Map redstone signal strength (1..15) linearly to thrust fraction; unencoded (0) defaults to 1.0.

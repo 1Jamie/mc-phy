@@ -1,0 +1,32 @@
+{
+  "parent": "minecraft:recipes/root",
+  "criteria": {
+    "has_ballast_block": {
+      "conditions": {
+        "items": [
+          {
+            "items": "mc-phy:ballast_block"
+          }
+        ]
+      },
+      "trigger": "minecraft:inventory_changed"
+    },
+    "has_the_recipe": {
+      "conditions": {
+        "recipe": "mc-phy:trim_ballast"
+      },
+      "trigger": "minecraft:recipe_unlocked"
+    }
+  },
+  "requirements": [
+    [
+      "has_the_recipe",
+      "has_ballast_block"
+    ]
+  ],
+  "rewards": {
+    "recipes": [
+      "mc-phy:trim_ballast"
+    ]
+  }
+}

@@ -1,6 +1,33 @@
 use crate::weather::WeatherSystem;
 use glam::{Vec2, Vec3Swizzles};
 use ndshape::{RuntimeShape, Shape};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+#[derive(Clone, Copy, PartialEq)]
+struct OrdF32(f32);
+
+impl Eq for OrdF32 {}
+
+impl PartialOrd for OrdF32 {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF32 {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+#[inline]
+fn surge_taper(edge_dist: u32, dead_zone: u32, taper_window: u32) -> f32 {
+    let u = ((edge_dist.saturating_sub(dead_zone)) as f32 / taper_window as f32).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
 
 pub const REGIONAL_SIZE: usize = 128;
 pub const COARSE_SIZE: usize = 48;
@@ -179,7 +206,9 @@ pub struct RegionalWaveGrid {
     /// 0 = outside basin / untouched vanilla, 1 = shore_mask (transient wash/pools),
     /// 2 = enclosed lake/pond, 3 = open ocean, 4 = river
     pub cell_role: Vec<u8>,
-    pub wake_age: Vec<f32>,
+    pub spill_y: Vec<f32>,
+    pub trapped_y: Vec<f32>,
+    pub cup_fill_vol: Vec<f32>,
     pub land_dist: Vec<u8>,
     pub lake_fetch: Vec<f32>,
     pub river_flow_x: Vec<f32>,
@@ -243,7 +272,9 @@ impl RegionalWaveGrid {
             bed_y: vec![54.0; len],
             base_surface_y: vec![62.8889; len],
             cell_role: vec![3; len],
-            wake_age: vec![12.0; len],
+            spill_y: vec![54.0; len],
+            trapped_y: vec![54.0; len],
+            cup_fill_vol: vec![0.0; len],
             land_dist: vec![14; len],
             lake_fetch: vec![0.08; len],
             river_flow_x: vec![0.0; len],
@@ -423,9 +454,13 @@ impl RegionalWaveGrid {
             for i in 0..len {
                 self.h[i] = if self.cell_role[i] >= 2 {
                     self.base_surface_y[i].max(self.bed_y[i])
+                } else if self.cell_role[i] == 1 {
+                    self.bed_y[i] - 0.08
                 } else {
                     self.bed_y[i]
                 };
+                self.trapped_y[i] = self.bed_y[i];
+                self.cup_fill_vol[i] = 0.0;
             }
             self.coarse_origin_x = new_cox;
             self.coarse_origin_z = new_coz;
@@ -484,7 +519,8 @@ impl RegionalWaveGrid {
             let mut next_h = new_bed.to_vec();
             let mut next_qx = vec![0.0f32; len];
             let mut next_qz = vec![0.0f32; len];
-            let mut next_wake_age = vec![0.0f32; len];
+            let mut next_trapped_y = new_bed.to_vec();
+            let mut next_cup_fill_vol = vec![0.0f32; len];
 
             for nx in 0..sx {
                 let ox = nx + dx;
@@ -501,13 +537,15 @@ impl RegionalWaveGrid {
                     next_h[nidx] = self.h[oidx];
                     next_qx[nidx] = self.qx[oidx];
                     next_qz[nidx] = self.qz[oidx];
-                    next_wake_age[nidx] = self.wake_age[oidx];
+                    next_trapped_y[nidx] = self.trapped_y[oidx];
+                    next_cup_fill_vol[nidx] = self.cup_fill_vol[oidx];
                 }
             }
             self.h = next_h;
             self.qx = next_qx;
             self.qz = next_qz;
-            self.wake_age = next_wake_age;
+            self.trapped_y = next_trapped_y;
+            self.cup_fill_vol = next_cup_fill_vol;
             self.origin_x = new_ox;
             self.origin_z = new_oz;
         }
@@ -528,85 +566,42 @@ impl RegionalWaveGrid {
         } else {
             self.classify_bodies(water_present, sea_level);
         }
+        let mut fine_needs_sync = vec![false; len];
         for i in 0..len {
             let role = self.cell_role[i];
             if role == 0 {
                 self.h[i] = self.bed_y[i];
                 self.qx[i] = 0.0;
                 self.qz[i] = 0.0;
-                self.wake_age[i] = 0.0;
+                self.trapped_y[i] = self.bed_y[i];
+                self.cup_fill_vol[i] = 0.0;
+            } else if role == 1 {
+                if prev_role[i] == 0 {
+                    self.h[i] = self.bed_y[i] - 0.08;
+                    self.trapped_y[i] = self.bed_y[i];
+                    self.cup_fill_vol[i] = 0.0;
+                } else {
+                    self.h[i] = self.h[i].max(self.bed_y[i] - 0.08);
+                }
             } else if role >= 2 && (prev_role[i] == 0 || self.h[i] <= self.bed_y[i] + 0.005) {
                 self.h[i] = self.base_surface_y[i].max(self.bed_y[i]);
                 self.qx[i] = 0.0;
                 self.qz[i] = 0.0;
-                self.wake_age[i] = 0.0;
+                self.trapped_y[i] = self.bed_y[i];
+                self.cup_fill_vol[i] = 0.0;
+                if role == 3 {
+                    fine_needs_sync[i] = true;
+                }
             } else {
                 self.h[i] = self.h[i].max(self.bed_y[i]);
+                self.trapped_y[i] = self.bed_y[i];
+                self.cup_fill_vol[i] = 0.0;
             }
         }
         self.soften_beach_ramp();
         self.recompute_basin_derived_fields();
-        // Newly scrolled-in cells promoted from active Tier 2 coarse water inherit bilinearly
-        // interpolated Tier 2 (h, qx, qz) so waves cross the tier boundary without scattering.
-        if dx != 0 || dz != 0 {
-            let fsx = self.size_x as i32;
-            let fsz = self.size_z as i32;
-            let cs = COARSE_SIZE as i32;
-            let step = COARSE_STEP as f32;
-            for nx in 0..fsx {
-                for nz in 0..fsz {
-                    let ox = nx + dx;
-                    let oz = nz + dz;
-                    if ox >= 0 && ox < fsx && oz >= 0 && oz < fsz {
-                        continue;
-                    }
-                    let idx = self.fine_idx((nx as u32) as usize, (nz as u32) as usize);
-                    let role = self.cell_role[idx];
-                    if role >= 2 && self.bed_y[idx] < self.base_surface_y[idx] {
-                        let wx = (self.origin_x + nx) as f32;
-                        let wz = (self.origin_z + nz) as f32;
-                        let fx = ((wx - self.coarse_origin_x as f32) / step) - 0.5;
-                        let fz = ((wz - self.coarse_origin_z as f32) / step) - 0.5;
-                        let x0 = (fx.floor() as i32).clamp(0, cs - 2);
-                        let z0 = (fz.floor() as i32).clamp(0, cs - 2);
-                        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-                        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
-                        let c00 = Self::coarse_idx(x0 as usize, z0 as usize);
-                        let c10 = Self::coarse_idx((x0 + 1) as usize, z0 as usize);
-                        let c01 = Self::coarse_idx(x0 as usize, (z0 + 1) as usize);
-                        let c11 = Self::coarse_idx((x0 + 1) as usize, (z0 + 1) as usize);
-                        if self.coarse_body_mask[c00] != 0
-                            && self.coarse_body_mask[c10] != 0
-                            && self.coarse_body_mask[c01] != 0
-                            && self.coarse_body_mask[c11] != 0
-                        {
-                            let h0 = self.coarse_h[c00] + (self.coarse_h[c10] - self.coarse_h[c00]) * tx;
-                            let h1 = self.coarse_h[c01] + (self.coarse_h[c11] - self.coarse_h[c01]) * tx;
-                            let mut h_init = h0 + (h1 - h0) * tz;
-                            if role == 3 {
-                                if let Some(a) = self.ambient {
-                                    let p = Vec2::new(wx, wz);
-                                    let (chop, fine_q) = a.chop_and_fine_flux(p, 1.0);
-                                    h_init += chop;
-                                    self.qx[idx] = fine_q.x;
-                                    self.qz[idx] = fine_q.y;
-                                }
-                            } else {
-                                let qx0 = self.coarse_qx[c00] + (self.coarse_qx[c10] - self.coarse_qx[c00]) * tx;
-                                let qx1 = self.coarse_qx[c01] + (self.coarse_qx[c11] - self.coarse_qx[c01]) * tx;
-                                self.qx[idx] = (qx0 + (qx1 - qx0) * tz) / step;
-                                let qz0 = self.coarse_qz[c00] + (self.coarse_qz[c10] - self.coarse_qz[c00]) * tx;
-                                let qz1 = self.coarse_qz[c01] + (self.coarse_qz[c11] - self.coarse_qz[c01]) * tx;
-                                self.qz[idx] = (qz0 + (qz1 - qz0) * tz) / step;
-                            }
-                            self.h[idx] = h_init.max(self.bed_y[idx]);
-                            self.wake_age[idx] = 12.0;
-                        }
-                    }
-                }
-            }
-        }
 
+        // Update Tier 2 coarse grid first so newly woken/scrolled-in fine cells inherit fresh coarse heights.
         let cdx = (new_cox - self.coarse_origin_x) / COARSE_STEP;
         let cdz = (new_coz - self.coarse_origin_z) / COARSE_STEP;
         if cdx != 0 || cdz != 0 {
@@ -653,7 +648,9 @@ impl RegionalWaveGrid {
         } else {
             self.coarse_base_surface_y.fill(sea_level);
         }
+        let half_cstep = (COARSE_STEP as f32) * 0.5;
         for i in 0..clen {
+            let was_ocean = self.coarse_body_mask[i] == 2;
             let chas_w = coarse_water_present.is_some_and(|w| w[i] != 0)
                 || (coarse_water_present.is_none() && self.coarse_bed_y[i] < sea_level - 0.1);
             let cis_ocean = coarse_water_present.is_some_and(|w| w[i] == 2)
@@ -670,7 +667,26 @@ impl RegionalWaveGrid {
             } else {
                 self.coarse_base_surface_y[i]
             };
-            if chas_w && self.coarse_h[i] <= self.coarse_bed_y[i] + 0.005 {
+            if cis_ocean && (!was_ocean || self.coarse_h[i] <= self.coarse_bed_y[i] + 0.005) {
+                if let Some(a) = self.ambient {
+                    if self.coarse_bed_y[i] < a.mean_sea {
+                        let nx = (i / COARSE_SIZE) as i32;
+                        let nz = (i % COARSE_SIZE) as i32;
+                        let p = Vec2::new(
+                            (self.coarse_origin_x + nx * COARSE_STEP) as f32 + half_cstep,
+                            (self.coarse_origin_z + nz * COARSE_STEP) as f32 + half_cstep,
+                        );
+                        self.coarse_h[i] = a.mid_h(p).max(self.coarse_bed_y[i]);
+                        let q = a.mid_flux(p, COARSE_STEP as f32);
+                        self.coarse_qx[i] = q.x;
+                        self.coarse_qz[i] = q.y;
+                    } else {
+                        self.coarse_h[i] = cbase.max(self.coarse_bed_y[i]);
+                    }
+                } else {
+                    self.coarse_h[i] = cbase.max(self.coarse_bed_y[i]);
+                }
+            } else if chas_w && self.coarse_h[i] <= self.coarse_bed_y[i] + 0.005 {
                 self.coarse_h[i] = cbase.max(self.coarse_bed_y[i]);
             } else if !chas_w {
                 self.coarse_h[i] = self.coarse_bed_y[i];
@@ -678,27 +694,72 @@ impl RegionalWaveGrid {
                 self.coarse_qz[i] = 0.0;
             }
         }
-        // Newly scrolled-in mid cells inherit the continuous world wave field, not flat sea level
-        if let Some(a) = self.ambient {
+
+        // Newly scrolled-in or newly woken fine ocean cells inherit bilinearly interpolated Tier 2 (h, qx, qz)
+        // + ambient fine chop so waves cross tier boundaries and chunks wake up without plops/scattering.
+        {
+            let fsx = self.size_x as i32;
+            let fsz = self.size_z as i32;
             let cs = COARSE_SIZE as i32;
-            let half = (COARSE_STEP as f32) * 0.5;
-            for nx in 0..cs {
-                for nz in 0..cs {
-                    let ox = nx + cdx;
-                    let oz = nz + cdz;
-                    if ox >= 0 && ox < cs && oz >= 0 && oz < cs {
+            let step = COARSE_STEP as f32;
+            let scrolled = dx != 0 || dz != 0;
+            for nx in 0..fsx {
+                for nz in 0..fsz {
+                    let ox = nx + dx;
+                    let oz = nz + dz;
+                    let is_scrolled_in = scrolled && (ox < 0 || ox >= fsx || oz < 0 || oz >= fsz);
+                    let idx = self.fine_idx((nx as u32) as usize, (nz as u32) as usize);
+                    if !is_scrolled_in && !fine_needs_sync[idx] {
                         continue;
                     }
-                    let idx = Self::coarse_idx((nx as u32) as usize, (nz as u32) as usize);
-                    if self.coarse_body_mask[idx] == 2 && self.coarse_bed_y[idx] < a.mean_sea {
-                        let p = Vec2::new(
-                            (self.coarse_origin_x + nx * COARSE_STEP) as f32 + half,
-                            (self.coarse_origin_z + nz * COARSE_STEP) as f32 + half,
-                        );
-                        self.coarse_h[idx] = a.mid_h(p).max(self.coarse_bed_y[idx]);
-                        let q = a.mid_flux(p, COARSE_STEP as f32);
-                        self.coarse_qx[idx] = q.x;
-                        self.coarse_qz[idx] = q.y;
+                    let role = self.cell_role[idx];
+                    if role >= 2 && self.bed_y[idx] < self.base_surface_y[idx] {
+                        let wx = (self.origin_x + nx) as f32;
+                        let wz = (self.origin_z + nz) as f32;
+                        let fx = ((wx - self.coarse_origin_x as f32) / step) - 0.5;
+                        let fz = ((wz - self.coarse_origin_z as f32) / step) - 0.5;
+                        let x0 = (fx.floor() as i32).clamp(0, cs - 2);
+                        let z0 = (fz.floor() as i32).clamp(0, cs - 2);
+                        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+                        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+                        let c00 = Self::coarse_idx(x0 as usize, z0 as usize);
+                        let c10 = Self::coarse_idx((x0 + 1) as usize, z0 as usize);
+                        let c01 = Self::coarse_idx(x0 as usize, (z0 + 1) as usize);
+                        let c11 = Self::coarse_idx((x0 + 1) as usize, (z0 + 1) as usize);
+                        if self.coarse_body_mask[c00] != 0
+                            && self.coarse_body_mask[c10] != 0
+                            && self.coarse_body_mask[c01] != 0
+                            && self.coarse_body_mask[c11] != 0
+                        {
+                            let h0 = self.coarse_h[c00] + (self.coarse_h[c10] - self.coarse_h[c00]) * tx;
+                            let h1 = self.coarse_h[c01] + (self.coarse_h[c11] - self.coarse_h[c01]) * tx;
+                            let mut h_init = h0 + (h1 - h0) * tz;
+                            if role == 3 {
+                                if let Some(a) = self.ambient {
+                                    let p = Vec2::new(wx, wz);
+                                    let (chop, fine_q) = a.chop_and_fine_flux(p, 1.0);
+                                    h_init += chop;
+                                    self.qx[idx] = fine_q.x;
+                                    self.qz[idx] = fine_q.y;
+                                }
+                            } else {
+                                let qx0 = self.coarse_qx[c00] + (self.coarse_qx[c10] - self.coarse_qx[c00]) * tx;
+                                let qx1 = self.coarse_qx[c01] + (self.coarse_qx[c11] - self.coarse_qx[c01]) * tx;
+                                self.qx[idx] = (qx0 + (qx1 - qx0) * tz) / step;
+                                let qz0 = self.coarse_qz[c00] + (self.coarse_qz[c10] - self.coarse_qz[c00]) * tx;
+                                let qz1 = self.coarse_qz[c01] + (self.coarse_qz[c11] - self.coarse_qz[c01]) * tx;
+                                self.qz[idx] = (qz0 + (qz1 - qz0) * tz) / step;
+                            }
+                            self.h[idx] = h_init.max(self.bed_y[idx]);
+                        } else if role == 3 {
+                            if let Some(a) = self.ambient {
+                                let p = Vec2::new(wx, wz);
+                                let (h_init, fine_q) = a.fine_h_and_flux(p, 1.0);
+                                self.h[idx] = h_init.max(self.bed_y[idx]);
+                                self.qx[idx] = fine_q.x;
+                                self.qz[idx] = fine_q.y;
+                            }
+                        }
                     }
                 }
             }
@@ -1058,6 +1119,93 @@ impl RegionalWaveGrid {
                 self.river_flow_z[idx] = v.y;
             }
         }
+
+        // 4. Priority-Flood 5-sided cup spill_y computation (only on terrain/origin updates)
+        const MIN_CUP_RIM: f32 = 0.25;
+        let mut flood_vis = vec![false; len];
+        let mut heap: BinaryHeap<Reverse<(OrdF32, usize)>> = BinaryHeap::with_capacity(512);
+        for x in 0..sx {
+            for z in 0..sz {
+                let idx = self.fine_idx(x as usize, z as usize);
+                if x == 0 || x == sx - 1 || z == 0 || z == sz - 1 || self.cell_role[idx] >= 2 {
+                    flood_vis[idx] = true;
+                    let b = self.bed_y[idx];
+                    self.spill_y[idx] = b;
+                    heap.push(Reverse((OrdF32(b), idx)));
+                }
+            }
+        }
+        let sz_u = sz as usize;
+        while let Some(Reverse((OrdF32(elev), u))) = heap.pop() {
+            let ux = u / sz_u;
+            let uz = u % sz_u;
+            let nbrs = [
+                if ux > 0 { Some((ux - 1) * sz_u + uz) } else { None },
+                if ux + 1 < sx as usize { Some((ux + 1) * sz_u + uz) } else { None },
+                if uz > 0 { Some(ux * sz_u + (uz - 1)) } else { None },
+                if uz + 1 < sz_u { Some(ux * sz_u + (uz + 1)) } else { None },
+            ];
+            for v in nbrs.into_iter().flatten() {
+                if !flood_vis[v] {
+                    flood_vis[v] = true;
+                    let sy = elev.max(self.bed_y[v]);
+                    self.spill_y[v] = sy;
+                    heap.push(Reverse((OrdF32(sy), v)));
+                }
+            }
+        }
+        // Attenuate near-shore cup spill_y within 2 blocks of role >= 2 water so raised trapped_y
+        // depressions cannot pull the mesh above the damped shoreline plane and clip through sand.
+        let mut water_dist = vec![u8::MAX; len];
+        let mut wq: Vec<usize> = Vec::with_capacity(256);
+        for (i, &r) in self.cell_role.iter().enumerate() {
+            if r >= 2 {
+                water_dist[i] = 0;
+                wq.push(i);
+            }
+        }
+        let mut whead = 0;
+        while whead < wq.len() {
+            let u = wq[whead];
+            whead += 1;
+            let d = water_dist[u];
+            if d >= 2 {
+                continue;
+            }
+            let ux = u / sz_u;
+            let uz = u % sz_u;
+            let nbrs = [
+                if ux > 0 { Some((ux - 1) * sz_u + uz) } else { None },
+                if ux + 1 < sx as usize { Some((ux + 1) * sz_u + uz) } else { None },
+                if uz > 0 { Some(ux * sz_u + (uz - 1)) } else { None },
+                if uz + 1 < sz_u { Some(ux * sz_u + (uz + 1)) } else { None },
+            ];
+            for v in nbrs.into_iter().flatten() {
+                if self.cell_role[v] == 1 && water_dist[v] > d + 1 {
+                    water_dist[v] = d + 1;
+                    wq.push(v);
+                }
+            }
+        }
+        for i in 0..len {
+            let b = self.bed_y[i];
+            if self.cell_role[i] == 1 && water_dist[i] <= 2 {
+                let base_cap = self.base_surface_y[i].max(b);
+                let cap_y = if water_dist[i] <= 1 {
+                    base_cap
+                } else {
+                    base_cap + 0.35 * (self.spill_y[i] - base_cap).max(0.0)
+                };
+                self.spill_y[i] = self.spill_y[i].min(cap_y);
+            }
+            if self.cell_role[i] != 1 || self.spill_y[i] < b + MIN_CUP_RIM {
+                self.spill_y[i] = b;
+                self.trapped_y[i] = b;
+                self.cup_fill_vol[i] = 0.0;
+            } else {
+                self.trapped_y[i] = self.trapped_y[i].clamp(b, self.spill_y[i]);
+            }
+        }
     }
 
     pub fn modify_water(&mut self, world_x: f32, world_z: f32, delta_volume: f32) -> f32 {
@@ -1108,8 +1256,9 @@ impl RegionalWaveGrid {
         let gz = (world_z.floor() as i32) - self.origin_z;
         if gx >= 0 && gz >= 0 && gx < self.size_x as i32 && gz < self.size_z as i32 {
             let idx = self.fine_idx((gx as u32) as usize, (gz as u32) as usize);
-            if self.cell_role[idx] != 0 && self.h[idx] > self.bed_y[idx] + 0.005 {
-                return self.h[idx];
+            let surf_y = self.h[idx].max(self.trapped_y[idx]);
+            if self.cell_role[idx] != 0 && surf_y > self.bed_y[idx] + 0.015 {
+                return surf_y;
             }
             return fallback;
         }
@@ -1117,7 +1266,7 @@ impl RegionalWaveGrid {
         let cz = (world_z.floor() as i32 - self.coarse_origin_z).div_euclid(COARSE_STEP);
         if cx >= 0 && cz >= 0 && cx < COARSE_SIZE as i32 && cz < COARSE_SIZE as i32 {
             let cidx = Self::coarse_idx((cx as u32) as usize, (cz as u32) as usize);
-            if self.coarse_h[cidx] > self.coarse_bed_y[cidx] + 0.005 {
+            if self.coarse_h[cidx] > self.coarse_bed_y[cidx] + 0.015 {
                 return self.coarse_h[cidx];
             }
             return fallback;
@@ -1169,14 +1318,29 @@ impl RegionalWaveGrid {
         }
         self.macro_bed_y.copy_from_slice(new_macro_bed);
         let mut any_macro = false;
+        let half_mstep = (MACRO_STEP as f32) * 0.5;
         for (i, &mw) in macro_water.iter().enumerate().take(mlen) {
+            let was_ocean = self.macro_body_mask[i] == 2;
             let is_ocean = mw == 2;
             self.macro_body_mask[i] = if is_ocean { 2 } else { 0 };
             if is_ocean {
                 any_macro = true;
             }
-            if is_ocean && self.macro_h[i] <= self.macro_bed_y[i] + 0.005 {
-                self.macro_h[i] = sea_level.max(self.macro_bed_y[i]);
+            if is_ocean && (!was_ocean || self.macro_h[i] <= self.macro_bed_y[i] + 0.005) {
+                if let Some(a) = self.ambient {
+                    let nx = (i / MACRO_SIZE) as i32;
+                    let nz = (i % MACRO_SIZE) as i32;
+                    let p = Vec2::new(
+                        (self.macro_origin_x + nx * MACRO_STEP) as f32 + half_mstep,
+                        (self.macro_origin_z + nz * MACRO_STEP) as f32 + half_mstep,
+                    );
+                    self.macro_h[i] = a.macro_h(p).max(self.macro_bed_y[i]);
+                    let q = a.macro_flux(p, MACRO_STEP as f32);
+                    self.macro_qx[i] = q.x;
+                    self.macro_qz[i] = q.y;
+                } else {
+                    self.macro_h[i] = sea_level.max(self.macro_bed_y[i]);
+                }
             } else if !is_ocean {
                 self.macro_h[i] = self.macro_bed_y[i];
                 self.macro_qx[i] = 0.0;
@@ -1184,34 +1348,10 @@ impl RegionalWaveGrid {
             }
         }
         self.has_macro_water = any_macro;
-        if let Some(a) = self.ambient {
-            let ms = MACRO_SIZE as i32;
-            let half = (MACRO_STEP as f32) * 0.5;
-            for nx in 0..ms {
-                for nz in 0..ms {
-                    let ox = nx + mdx;
-                    let oz = nz + mdz;
-                    if ox >= 0 && ox < ms && oz >= 0 && oz < ms {
-                        continue;
-                    }
-                    let idx = Self::macro_idx((nx as u32) as usize, (nz as u32) as usize);
-                    if self.macro_body_mask[idx] == 2 {
-                        let p = Vec2::new(
-                            (self.macro_origin_x + nx * MACRO_STEP) as f32 + half,
-                            (self.macro_origin_z + nz * MACRO_STEP) as f32 + half,
-                        );
-                        self.macro_h[idx] = a.macro_h(p).max(self.macro_bed_y[idx]);
-                        let q = a.macro_flux(p, MACRO_STEP as f32);
-                        self.macro_qx[idx] = q.x;
-                        self.macro_qz[idx] = q.y;
-                    }
-                }
-            }
-        }
     }
 
     pub fn sample_macro_bilinear(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
-        if !self.initialized {
+        if !self.initialized || !self.has_macro_water {
             return fallback;
         }
         let step = MACRO_STEP as f32;
@@ -1228,10 +1368,17 @@ impl RegionalWaveGrid {
         let i01 = Self::macro_idx((x0 as u32) as usize, ((z0 + 1) as u32) as usize);
         let i11 = Self::macro_idx((x0 + 1) as usize, (z0 + 1) as usize);
 
-        let h00 = self.macro_h[i00].max(self.macro_bed_y[i00]);
-        let h10 = self.macro_h[i10].max(self.macro_bed_y[i10]);
-        let h01 = self.macro_h[i01].max(self.macro_bed_y[i01]);
-        let h11 = self.macro_h[i11].max(self.macro_bed_y[i11]);
+        let sample = |i: usize| -> f32 {
+            if self.macro_body_mask[i] != 0 {
+                self.macro_h[i].max(self.macro_bed_y[i])
+            } else {
+                fallback
+            }
+        };
+        let h00 = sample(i00);
+        let h10 = sample(i10);
+        let h01 = sample(i01);
+        let h11 = sample(i11);
 
         let hx0 = h00 + (h10 - h00) * tx;
         let hx1 = h01 + (h11 - h01) * tx;
@@ -1239,7 +1386,7 @@ impl RegionalWaveGrid {
     }
 
     pub fn sample_coarse_bilinear(&self, world_x: f32, world_z: f32, fallback: f32) -> f32 {
-        if !self.initialized {
+        if !self.initialized || !self.has_coarse_water {
             return fallback;
         }
         let step = COARSE_STEP as f32;
@@ -1256,10 +1403,17 @@ impl RegionalWaveGrid {
         let i01 = Self::coarse_idx((x0 as u32) as usize, ((z0 + 1) as u32) as usize);
         let i11 = Self::coarse_idx((x0 + 1) as usize, (z0 + 1) as usize);
 
-        let h00 = self.coarse_h[i00].max(self.coarse_bed_y[i00]);
-        let h10 = self.coarse_h[i10].max(self.coarse_bed_y[i10]);
-        let h01 = self.coarse_h[i01].max(self.coarse_bed_y[i01]);
-        let h11 = self.coarse_h[i11].max(self.coarse_bed_y[i11]);
+        let sample = |i: usize| -> f32 {
+            if self.coarse_body_mask[i] != 0 {
+                self.coarse_h[i].max(self.coarse_bed_y[i])
+            } else {
+                fallback
+            }
+        };
+        let h00 = sample(i00);
+        let h10 = sample(i10);
+        let h01 = sample(i01);
+        let h11 = sample(i11);
 
         let hx0 = h00 + (h10 - h00) * tx;
         let hx1 = h01 + (h11 - h01) * tx;
@@ -1493,9 +1647,10 @@ impl RegionalWaveGrid {
                     self.macro_qx[idx] = 0.0;
                     self.macro_qz[idx] = 0.0;
                 } else if edge_dist <= 1 {
+                    let taper = surge_taper(edge_dist, 1, 6);
                     let (cell_surge, _) = sample_wg(x, z);
                     let (eta_m, target_q) = ambient.macro_offset_and_flux(p, MACRO_STEP as f32);
-                    let target = mean_sea + eta_m + cell_surge;
+                    let target = sea_level + (surge + cell_surge) * taper + eta_m;
                     self.macro_h[idx] = target.max(self.macro_bed_y[idx]);
                     self.macro_qx[idx] = target_q.x;
                     self.macro_qz[idx] = target_q.y;
@@ -1505,10 +1660,13 @@ impl RegionalWaveGrid {
                     let div_q = (self.macro_qx[idx] - self.macro_qx[idx_mx])
                         + (self.macro_qz[idx] - self.macro_qz[idx_mz]);
                     let mut h_new = self.macro_h[idx] - sub_dt * div_q;
+                    let mut total_surge = surge;
                     if self.macro_body_mask[idx] == 2 {
+                        let taper = surge_taper(edge_dist, 1, 6);
                         let (cell_surge, local_amp_scale) = sample_wg(x, z);
+                        total_surge = (surge + cell_surge) * taper;
                         let (eta_m, base_q) = ambient.macro_offset_and_flux(p, MACRO_STEP as f32);
-                        let target = mean_sea + eta_m * local_amp_scale + cell_surge;
+                        let target = sea_level + total_surge + eta_m * local_amp_scale;
                         let target_q = base_q * local_amp_scale;
                         let rate = if edge_dist <= 4 {
                             (0.16 * (5 - edge_dist) as f32 * sub_dt * 8.0).min(0.55)
@@ -1520,7 +1678,7 @@ impl RegionalWaveGrid {
                         self.macro_qz[idx] += (target_q.y - self.macro_qz[idx]) * rate;
                     }
                     let bed = self.macro_bed_y[idx];
-                    let cap = (mean_sea + 3.2).max(bed);
+                    let cap = (sea_level + total_surge + 3.2).max(bed);
                     self.macro_h[idx] = h_new.max(bed).min(cap);
                 }
             }
@@ -1591,7 +1749,7 @@ impl RegionalWaveGrid {
                     self.coarse_qz[idx] = 0.0;
                 } else if edge_dist <= 1 {
                     if self.coarse_body_mask[idx] == 2 && self.coarse_bed_y[idx] < mean_sea {
-                        let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
+                        let macro_h = self.sample_macro_bilinear(wx, wz, sea_level);
                         let (mid_wave, target_q) = ambient.mid_offset_and_flux(p, COARSE_STEP as f32);
                         self.coarse_h[idx] = (macro_h + mid_wave).max(self.coarse_bed_y[idx]);
                         self.coarse_qx[idx] = target_q.x;
@@ -1612,7 +1770,7 @@ impl RegionalWaveGrid {
                         && self.coarse_body_mask[idx] == 2
                         && self.coarse_bed_y[idx] < mean_sea
                     {
-                        let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
+                        let macro_h = self.sample_macro_bilinear(wx, wz, sea_level);
                         let (mid_wave, target_q) = ambient.mid_offset_and_flux(p, COARSE_STEP as f32);
                         let sponge = 0.16 * (5 - edge_dist) as f32;
                         let rate = (sponge * sub_dt * 8.0).min(0.55);
@@ -1624,7 +1782,7 @@ impl RegionalWaveGrid {
                     {
                         // Deep mid-tier gently maintains the ~28m & ~19m rolling wave trains
                         // with coupled (h, q) while shallow shelves (< 2m) stay purely PDE-driven.
-                        let macro_h = self.sample_macro_bilinear(wx, wz, mean_sea);
+                        let macro_h = self.sample_macro_bilinear(wx, wz, sea_level);
                         let (mid_wave, target_q) = ambient.mid_offset_and_flux(p, COARSE_STEP as f32);
                         let rate = (0.35 * sub_dt).min(0.12);
                         h_new += ((macro_h + mid_wave) - h_new) * rate;
@@ -1678,10 +1836,16 @@ impl RegionalWaveGrid {
                             // across shallow sandbars and lap onto the beach instead of dying at the shelf edge.
                             let shoal_damp =
                                 if depth_x < 1.5 { 0.990 + 0.010 * (depth_x / (depth_x + 0.45)).clamp(0.0, 1.0) } else { 1.0 };
-                            let wt = (self.wake_age[idx].min(self.wake_age[idx_px]) / 12.0).clamp(0.0, 1.0);
-                            let w_ramp = wt * wt * (3.0 - 2.0 * wt);
-                            let mut q =
-                                (self.qx[idx] - sub_dt * c2 * dh_dx * w_ramp) * base_damping * shoal_damp;
+                            let apron_damp = if self.cell_role[idx] == 1 || self.cell_role[idx_px] == 1 {
+                                let s = apron_smoothstep(depth_x);
+                                0.94 + (1.0 - 0.94) * s
+                            } else {
+                                1.0
+                            };
+                            let mut q = (self.qx[idx] - sub_dt * c2 * dh_dx)
+                                * base_damping
+                                * shoal_damp
+                                * apron_damp;
                             let avail = if q >= 0.0 {
                                 (self.h[idx] - self.bed_y[idx]).max(0.0)
                             } else {
@@ -1714,10 +1878,16 @@ impl RegionalWaveGrid {
                             let c2 = 4.0 + (DEEP_C2 - 4.0) * ((depth_z - 0.05) / 3.95).clamp(0.0, 1.0);
                             let shoal_damp =
                                 if depth_z < 1.5 { 0.990 + 0.010 * (depth_z / (depth_z + 0.45)).clamp(0.0, 1.0) } else { 1.0 };
-                            let wt = (self.wake_age[idx].min(self.wake_age[idx_pz]) / 12.0).clamp(0.0, 1.0);
-                            let w_ramp = wt * wt * (3.0 - 2.0 * wt);
-                            let mut q =
-                                (self.qz[idx] - sub_dt * c2 * dh_dz * w_ramp) * base_damping * shoal_damp;
+                            let apron_damp = if self.cell_role[idx] == 1 || self.cell_role[idx_pz] == 1 {
+                                let s = apron_smoothstep(depth_z);
+                                0.94 + (1.0 - 0.94) * s
+                            } else {
+                                1.0
+                            };
+                            let mut q = (self.qz[idx] - sub_dt * c2 * dh_dz)
+                                * base_damping
+                                * shoal_damp
+                                * apron_damp;
                             let avail = if q >= 0.0 {
                                 (self.h[idx] - self.bed_y[idx]).max(0.0)
                             } else {
@@ -1753,7 +1923,7 @@ impl RegionalWaveGrid {
                 } else if (role == 3 && edge_dist <= 1) || ((role == 2 || role == 4) && edge_dist == 0) || (role != 2 && role != 3 && role != 4 && edge_dist <= 1) {
                     if role == 3 && self.bed_y[idx] < local_mean {
                         let (chop, target_q) = ambient.chop_and_fine_flux(p, 1.0);
-                        let macro_h = self.sample_coarse_bilinear(wx, wz, local_mean) + chop;
+                        let macro_h = self.sample_coarse_bilinear(wx, wz, base_y) + chop;
                         self.h[idx] = macro_h.max(self.bed_y[idx]);
                         self.qx[idx] = target_q.x;
                         self.qz[idx] = target_q.y;
@@ -1762,7 +1932,7 @@ impl RegionalWaveGrid {
                         self.qx[idx] = 0.0;
                         self.qz[idx] = 0.0;
                     } else {
-                        self.h[idx] = self.bed_y[idx];
+                        self.h[idx] = self.bed_y[idx] - 0.08;
                         self.qx[idx] = 0.0;
                         self.qz[idx] = 0.0;
                     }
@@ -1777,7 +1947,7 @@ impl RegionalWaveGrid {
                     // enter cleanly and outgoing waves don't reflect off the boundary.
                     if edge_dist <= 5 && role == 3 && self.bed_y[idx] < local_mean {
                         let (chop, target_q) = ambient.chop_and_fine_flux(p, 1.0);
-                        let macro_h = self.sample_coarse_bilinear(wx, wz, local_mean) + chop;
+                        let macro_h = self.sample_coarse_bilinear(wx, wz, base_y) + chop;
                         let sponge = 0.16 * (6 - edge_dist) as f32;
                         let rate = (sponge * sub_dt * 8.0).min(0.55);
                         h_new += (macro_h - h_new) * rate;
@@ -1845,21 +2015,55 @@ impl RegionalWaveGrid {
                         h_new = base_y + (h_new - base_y) * static_depth;
                     }
 
-                    // Gentle evaporation/infiltration on ultra-thin overland films after storm passes
-                    let final_depth = (h_new - bed).max(0.0);
-                    if role >= 2 && self.wake_age[idx] < 12.0 {
-                        self.wake_age[idx] = (self.wake_age[idx] + sub_dt * 20.0).min(12.0);
-                    }
-                    if role == 1 && final_depth > 0.0 && final_depth < 0.05 && rain_level < 0.2 {
-                        h_new -= (0.03 * sub_dt).min(final_depth);
-                    }
+                    // Damped sub-surface apron + 5-sided cup volume-fill latch on role == 1
                     let cap = (local_mean + 3.2).max(bed);
-                    self.h[idx] = h_new.max(bed).min(cap);
+                    if role == 1 {
+                        let apron_rest = bed - 0.08;
+                        let spill = self.spill_y[idx];
+                        let is_cup = spill >= bed + 0.25;
+                        if is_cup {
+                            let margin = 0.03;
+                            if h_new > spill + margin {
+                                let over = h_new - (spill + margin);
+                                self.cup_fill_vol[idx] =
+                                    (self.cup_fill_vol[idx] + over * sub_dt * 1.5).min(spill - bed);
+                                if self.cup_fill_vol[idx] > 0.02 {
+                                    self.trapped_y[idx] =
+                                        self.trapped_y[idx].max((bed + self.cup_fill_vol[idx]).min(spill));
+                                }
+                            }
+                            self.trapped_y[idx] = self.trapped_y[idx].clamp(bed, spill);
+                            let trap = self.trapped_y[idx];
+                            if trap > bed + 0.005 {
+                                self.h[idx] = h_new.max(trap).min(cap);
+                            } else {
+                                let s = apron_smoothstep((h_new - bed).max(0.0));
+                                let damp_rate = (2.8 * sub_dt).min(0.25) * (1.0 - s);
+                                h_new += (apron_rest - h_new) * damp_rate;
+                                self.h[idx] = h_new.max(apron_rest).min(cap);
+                            }
+                        } else {
+                            self.trapped_y[idx] = bed;
+                            self.cup_fill_vol[idx] = 0.0;
+                            let s = apron_smoothstep((h_new - bed).max(0.0));
+                            let damp_rate = (2.8 * sub_dt).min(0.25) * (1.0 - s);
+                            h_new += (apron_rest - h_new) * damp_rate;
+                            self.h[idx] = h_new.max(apron_rest).min(cap);
+                        }
+                    } else {
+                        self.h[idx] = h_new.max(bed).min(cap);
+                    }
                 }
             }
         }
         }
     }
+}
+
+#[inline]
+fn apron_smoothstep(depth: f32) -> f32 {
+    let t = (depth / 0.15).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[inline]

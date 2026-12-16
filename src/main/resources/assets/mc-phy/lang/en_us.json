@@ -7,5 +7,17 @@
   "block.mc-phy.aero_rod": "Aero-Lightning Rod",
   "block.mc-phy.anchor_block": "Ship's Anchor",
   "entity.mc-phy.physics_vessel": "Physics Vessel",
-  "generator.mc-phy.maritime": "Maritime Continents"
+  "generator.mc-phy.maritime": "Maritime Continents",
+  "advancements.mc-phy.root.title": "Naval Engineering",
+  "advancements.mc-phy.root.description": "Build ships and airships that obey physics",
+  "advancements.mc-phy.craft_helm.title": "Take the Helm",
+  "advancements.mc-phy.craft_helm.description": "Craft a Physics Helm to assemble and steer your first vessel",
+  "advancements.mc-phy.craft_buoyancy.title": "Stay Afloat",
+  "advancements.mc-phy.craft_buoyancy.description": "Craft a Pontoon Block or Ballast Block to balance your vessel",
+  "advancements.mc-phy.craft_anchor.title": "Drop Anchor",
+  "advancements.mc-phy.craft_anchor.description": "Craft a Ship's Anchor to hold your vessel in place",
+  "advancements.mc-phy.craft_airship.title": "Take to the Skies",
+  "advancements.mc-phy.craft_airship.description": "Craft a Lift Balloon to lift your vessel into the air",
+  "advancements.mc-phy.craft_advanced.title": "Fine-Tuned Vessel",
+  "advancements.mc-phy.craft_advanced.description": "Craft a Trim Ballast or Aero-Lightning Rod for precision control"
 }

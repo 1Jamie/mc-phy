@@ -1,0 +1,37 @@
+{
+  "parent": "mc-phy:craft_helm",
+  "display": {
+    "icon": {
+      "id": "mc-phy:pontoon_block"
+    },
+    "title": {
+      "translate": "advancements.mc-phy.craft_buoyancy.title"
+    },
+    "description": {
+      "translate": "advancements.mc-phy.craft_buoyancy.description"
+    },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true
+  },
+  "criteria": {
+    "has_buoyancy_block": {
+      "conditions": {
+        "items": [
+          {
+            "items": [
+              "mc-phy:pontoon_block",
+              "mc-phy:ballast_block"
+            ]
+          }
+        ]
+      },
+      "trigger": "minecraft:inventory_changed"
+    }
+  },
+  "requirements": [
+    [
+      "has_buoyancy_block"
+    ]
+  ]
+}

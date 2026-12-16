@@ -1,0 +1,37 @@
+{
+  "parent": "mc-phy:craft_buoyancy",
+  "display": {
+    "icon": {
+      "id": "mc-phy:aero_rod"
+    },
+    "title": {
+      "translate": "advancements.mc-phy.craft_advanced.title"
+    },
+    "description": {
+      "translate": "advancements.mc-phy.craft_advanced.description"
+    },
+    "frame": "goal",
+    "show_toast": true,
+    "announce_to_chat": true
+  },
+  "criteria": {
+    "has_advanced_block": {
+      "conditions": {
+        "items": [
+          {
+            "items": [
+              "mc-phy:trim_ballast",
+              "mc-phy:aero_rod"
+            ]
+          }
+        ]
+      },
+      "trigger": "minecraft:inventory_changed"
+    }
+  },
+  "requirements": [
+    [
+      "has_advanced_block"
+    ]
+  ]
+}

@@ -6,6 +6,7 @@
 	"client": [
 		"FluidRendererMixin",
 		"SodiumFluidRendererMixin",
+		"VesselPickMixin",
 		"RenderTypeAccessor",
 		"RenderTypesAccessor",
 		"CameraMixin",

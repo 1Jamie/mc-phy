@@ -1,6 +1,7 @@
 package com.mcphy.client.render;
 
 import com.mcphy.block.PhysicsHelmBlock;
+import com.mcphy.PerfProfiler;
 import com.mcphy.client.weather.WeatherClientState;
 import com.mcphy.entity.PhysicsVesselEntity;
 import com.mcphy.network.ModPayloads;
@@ -14,6 +15,7 @@ import net.minecraft.client.renderer.block.MovingBlockRenderState;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.client.resources.model.ModelBakery;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.texture.OverlayTexture;
@@ -36,11 +38,30 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, PhysicsVesselRenderer.VesselRenderState> {
+
+	private final Matrix4f scratchPoseMat = new Matrix4f();
+	private final Quaternionf scratchInvRot = new Quaternionf();
+	private final Vector3f scratchWorldUpLocal = new Vector3f();
+	private final Quaternionf scratchAlignGravity = new Quaternionf();
+	private final Vector3f scratchAppWindLocal = new Vector3f();
+
+	private static final Quaternionf SCRATCH_MASK_INV_ROT = new Quaternionf();
+	private static final Vector3f SCRATCH_MASK_UP_LOCAL = new Vector3f();
+	private static final Vector3f SCRATCH_MASK_CENTER_LOCAL = new Vector3f();
+
+	private static final Quaternionf SCRATCH_FLOOD_INV_ROT = new Quaternionf();
+	private static final Vector3f SCRATCH_FLOOD_UP_LOCAL = new Vector3f();
+	private static final Vector3f SCRATCH_FLOOD_CENTER_LOCAL = new Vector3f();
+	private static final Vector3f SCRATCH_FLOOD_SEA_CENTER_LOCAL = new Vector3f();
+	private static final Vector3f SCRATCH_FLOOD_SEA_UP_LOCAL = new Vector3f();
+	private static final LongOpenHashSet SCRATCH_FLOOD_DRY_COLS = new LongOpenHashSet();
+
+	private static final LongOpenHashSet SCRATCH_EXT_DRY_COLS = new LongOpenHashSet();
+	private static final Quaternionf SCRATCH_EXT_INV_ROT = new Quaternionf();
+	private static final Vector3f SCRATCH_EXT_PROBE = new Vector3f();
 
 	public PhysicsVesselRenderer(EntityRendererProvider.Context context) {
 		super(context);
@@ -56,8 +77,10 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		super.extractRenderState(entity, state, partialTick);
 		entity.getInterpolatedRotation(partialTick, state.rotation);
 		state.comLocal.set(entity.getComLocal());
-		state.voxels = entity.getVoxels();
+		state.voxels = entity.getExposedVoxels();
 		state.solidSet = entity.getSolidVoxelSet();
+		state.breakPosKey = entity.getBreakPosKey();
+		state.breakStage = entity.getBreakStage();
 		state.hfOriginX = entity.getHfOriginX();
 		state.hfOriginZ = entity.getHfOriginZ();
 		state.hfSizeX = entity.getHfSizeX();
@@ -103,20 +126,21 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		if (level == null || state.voxels.isEmpty()) {
 			return;
 		}
+		long profT0 = PerfProfiler.isEnabled() ? System.nanoTime() : 0L;
 
 		// 1. Render rotated vessel voxel grid
 		poseStack.pushPose();
-		poseStack.mulPose(new Matrix4f().rotation(state.rotation));
+		poseStack.mulPose(scratchPoseMat.rotation(state.rotation));
 		poseStack.translate(-state.comLocal.x - 0.5f, -state.comLocal.y - 0.5f, -state.comLocal.z - 0.5f);
 
-		Quaternionf invRot = new Quaternionf(state.rotation).invert();
-		Vector3f worldUpLocal = new Vector3f(0.0f, 1.0f, 0.0f).rotate(invRot);
-		Quaternionf alignGravity = new Quaternionf().rotationTo(new Vector3f(0.0f, 1.0f, 0.0f), worldUpLocal);
+		Quaternionf invRot = scratchInvRot.set(state.rotation).invert();
+		Vector3f worldUpLocal = scratchWorldUpLocal.set(0.0f, 1.0f, 0.0f).rotate(invRot);
+		Quaternionf alignGravity = scratchAlignGravity.rotationTo(0.0f, 1.0f, 0.0f, worldUpLocal.x, worldUpLocal.y, worldUpLocal.z);
 
 		Vector3f appWindLocal = null;
 		float appWindHoriz = 0.0f;
 		if (WeatherClientState.hasData()) {
-			appWindLocal = new Vector3f(
+			appWindLocal = scratchAppWindLocal.set(
 				WeatherClientState.getWindX() - state.linVel.x,
 				WeatherClientState.getWindY() - state.linVel.y,
 				WeatherClientState.getWindZ() - state.linVel.z
@@ -181,6 +205,14 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 			mbs.lightEngine = level.getLightEngine();
 
 			collector.submitMovingBlock(poseStack, mbs, state.lightCoords);
+			if (state.breakStage >= 0 && state.breakStage < ModelBakery.DESTROY_TYPES.size()
+				&& HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()) == state.breakPosKey) {
+				collector.submitCustomGeometry(
+					poseStack,
+					ModelBakery.DESTROY_TYPES.get(state.breakStage),
+					(pose, vc) -> emitBreakCube(pose, vc, state.lightCoords)
+				);
+			}
 			poseStack.popPose();
 		}
 
@@ -204,6 +236,9 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 			}
 		}
 		poseStack.popPose();
+		if (profT0 != 0L) {
+			PerfProfiler.recordVessel(System.nanoTime() - profT0);
+		}
 	}
 
 	private static Quaternionf arrestSwingAgainstWalls(
@@ -367,10 +402,10 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		// Place the horizontal waterMask plane just 2cm above world seaLevel so rays
 		// looking down into the dry floor occlude vanilla water, while rays looking
 		// outward through an open wall hole above seaLevel pass cleanly over it.
-		Quaternionf invRot = new Quaternionf(state.rotation).invert();
-		Vector3f upLocal = new Vector3f(0.0f, 1.0f, 0.0f).rotate(invRot);
+		Quaternionf invRot = SCRATCH_MASK_INV_ROT.set(state.rotation).invert();
+		Vector3f upLocal = SCRATCH_MASK_UP_LOCAL.set(0.0f, 1.0f, 0.0f).rotate(invRot);
 		float maskRelY = (float) ((state.seaLevel + 0.002f) - state.entityY);
-		Vector3f centerLocal = new Vector3f(0.0f, maskRelY, 0.0f)
+		Vector3f centerLocal = SCRATCH_MASK_CENTER_LOCAL.set(0.0f, maskRelY, 0.0f)
 			.rotate(invRot)
 			.add(state.comLocal.x + 0.5f, state.comLocal.y + 0.5f, state.comLocal.z + 0.5f);
 		float invUpY = Math.abs(upLocal.y) > 0.15f ? (1.0f / upLocal.y) : (1.0f / 0.15f);
@@ -440,27 +475,28 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 
 		// Project the world-horizontal interior water plane (plus subtle slosh tilt from angular velocity)
 		// into the vessel's local block frame so it stays level with the horizon and aligns with outside water.
-		Quaternionf invRot = new Quaternionf(state.rotation).invert();
+		Quaternionf invRot = SCRATCH_FLOOD_INV_ROT.set(state.rotation).invert();
 		float sloshX = Math.max(-0.22f, Math.min(0.22f, -state.angVel.z * 0.04f));
 		float sloshZ = Math.max(-0.22f, Math.min(0.22f, state.angVel.x * 0.04f));
-		Vector3f upLocal = new Vector3f(sloshX, 1.0f, sloshZ).normalize().rotate(invRot);
+		Vector3f upLocal = SCRATCH_FLOOD_UP_LOCAL.set(sloshX, 1.0f, sloshZ).normalize().rotate(invRot);
 
 		float waterRelY = (float) (state.interiorWaterY - state.entityY);
-		Vector3f centerLocal = new Vector3f(0.0f, waterRelY, 0.0f)
+		Vector3f centerLocal = SCRATCH_FLOOD_CENTER_LOCAL.set(0.0f, waterRelY, 0.0f)
 			.rotate(invRot)
 			.add(state.comLocal.x + 0.5f, state.comLocal.y + 0.5f, state.comLocal.z + 0.5f);
 
 		LongOpenHashSet solid = state.solidSet;
-		Set<Long> dryColSet = new HashSet<>(state.dryColumns.size());
+		LongOpenHashSet dryColSet = SCRATCH_FLOOD_DRY_COLS;
+		dryColSet.clear();
 		for (HullPocketHelper.DryColumn c : state.dryColumns) {
 			dryColSet.add(HullPocketHelper.packXZ(c.lx(), c.lz()));
 		}
 
 		float seaRelY = (float) (state.seaLevel - state.entityY);
-		Vector3f seaCenterLocal = new Vector3f(0.0f, seaRelY, 0.0f)
+		Vector3f seaCenterLocal = SCRATCH_FLOOD_SEA_CENTER_LOCAL.set(0.0f, seaRelY, 0.0f)
 			.rotate(invRot)
 			.add(state.comLocal.x + 0.5f, state.comLocal.y + 0.5f, state.comLocal.z + 0.5f);
-		Vector3f seaUpLocal = new Vector3f(0.0f, 1.0f, 0.0f).rotate(invRot);
+		Vector3f seaUpLocal = SCRATCH_FLOOD_SEA_UP_LOCAL.set(0.0f, 1.0f, 0.0f).rotate(invRot);
 		float invSeaUpY = Math.abs(seaUpLocal.y) > 0.15f ? (1.0f / seaUpLocal.y) : (1.0f / 0.15f);
 
 		float invUpY = Math.abs(upLocal.y) > 0.15f ? (1.0f / upLocal.y) : (1.0f / 0.15f);
@@ -594,13 +630,14 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		float[] hf = state.heightfield;
 		float sea = state.seaLevel;
 
-		Set<Long> dryLocalCols = new HashSet<>(state.dryColumns.size());
+		LongOpenHashSet dryLocalCols = SCRATCH_EXT_DRY_COLS;
+		dryLocalCols.clear();
 		for (HullPocketHelper.DryColumn col : state.dryColumns) {
 			dryLocalCols.add(HullPocketHelper.packXZ(col.lx(), col.lz()));
 		}
 
-		Quaternionf invRot = new Quaternionf(state.rotation).invert();
-		Vector3f probe = new Vector3f();
+		Quaternionf invRot = SCRATCH_EXT_INV_ROT.set(state.rotation).invert();
+		Vector3f probe = SCRATCH_EXT_PROBE;
 
 		for (int x = 0; x < sx - 1; x++) {
 			for (int z = 0; z < sz - 1; z++) {
@@ -655,11 +692,50 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		}
 	}
 
+	private static void emitBreakCube(PoseStack.Pose pose, VertexConsumer vc, int light) {
+		Matrix4f mat = pose.pose();
+		float e0 = -0.002f;
+		float e1 = 1.002f;
+		int ov = OverlayTexture.NO_OVERLAY;
+		// Top (+Y)
+		vc.addVertex(mat, e0, e1, e0).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, e0, e1, e1).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, e1, e1, e1).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, e1, e1, e0).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
+		// Bottom (-Y)
+		vc.addVertex(mat, e0, e0, e1).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, e0, e0, e0).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, e1, e0, e0).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, e1, e0, e1).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
+		// North (-Z)
+		vc.addVertex(mat, e1, e1, e0).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, e1, e0, e0).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, e0, e0, e0).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, e0, e1, e0).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
+		// South (+Z)
+		vc.addVertex(mat, e0, e1, e1).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, e0, e0, e1).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, e1, e0, e1).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, e1, e1, e1).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
+		// West (-X)
+		vc.addVertex(mat, e0, e1, e0).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, e0, e0, e0).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, e0, e0, e1).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, e0, e1, e1).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
+		// East (+X)
+		vc.addVertex(mat, e1, e1, e1).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, e1, e0, e1).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, e1, e0, e0).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, e1, e1, e0).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
+	}
+
 	public static class VesselRenderState extends EntityRenderState {
 		public final Quaternionf rotation = new Quaternionf();
 		public final Vector3f comLocal = new Vector3f();
 		public List<ModPayloads.VoxelEntry> voxels = List.of();
 		public LongOpenHashSet solidSet = LongOpenHashSet.of();
+		public long breakPosKey;
+		public int breakStage = -1;
 		public int hfOriginX;
 		public int hfOriginZ;
 		public int hfSizeX;
