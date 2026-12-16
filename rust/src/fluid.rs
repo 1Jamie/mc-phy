@@ -300,14 +300,23 @@ impl LocalFluid {
                 let gz = (p_world.z.floor() as i32) - self.origin_z;
                 if gx >= 1 && gz >= 1 && gx < sx - 1 && gz < sz - 1 {
                     let idx = self.shape.linearize([gx as u32, gz as u32]) as usize;
-                    if alpha > 0.10 && voxel_bottom < h_water + 0.15 && (p_world.y + 0.5) > h_water - 2.0 {
+                    if alpha > 0.10
+                        && voxel_bottom < h_water + 0.15
+                        && (p_world.y + 0.5) > h_water - 2.0
+                        && ((v_point.x * v_point.x + v_point.z * v_point.z) > 0.30 || (-v_point.y) > 2.8)
+                    {
                         self.hull_mask[idx] = true;
                     }
-                    let heave_disp = (-v_point.y).max(0.0) * alpha * 0.10;
-                    self.source[idx] += heave_disp;
+                    // Only inject vertical impact displacement on hard slams (e.g. airship/boat drop from sky),
+                    // well above normal storm wave-riding vertical speeds.
+                    let impact_v = (-v_point.y - 2.8).max(0.0);
+                    if impact_v > 0.0 {
+                        self.source[idx] += impact_v * alpha * 0.12;
+                    }
 
                     let horiz_len = (v_point.x * v_point.x + v_point.z * v_point.z).sqrt();
-                    if horiz_len > 0.15 {
+                    if horiz_len > 0.55 {
+                        let wake_ramp = ((horiz_len - 0.55) / 1.2).clamp(0.0, 1.0);
                         let vx_n = v_point.x / horiz_len;
                         let vz_n = v_point.z / horiz_len;
                         let fx = vx_n.round() as i32;
@@ -350,7 +359,7 @@ impl LocalFluid {
                         if lead_strength > 0.01 {
                             let u = horiz_len.min(12.0);
                             let bow_factor = (lead_strength / 2.1).clamp(0.22, 1.15);
-                            let bow_mag = (0.042 * u * u + 0.06 * u) * alpha * bow_factor * foil_scale;
+                            let bow_mag = (0.042 * u * u) * wake_ramp * alpha * bow_factor * foil_scale;
                             add_src(&mut self.source, gx + fx, gz + fz, bow_mag * 0.75);
                             add_src(&mut self.source, gx + px, gz + pz, bow_mag * 0.30);
                             add_src(&mut self.source, gx - px, gz - pz, bow_mag * 0.30);
@@ -360,7 +369,7 @@ impl LocalFluid {
                         if trail_strength > 0.01 {
                             let u = horiz_len.min(12.0);
                             let stern_factor = (trail_strength / 2.1).clamp(0.25, 1.15);
-                            let stern_mag = (0.035 * u * u + 0.05 * u) * alpha * stern_factor * foil_scale;
+                            let stern_mag = (0.035 * u * u) * wake_ramp * alpha * stern_factor * foil_scale;
                             add_src(&mut self.source, gx - fx, gz - fz, -stern_mag * 0.85);
                             add_src(&mut self.source, gx - 2 * fx, gz - 2 * fz, stern_mag * 0.40);
                             add_src(&mut self.source, gx - 2 * fx + px, gz - 2 * fz + pz, stern_mag * 0.28);
@@ -721,6 +730,8 @@ impl LocalFluid {
         // 3. 2D Shallow-Water step with Dirichlet outer 2-cell ring + 3-cell sponge damping
         let wave_c2 = 6.0f32;
         let damping = 0.994f32;
+        let horiz_speed_sq = lin_vel.x * lin_vel.x + lin_vel.z * lin_vel.z;
+        let vessel_static = horiz_speed_sq < 0.30 && (-lin_vel.y) < 2.8;
         let sx_u = self.size_x as u32;
         let sz_u = self.size_z as u32;
 
@@ -770,6 +781,8 @@ impl LocalFluid {
                     // pass directly under the hull and lift/drop/pitch the boat.
                     let coupling = if edge_dist <= 4 {
                         0.15 * (5 - edge_dist) as f32 * sub_dt * 10.0
+                    } else if vessel_static {
+                        (2.5 * sub_dt).min(0.25)
                     } else {
                         (0.55 * sub_dt).min(0.05)
                     };

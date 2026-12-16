@@ -1260,7 +1260,17 @@ public final class RegionalWaveRenderer {
 				continue;
 			}
 			float speed = (float) Math.hypot(v.getLinVel().x, v.getLinVel().z);
-			float speedBoost = Math.min(1.60f, 0.45f + speed * 0.16f);
+			List<ModPayloads.VoxelEntry> emitters = v.getWakeEmitters();
+			boolean hasActiveProp = false;
+			for (int ei = 0; ei < emitters.size(); ei++) {
+				int f = emitters.get(ei).flags();
+				if ((f & (com.mcphy.block.PhysicsHelmBlock.FLAG_PROP | com.mcphy.block.PhysicsHelmBlock.FLAG_POWER_ACTIVE))
+					== (com.mcphy.block.PhysicsHelmBlock.FLAG_PROP | com.mcphy.block.PhysicsHelmBlock.FLAG_POWER_ACTIVE)) {
+					hasActiveProp = true;
+					break;
+				}
+			}
+			float motionWeight = hasActiveProp ? 1.0f : smoothstep(0.35f, 1.3f, speed);
 			int vox = v.getHfOriginX();
 			int voz = v.getHfOriginZ();
 			int minVx = Math.max(0, vox - data.originX());
@@ -1290,12 +1300,15 @@ public final class RegionalWaveRenderer {
 					float localH = v.sampleInterpolatedHeightfield(data.originX() + vx, data.originZ() + vz, cornerY[vIdx], nowNanos);
 					float baseRegH = cornerY[vIdx];
 					float delta = localH - baseRegH;
-					cornerY[vIdx] += Math.max(-0.85f, Math.min(0.85f, delta)) * fade;
+					float splashWeight = smoothstep(0.08f, 0.25f, Math.abs(delta));
+					float blendWeight = Math.max(motionWeight, splashWeight);
+					if (blendWeight > 0.001f) {
+						cornerY[vIdx] += Math.max(-0.85f, Math.min(0.85f, delta)) * fade * blendWeight;
+					}
 				}
 			}
 
 			// Deposit direct 60 FPS stern wake & prop-depth churn using cached outer/prop wake emitters.
-			List<ModPayloads.VoxelEntry> emitters = v.getWakeEmitters();
 			if (!emitters.isEmpty()) {
 				float velDirX = speed > 0.20f ? (float) (v.getLinVel().x / speed) : 0.0f;
 				float velDirZ = speed > 0.20f ? (float) (v.getLinVel().z / speed) : 0.0f;
