@@ -72,6 +72,8 @@ import org.joml.Vector3f;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.List;
 import java.util.Map;
@@ -90,6 +92,9 @@ public class PhysicsVesselEntity extends Entity {
 	private boolean solidVoxelSetDirty = true;
 	private volatile List<ModPayloads.VoxelEntry> exposedVoxels = List.of();
 	private boolean exposedVoxelsDirty = true;
+	private volatile Long2IntOpenHashMap localBlockLights = new Long2IntOpenHashMap();
+	private volatile Long2IntOpenHashMap localSkyLights = new Long2IntOpenHashMap();
+	private boolean localBlockLightsDirty = true;
 
 	private final Quaternionf rotation = new Quaternionf();
 	private final Quaternionf prevRotation = new Quaternionf();
@@ -144,6 +149,7 @@ public class PhysicsVesselEntity extends Entity {
 	private final Map<Long, ItemStack> jukeboxRecords = new HashMap<>();
 	private final Map<Long, String[]> signTexts = new HashMap<>();
 	private final Map<Long, Integer> buttonTimers = new HashMap<>();
+	private boolean warnedSizeLimit = false;
 
 	private static final class VesselFurnaceState {
 		final SimpleContainer container = new SimpleContainer(3);
@@ -245,6 +251,7 @@ public class PhysicsVesselEntity extends Entity {
 		entity.dirtyPalette = true;
 		entity.solidVoxelSetDirty = true;
 		entity.exposedVoxelsDirty = true;
+		entity.localBlockLightsDirty = true;
 		return entity;
 	}
 
@@ -367,10 +374,13 @@ public class PhysicsVesselEntity extends Entity {
 		this.isWreck = payload.isWreck();
 		if (!payload.voxels().isEmpty()) {
 			this.voxels.clear();
+		this.cachedMapFootprint = null;
 			this.voxels.addAll(payload.voxels());
 			this.dryPockets = HullPocketHelper.compute(this.voxels);
 			this.solidVoxelSetDirty = true;
 		exposedVoxelsDirty = true;
+		localBlockLightsDirty = true;
+		this.cachedMapFootprint = null;
 			rebuildWakeEmitters();
 		}
 		updateWorldBoundingBox();
@@ -379,13 +389,16 @@ public class PhysicsVesselEntity extends Entity {
 	@Override
 	public void startSeenByPlayer(ServerPlayer player) {
 		super.startSeenByPlayer(player);
-		if (level() instanceof ServerLevel serverLevel && this.bodyId == 0 && !voxels.isEmpty()) {
+		if (level() instanceof ServerLevel serverLevel) {
 			PhysicsWorldManager manager = PhysicsWorldManager.get(serverLevel.getServer());
 			if (manager != null) {
-				long newId = manager.rehydrateVessel(this);
-				if (newId != 0L) {
-					this.bodyId = newId;
+				if (this.bodyId == 0 && !voxels.isEmpty()) {
+					long newId = manager.rehydrateVessel(this);
+					if (newId != 0L) {
+						this.bodyId = newId;
+					}
 				}
+				manager.syncTethersToPlayer(player);
 			}
 		}
 		ServerPlayNetworking.send(player, buildSyncPayload(true));
@@ -472,7 +485,17 @@ public class PhysicsVesselEntity extends Entity {
 	@Override
 	public InteractionResult interact(Player player, InteractionHand hand, Vec3 location) {
 		if (!(level() instanceof ServerLevel serverLevel)) {
-			return InteractionResult.SUCCESS;
+			ItemStack clientHeld = player.getItemInHand(hand);
+			if (clientHeld.getItem() instanceof BlockItem
+				|| clientHeld.is(Items.LEAD)
+				|| clientHeld.is(Items.WATER_BUCKET)
+				|| clientHeld.is(Items.BUCKET)
+				|| (player.isShiftKeyDown() && (clientHeld.is(ItemTags.AXES) || clientHeld.is(ItemTags.PICKAXES) || clientHeld.isEmpty() || clientHeld.is(Items.SHEARS)))
+				|| isClientAimingToolTarget(player, clientHeld)
+				|| isClientAimingInteractive(player)) {
+				return InteractionResult.SUCCESS;
+			}
+			return InteractionResult.PASS;
 		}
 
 		double reach = player.getAbilities().instabuild ? 5.0 : 4.5;
@@ -494,6 +517,9 @@ public class PhysicsVesselEntity extends Entity {
 
 		if (held.is(Items.LEAD)) {
 			VoxelHit hit = raycastLocalVoxel(player, reach, true);
+			if (hit == null) {
+				hit = raycastLocalVoxel(player, reach + 1.5, false);
+			}
 			if (hit != null && MooringHandler.handleVesselLeadInteract(
 				serverLevel, player, held, this,
 				hit.voxel.lx(), hit.voxel.ly(), hit.voxel.lz()
@@ -545,6 +571,18 @@ public class PhysicsVesselEntity extends Entity {
 			}
 		}
 
+		if (held.is(Items.BUCKET)) {
+			VoxelHit wHit = raycastLocalVoxel(player, reach, false);
+			if (wHit != null && Block.stateById(wHit.voxel.blockStateId()).is(Blocks.WATER)) {
+				voxels.remove(wHit.index);
+				serverLevel.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.BUCKET_FILL, SoundSource.BLOCKS, 1.0f, 1.0f);
+				if (!player.getAbilities().instabuild) {
+					player.setItemInHand(hand, ItemUtils.createFilledResult(held, player, new ItemStack(Items.WATER_BUCKET)));
+				}
+				syncRebuildAfterEdit(serverLevel);
+				return InteractionResult.CONSUME;
+			}
+		}
 		if (held.is(Items.BUCKET) && floodFraction > 0.01f) {
 			PhysicsWorldManager manager = PhysicsWorldManager.get(serverLevel.getServer());
 			if (manager != null && manager.bailVessel(bodyId, 1.0f) > 0.01f) {
@@ -601,7 +639,39 @@ public class PhysicsVesselEntity extends Entity {
 				}
 				return InteractionResult.PASS;
 			}
-			long adjKey = HullPocketHelper.packPos(hit.voxel.lx() + hit.faceX, hit.voxel.ly() + hit.faceY, hit.voxel.lz() + hit.faceZ);
+			int tnx = hit.voxel.lx() + hit.faceX;
+			int tny = hit.voxel.ly() + hit.faceY;
+			int tnz = hit.voxel.lz() + hit.faceZ;
+			BlockState hitBs = Block.stateById(hit.voxel.blockStateId());
+			if (hitBs.hasProperty(BlockStateProperties.WATERLOGGED) && !hitBs.getValue(BlockStateProperties.WATERLOGGED)) {
+				BlockState logged = hitBs.setValue(BlockStateProperties.WATERLOGGED, true);
+				voxels.set(hit.index, new ModPayloads.VoxelEntry(
+					hit.voxel.lx(), hit.voxel.ly(), hit.voxel.lz(),
+					Block.getId(logged), PhysicsHelmBlock.flagsFor(logged, hit.voxel.ly(), null)
+				));
+				serverLevel.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.BUCKET_EMPTY, SoundSource.BLOCKS, 1.0f, 1.0f);
+				if (!player.getAbilities().instabuild) {
+					player.setItemInHand(hand, ItemUtils.createFilledResult(held, player, new ItemStack(Items.BUCKET)));
+				}
+				syncRebuildAfterEdit(serverLevel);
+				return InteractionResult.CONSUME;
+			}
+			if (Math.abs(tnx) <= PhysicsHelmBlock.MAX_RADIUS && Math.abs(tny) <= PhysicsHelmBlock.MAX_RADIUS
+				&& Math.abs(tnz) <= PhysicsHelmBlock.MAX_RADIUS && voxels.size() < PhysicsHelmBlock.MAX_VOXELS
+				&& findVoxelIndex(tnx, tny, tnz) < 0 && isSealedBasinCell(tnx, tny, tnz)) {
+				BlockState waterBs = Blocks.WATER.defaultBlockState();
+				voxels.add(new ModPayloads.VoxelEntry(
+					(short) tnx, (short) tny, (short) tnz,
+					Block.getId(waterBs), PhysicsHelmBlock.flagsFor(waterBs, tny, hitBs)
+				));
+				serverLevel.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.BUCKET_EMPTY, SoundSource.BLOCKS, 1.0f, 1.0f);
+				if (!player.getAbilities().instabuild) {
+					player.setItemInHand(hand, ItemUtils.createFilledResult(held, player, new ItemStack(Items.BUCKET)));
+				}
+				syncRebuildAfterEdit(serverLevel);
+				return InteractionResult.CONSUME;
+			}
+			long adjKey = HullPocketHelper.packPos(tnx, tny, tnz);
 			if (!dryPockets.dryCells().contains(adjKey)) {
 				// Aiming at an exterior face / gunwale: dump the bucket overboard cleanly
 				serverLevel.playSound(
@@ -640,6 +710,31 @@ public class PhysicsVesselEntity extends Entity {
 			|| com.mcphy.physics.DeckCollisionHandler.isOnVesselLadder(player);
 		if ((!player.isShiftKeyDown() || allowInteractiveWhileSneaking)
 			&& !held.is(Items.BUCKET) && !held.is(Items.WATER_BUCKET)) {
+			if (held.is(ItemTags.HOES)) {
+				VoxelHit hoeHit = raycastLocalVoxel(player, reach, true);
+				if (hoeHit != null) {
+					BlockState hBs = Block.stateById(hoeHit.voxel.blockStateId());
+					BlockState tilled = null;
+					if ((hBs.is(Blocks.DIRT) || hBs.is(Blocks.GRASS_BLOCK) || hBs.is(Blocks.DIRT_PATH))
+						&& findVoxelIndex(hoeHit.voxel.lx(), hoeHit.voxel.ly() + 1, hoeHit.voxel.lz()) < 0) {
+						tilled = Blocks.FARMLAND.defaultBlockState();
+					} else if (hBs.is(Blocks.COARSE_DIRT) || hBs.is(Blocks.ROOTED_DIRT)) {
+						tilled = Blocks.DIRT.defaultBlockState();
+					}
+					if (tilled != null) {
+						voxels.set(hoeHit.index, new ModPayloads.VoxelEntry(
+							hoeHit.voxel.lx(), hoeHit.voxel.ly(), hoeHit.voxel.lz(),
+							Block.getId(tilled), PhysicsHelmBlock.flagsFor(tilled, hoeHit.voxel.ly(), null)
+						));
+						serverLevel.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.HOE_TILL, SoundSource.BLOCKS, 1.0f, 1.0f);
+						if (!player.getAbilities().instabuild) {
+							held.hurtAndBreak(1, player, hand == InteractionHand.MAIN_HAND ? net.minecraft.world.entity.EquipmentSlot.MAINHAND : net.minecraft.world.entity.EquipmentSlot.OFFHAND);
+						}
+						syncRebuildAfterEdit(serverLevel);
+						return InteractionResult.CONSUME;
+					}
+				}
+			}
 			VoxelHit hit = raycastLocalVoxel(player, reach, true);
 			if (hit != null) {
 				Block hitBlock = Block.stateById(hit.voxel.blockStateId()).getBlock();
@@ -680,6 +775,34 @@ public class PhysicsVesselEntity extends Entity {
 						player.openMenu(new SimpleMenuProvider(
 							(id, inv, p) -> new net.minecraft.world.inventory.ShulkerBoxMenu(id, inv, container),
 							Component.translatable("container.shulkerBox")
+						));
+					} else if (hitBlock instanceof net.minecraft.world.level.block.ChestBlock) {
+						BlockState chestState = Block.stateById(hit.voxel.blockStateId());
+						if (chestState.hasProperty(net.minecraft.world.level.block.ChestBlock.TYPE)
+							&& chestState.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) != net.minecraft.world.level.block.state.properties.ChestType.SINGLE) {
+							var cType = chestState.getValue(net.minecraft.world.level.block.ChestBlock.TYPE);
+							Direction conn = net.minecraft.world.level.block.ChestBlock.getConnectedDirection(chestState);
+							int px = hit.voxel.lx() + conn.getStepX();
+							int pz = hit.voxel.lz() + conn.getStepZ();
+							int pIdx = findVoxelIndex(px, hit.voxel.ly(), pz);
+							if (pIdx >= 0 && Block.stateById(voxels.get(pIdx).blockStateId()).getBlock() == hitBlock) {
+								long pKey = HullPocketHelper.packPos(px, hit.voxel.ly(), pz);
+								SimpleContainer partner = storageContainers.computeIfAbsent(pKey, k -> new SimpleContainer(27));
+								net.minecraft.world.Container doubleInv = (cType == net.minecraft.world.level.block.state.properties.ChestType.RIGHT)
+									? new net.minecraft.world.CompoundContainer(container, partner)
+									: new net.minecraft.world.CompoundContainer(partner, container);
+								serverLevel.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.CHEST_OPEN, SoundSource.BLOCKS, 0.6f, 1.0f);
+								player.openMenu(new SimpleMenuProvider(
+									(id, inv, p) -> net.minecraft.world.inventory.ChestMenu.sixRows(id, inv, doubleInv),
+									Component.translatable("container.chestDouble")
+								));
+								return InteractionResult.CONSUME;
+							}
+						}
+						serverLevel.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.CHEST_OPEN, SoundSource.BLOCKS, 0.6f, 1.0f);
+						player.openMenu(new SimpleMenuProvider(
+							(id, inv, p) -> net.minecraft.world.inventory.ChestMenu.threeRows(id, inv, container),
+							Component.translatable("container.chest")
 						));
 					} else {
 						boolean isBarrel = hitBlock instanceof net.minecraft.world.level.block.BarrelBlock;
@@ -745,6 +868,53 @@ public class PhysicsVesselEntity extends Entity {
 						}, Component.translatable("container.cartography_table")));
 					return InteractionResult.CONSUME;
 				}
+				if (hitBlock instanceof net.minecraft.world.level.block.EnderChestBlock) {
+					serverLevel.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.ENDER_CHEST_OPEN, SoundSource.BLOCKS, 0.6f, 1.0f);
+					player.openMenu(new SimpleMenuProvider(
+						(id, inv, p) -> net.minecraft.world.inventory.ChestMenu.threeRows(id, inv, player.getEnderChestInventory()),
+						Component.translatable("container.enderchest")
+					));
+					return InteractionResult.CONSUME;
+				}
+				if (hitBlock instanceof net.minecraft.world.level.block.HopperBlock) {
+					long cKey = HullPocketHelper.packPos(hit.voxel.lx(), hit.voxel.ly(), hit.voxel.lz());
+					SimpleContainer container = storageContainers.computeIfAbsent(cKey, k -> new SimpleContainer(5));
+					player.openMenu(new SimpleMenuProvider(
+						(id, inv, p) -> new net.minecraft.world.inventory.HopperMenu(id, inv, container),
+						Component.translatable("container.hopper")
+					));
+					return InteractionResult.CONSUME;
+				}
+				if (hitBlock instanceof net.minecraft.world.level.block.DispenserBlock) {
+					long cKey = HullPocketHelper.packPos(hit.voxel.lx(), hit.voxel.ly(), hit.voxel.lz());
+					SimpleContainer container = storageContainers.computeIfAbsent(cKey, k -> new SimpleContainer(9));
+					boolean isDropper = hitBlock instanceof net.minecraft.world.level.block.DropperBlock;
+					player.openMenu(new SimpleMenuProvider(
+						(id, inv, p) -> new net.minecraft.world.inventory.DispenserMenu(id, inv, container),
+						Component.translatable(isDropper ? "container.dropper" : "container.dispenser")
+					));
+					return InteractionResult.CONSUME;
+				}
+				if (hitBlock instanceof net.minecraft.world.level.block.GrindstoneBlock) {
+					player.openMenu(new SimpleMenuProvider(
+						(id, inv, p) -> new net.minecraft.world.inventory.GrindstoneMenu(id, inv, ContainerLevelAccess.create(serverLevel, blockPosition())) {
+						@Override
+							public boolean stillValid(Player pl) {
+								return !PhysicsVesselEntity.this.isRemoved() && pl.distanceToSqr(PhysicsVesselEntity.this) <= 64.0;
+							}
+						}, Component.translatable("container.grindstone_title")));
+					return InteractionResult.CONSUME;
+				}
+				if (hitBlock instanceof net.minecraft.world.level.block.SmithingTableBlock) {
+					player.openMenu(new SimpleMenuProvider(
+						(id, inv, p) -> new net.minecraft.world.inventory.SmithingMenu(id, inv, ContainerLevelAccess.create(serverLevel, blockPosition())) {
+						@Override
+							public boolean stillValid(Player pl) {
+								return !PhysicsVesselEntity.this.isRemoved() && pl.distanceToSqr(PhysicsVesselEntity.this) <= 64.0;
+							}
+						}, Component.translatable("container.upgrade")));
+					return InteractionResult.CONSUME;
+				}
 				if (hitBlock instanceof net.minecraft.world.level.block.EnchantingTableBlock) {
 					player.openMenu(new SimpleMenuProvider(
 						(id, inv, p) -> new net.minecraft.world.inventory.EnchantmentMenu(id, inv, ContainerLevelAccess.create(serverLevel, blockPosition())) {
@@ -762,8 +932,9 @@ public class PhysicsVesselEntity extends Entity {
 		}
 
 		if (held.getItem() instanceof BlockItem blockItem) {
-			boolean placingClimbable = blockItem.getBlock().defaultBlockState().is(net.minecraft.tags.BlockTags.CLIMBABLE);
-			VoxelHit hit = raycastLocalVoxel(player, reach, !placingClimbable);
+			boolean allowHitClimbable = blockItem.getBlock().defaultBlockState().is(net.minecraft.tags.BlockTags.CLIMBABLE)
+				|| blockItem.getBlock() instanceof TrapDoorBlock;
+			VoxelHit hit = raycastLocalVoxel(player, reach, !allowHitClimbable);
 			if (hit == null) {
 				return InteractionResult.PASS;
 			}
@@ -802,21 +973,63 @@ public class PhysicsVesselEntity extends Entity {
 				}
 			}
 
-			for (ModPayloads.VoxelEntry v : voxels) {
+			int replaceWaterIdx = -1;
+			for (int vi = 0; vi < voxels.size(); vi++) {
+				ModPayloads.VoxelEntry v = voxels.get(vi);
 				if (v.lx() == nx && v.ly() == ny && v.lz() == nz) {
+					if (Block.stateById(v.blockStateId()).is(Blocks.WATER)) {
+						replaceWaterIdx = vi;
+						break;
+					}
 					return InteractionResult.FAIL;
 				}
 			}
 
+			int belowIdx = -1;
 			BlockState belowState = null;
-			for (ModPayloads.VoxelEntry v : voxels) {
+			for (int vi = 0; vi < voxels.size(); vi++) {
+				ModPayloads.VoxelEntry v = voxels.get(vi);
 				if (v.lx() == nx && v.ly() == ny - 1 && v.lz() == nz) {
+					belowIdx = vi;
 					belowState = Block.stateById(v.blockStateId());
 					break;
 				}
 			}
 
 			BlockState newState = blockItem.getBlock().defaultBlockState();
+			if (newState.getBlock() instanceof net.minecraft.world.level.block.CropBlock
+				|| newState.getBlock() instanceof net.minecraft.world.level.block.StemBlock
+				|| newState.getBlock() instanceof net.minecraft.world.level.block.PitcherCropBlock) {
+				if (belowState == null || !belowState.is(Blocks.FARMLAND)) {
+					return InteractionResult.FAIL;
+				}
+			} else if (newState.is(Blocks.SUGAR_CANE)) {
+				if (belowState == null) {
+					return InteractionResult.FAIL;
+				}
+				if (!belowState.is(Blocks.SUGAR_CANE)) {
+					boolean validSoil = belowState.is(net.minecraft.tags.BlockTags.DIRT) || belowState.is(net.minecraft.tags.BlockTags.SAND);
+					if (!validSoil || !hasAdjacentWaterVoxel(nx, ny - 1, nz)) {
+						return InteractionResult.FAIL;
+					}
+				}
+			}
+			if (replaceWaterIdx >= 0) {
+				voxels.remove(replaceWaterIdx);
+				if (belowIdx > replaceWaterIdx) {
+					belowIdx--;
+				}
+			}
+			if (belowIdx >= 0 && belowState != null && belowState.is(Blocks.FARMLAND)
+				&& !(newState.getBlock() instanceof net.minecraft.world.level.block.CropBlock)
+				&& !(newState.getBlock() instanceof net.minecraft.world.level.block.StemBlock)
+				&& !(newState.getBlock() instanceof net.minecraft.world.level.block.PitcherCropBlock)
+				&& !newState.is(Blocks.SUGAR_CANE)
+				&& (PhysicsHelmBlock.flagsFor(newState, ny, belowState) & PhysicsHelmBlock.FLAG_SOLID) != 0) {
+				ModPayloads.VoxelEntry bv = voxels.get(belowIdx);
+				BlockState dirt = Blocks.DIRT.defaultBlockState();
+				voxels.set(belowIdx, new ModPayloads.VoxelEntry(bv.lx(), bv.ly(), bv.lz(), Block.getId(dirt), PhysicsHelmBlock.flagsFor(dirt, bv.ly(), null)));
+			}
 			Direction hitDir = hitFaceDirection(hit.faceX, hit.faceY, hit.faceZ);
 			Direction localHoriz = localPlayerFacing(player);
 			float hitFracY = hit.hitY - (hit.voxel.ly() - 0.5f);
@@ -927,6 +1140,49 @@ public class PhysicsVesselEntity extends Entity {
 				newState = newState.setValue(BlockStateProperties.HORIZONTAL_FACING, horiz);
 			} else if (newState.hasProperty(BlockStateProperties.FACING)) {
 				newState = newState.setValue(BlockStateProperties.FACING, hitDir);
+			} else if (newState.getBlock() instanceof net.minecraft.world.level.block.ChestBlock chestBlk) {
+				Direction cFacing = localHoriz.getOpposite();
+				var cType = net.minecraft.world.level.block.state.properties.ChestType.SINGLE;
+				if (!player.isShiftKeyDown()) {
+					BlockState clickedState = Block.stateById(hit.voxel.blockStateId());
+					if (clickedState.getBlock() == chestBlk
+						&& hitDir.getAxis().isHorizontal()
+						&& clickedState.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) == net.minecraft.world.level.block.state.properties.ChestType.SINGLE) {
+						Direction hitFacing = clickedState.getValue(net.minecraft.world.level.block.ChestBlock.FACING);
+						if (hitDir.getAxis() != hitFacing.getAxis()) {
+							cFacing = hitFacing;
+						}
+					}
+					Direction cwDir = cFacing.getClockWise();
+					Direction ccwDir = cFacing.getCounterClockWise();
+					int cwIdx = findVoxelIndex(nx + cwDir.getStepX(), ny, nz + cwDir.getStepZ());
+					int ccwIdx = findVoxelIndex(nx + ccwDir.getStepX(), ny, nz + ccwDir.getStepZ());
+					if (cwIdx >= 0) {
+						ModPayloads.VoxelEntry nV = voxels.get(cwIdx);
+						BlockState nBs = Block.stateById(nV.blockStateId());
+						if (nBs.getBlock() == chestBlk
+							&& nBs.getValue(net.minecraft.world.level.block.ChestBlock.FACING) == cFacing
+							&& nBs.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) == net.minecraft.world.level.block.state.properties.ChestType.SINGLE) {
+							cType = net.minecraft.world.level.block.state.properties.ChestType.LEFT;
+							BlockState paired = nBs.setValue(net.minecraft.world.level.block.ChestBlock.TYPE, net.minecraft.world.level.block.state.properties.ChestType.RIGHT);
+							voxels.set(cwIdx, new ModPayloads.VoxelEntry(nV.lx(), nV.ly(), nV.lz(), Block.getId(paired), nV.flags()));
+						}
+					}
+					if (cType == net.minecraft.world.level.block.state.properties.ChestType.SINGLE && ccwIdx >= 0) {
+						ModPayloads.VoxelEntry nV = voxels.get(ccwIdx);
+						BlockState nBs = Block.stateById(nV.blockStateId());
+						if (nBs.getBlock() == chestBlk
+							&& nBs.getValue(net.minecraft.world.level.block.ChestBlock.FACING) == cFacing
+							&& nBs.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) == net.minecraft.world.level.block.state.properties.ChestType.SINGLE) {
+							cType = net.minecraft.world.level.block.state.properties.ChestType.RIGHT;
+							BlockState paired = nBs.setValue(net.minecraft.world.level.block.ChestBlock.TYPE, net.minecraft.world.level.block.state.properties.ChestType.LEFT);
+							voxels.set(ccwIdx, new ModPayloads.VoxelEntry(nV.lx(), nV.ly(), nV.lz(), Block.getId(paired), nV.flags()));
+						}
+					}
+				}
+				newState = newState
+					.setValue(net.minecraft.world.level.block.ChestBlock.FACING, cFacing)
+					.setValue(net.minecraft.world.level.block.ChestBlock.TYPE, cType);
 			} else if (newState.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
 				newState = newState.setValue(BlockStateProperties.HORIZONTAL_FACING, localHoriz.getOpposite());
 			}
@@ -962,6 +1218,15 @@ public class PhysicsVesselEntity extends Entity {
 				Block.getId(newState),
 				flags
 			));
+			if (!warnedSizeLimit && (voxels.size() >= (PhysicsHelmBlock.MAX_VOXELS * 9) / 10
+				|| Math.abs(nx) >= PhysicsHelmBlock.MAX_RADIUS - 2
+				|| Math.abs(ny) >= PhysicsHelmBlock.MAX_RADIUS - 2
+				|| Math.abs(nz) >= PhysicsHelmBlock.MAX_RADIUS - 2)) {
+				warnedSizeLimit = true;
+				player.sendOverlayMessage(Component.literal(
+					"Approaching vessel size limit (" + voxels.size() + "/" + PhysicsHelmBlock.MAX_VOXELS + " blocks)"
+				));
+			}
 
 			if (newState.getBlock() instanceof net.minecraft.world.level.block.DoorBlock) {
 				BlockState upper = newState.setValue(
@@ -1077,30 +1342,40 @@ public class PhysicsVesselEntity extends Entity {
 			);
 			changed = true;
 		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.BedBlock) {
+			Direction bedFacing = bs.getValue(net.minecraft.world.level.block.BedBlock.FACING);
+			var bedPart = bs.getValue(net.minecraft.world.level.block.BedBlock.PART);
+			short headLx = entry.lx();
+			short headLy = entry.ly();
+			short headLz = entry.lz();
+			if (bedPart == net.minecraft.world.level.block.state.properties.BedPart.FOOT) {
+				headLx = (short) (headLx + bedFacing.getStepX());
+				headLy = (short) (headLy + bedFacing.getStepY());
+				headLz = (short) (headLz + bedFacing.getStepZ());
+			}
 			PhysicsWorldManager mgr = PhysicsWorldManager.get(level.getServer());
+			boolean respawnChanged = false;
 			if (mgr != null && player instanceof ServerPlayer sp) {
-				sp.setRespawnPosition(null, false);
-				mgr.setVesselRespawn(sp.getUUID(), this, entry.lx(), entry.ly(), entry.lz());
+				boolean hadVanillaRespawn = sp.getRespawnConfig() != null;
+				if (hadVanillaRespawn) {
+					sp.setRespawnPosition(null, false);
+				}
+				respawnChanged = mgr.setVesselRespawn(sp.getUUID(), this, headLx, headLy, headLz) || hadVanillaRespawn;
+				if (respawnChanged) {
+					sp.sendSystemMessage(Component.translatable("block.minecraft.set_spawn"));
+				}
 			}
 			if (!level.isDarkOutside() && !level.isThundering()) {
-				player.sendOverlayMessage(Component.literal("Respawn point set on vessel"));
-			} else {
-				var overworldClock = level.registryAccess()
-					.lookupOrThrow(net.minecraft.core.registries.Registries.WORLD_CLOCK)
-					.getOrThrow(net.minecraft.world.clock.WorldClocks.OVERWORLD);
-				level.clockManager().moveToTimeMarker(overworldClock, net.minecraft.world.clock.ClockTimeMarkers.WAKE_UP_FROM_SLEEP);
-				if (level.isRaining() || level.isThundering()) {
-					level.resetWeatherCycle();
+				if (!respawnChanged) {
+					player.sendOverlayMessage(Component.translatable("block.minecraft.bed.no_sleep"));
 				}
-				player.resetStat(net.minecraft.stats.Stats.CUSTOM.get(net.minecraft.stats.Stats.TIME_SINCE_REST));
-				if (player instanceof ServerPlayer sp) {
-					com.mcphy.physics.DeckCollisionHandler.bindPlayerToVessel(sp, this);
-				} else {
-					player.setDeltaMovement(Vec3.ZERO);
-					player.fallDistance = 0.0f;
-					player.setOnGround(true);
+			} else if (player instanceof ServerPlayer sp && level instanceof ServerLevel sl) {
+				if (!sp.isSleeping()) {
+					Vec3 headWorld = com.mcphy.physics.DeckCollisionHandler.startVesselSleep(
+						sp, this, headLx, headLy, headLz, bedFacing
+					);
+					sp.startSleeping(BlockPos.containing(headWorld));
+					sl.updateSleepingPlayerList();
 				}
-				player.sendOverlayMessage(Component.literal("Respawn point set & slept until morning"));
 			}
 			return true;
 		} else if (bs.getBlock() instanceof FenceGateBlock) {
@@ -1154,6 +1429,113 @@ public class PhysicsVesselEntity extends Entity {
 					}
 				}
 			}
+		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.RepeaterBlock) {
+			bs = bs.cycle(net.minecraft.world.level.block.RepeaterBlock.DELAY);
+			level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.COMPARATOR_CLICK, SoundSource.BLOCKS, 0.5f, 0.55f);
+			changed = true;
+		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.ComparatorBlock) {
+			bs = bs.cycle(net.minecraft.world.level.block.ComparatorBlock.MODE);
+			boolean sub = bs.getValue(net.minecraft.world.level.block.ComparatorBlock.MODE) == net.minecraft.world.level.block.state.properties.ComparatorMode.SUBTRACT;
+			level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.COMPARATOR_CLICK, SoundSource.BLOCKS, 0.5f, sub ? 0.55f : 0.5f);
+			changed = true;
+		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.BellBlock) {
+			level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.BELL_BLOCK, SoundSource.BLOCKS, 2.0f, 1.0f);
+			return true;
+		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.ComposterBlock) {
+			int lvl = bs.getValue(net.minecraft.world.level.block.ComposterBlock.LEVEL);
+			if (lvl == 8) {
+				level.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(
+					level, player.getX(), player.getY() + 0.5, player.getZ(), new ItemStack(Items.BONE_MEAL)));
+				bs = bs.setValue(net.minecraft.world.level.block.ComposterBlock.LEVEL, 0);
+				level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.COMPOSTER_EMPTY, SoundSource.BLOCKS, 0.8f, 1.0f);
+				changed = true;
+			} else {
+				ItemStack held = player.getMainHandItem();
+				float chance = held.has(net.minecraft.core.component.DataComponents.COMPOSTABLE) ? 0.65f : 0.0f;
+				if (chance > 0.0f && lvl < 7) {
+					if (!player.getAbilities().instabuild) {
+						held.shrink(1);
+					}
+					boolean success = level.getRandom().nextFloat() < chance;
+					if (success) {
+						int nextLvl = lvl + 1;
+						bs = bs.setValue(net.minecraft.world.level.block.ComposterBlock.LEVEL, nextLvl == 7 ? 8 : nextLvl);
+						changed = true;
+					}
+					level.playSound(null, player.getX(), player.getY(), player.getZ(),
+						success ? SoundEvents.COMPOSTER_FILL_SUCCESS : SoundEvents.COMPOSTER_FILL, SoundSource.BLOCKS, 0.8f, 1.0f);
+					if (!changed) return true;
+				}
+			}
+		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.CakeBlock) {
+			if (player.canEat(false)) {
+				player.getFoodData().eat(2, 0.1f);
+				level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.GENERIC_EAT, SoundSource.PLAYERS, 0.8f, 1.0f);
+				int bites = bs.getValue(net.minecraft.world.level.block.CakeBlock.BITES);
+				if (bites < 6) {
+					bs = bs.setValue(net.minecraft.world.level.block.CakeBlock.BITES, bites + 1);
+					changed = true;
+				} else {
+					voxels.remove(hit.index);
+					this.solidVoxelSetDirty = true;
+					this.exposedVoxelsDirty = true;
+					syncRebuildAfterEdit(level);
+					return true;
+				}
+			}
+		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.AbstractCandleBlock
+			&& bs.hasProperty(net.minecraft.world.level.block.AbstractCandleBlock.LIT)) {
+			boolean lit = bs.getValue(net.minecraft.world.level.block.AbstractCandleBlock.LIT);
+			ItemStack held = player.getMainHandItem();
+			if (!lit && (held.is(Items.FLINT_AND_STEEL) || held.is(Items.FIRE_CHARGE))) {
+				bs = bs.setValue(net.minecraft.world.level.block.AbstractCandleBlock.LIT, true);
+				if (!player.getAbilities().instabuild && held.is(Items.FIRE_CHARGE)) {
+					held.shrink(1);
+				}
+				level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.FLINTANDSTEEL_USE, SoundSource.BLOCKS, 0.8f, 1.0f);
+				changed = true;
+			} else if (lit && held.isEmpty()) {
+				bs = bs.setValue(net.minecraft.world.level.block.AbstractCandleBlock.LIT, false);
+				level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.CANDLE_EXTINGUISH, SoundSource.BLOCKS, 0.8f, 1.0f);
+				changed = true;
+			}
+		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.TntBlock) {
+			ItemStack held = player.getMainHandItem();
+			if (held.is(Items.FLINT_AND_STEEL) || held.is(Items.FIRE_CHARGE)) {
+				if (!player.getAbilities().instabuild && held.is(Items.FIRE_CHARGE)) {
+					held.shrink(1);
+				}
+				Vector3f wp = new Vector3f(entry.lx() - comLocal.x, entry.ly() - comLocal.y, entry.lz() - comLocal.z)
+					.rotate(getRotation()).add((float) getX(), (float) getY(), (float) getZ());
+				voxels.remove(hit.index);
+				this.solidVoxelSetDirty = true;
+				this.exposedVoxelsDirty = true;
+				syncRebuildAfterEdit(level);
+				net.minecraft.world.entity.item.PrimedTnt tnt = new net.minecraft.world.entity.item.PrimedTnt(level, wp.x, wp.y, wp.z, player);
+				level.addFreshEntity(tnt);
+				level.playSound(null, wp.x, wp.y, wp.z, SoundEvents.TNT_PRIMED, SoundSource.BLOCKS, 1.0f, 1.0f);
+				return true;
+			}
+		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.FlowerPotBlock pot) {
+			Block potted = pot.getPotted();
+			if (potted != Blocks.AIR) {
+				ItemStack drop = new ItemStack(potted.asItem());
+				if (!drop.isEmpty() && !player.getInventory().add(drop)) {
+					level.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(
+						level, player.getX(), player.getY() + 0.5, player.getZ(), drop));
+				}
+				bs = Blocks.FLOWER_POT.defaultBlockState();
+				changed = true;
+			} else if (player.getMainHandItem().getItem() instanceof BlockItem bi) {
+				Block potBlock = getPottedBlockForContent(bi.getBlock());
+				if (potBlock != null) {
+					bs = potBlock.defaultBlockState();
+					if (!player.getAbilities().instabuild) {
+						player.getMainHandItem().shrink(1);
+					}
+					changed = true;
+				}
+			}
 		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.DaylightDetectorBlock) {
 			boolean inv = !bs.getValue(net.minecraft.world.level.block.DaylightDetectorBlock.INVERTED);
 			bs = bs.setValue(net.minecraft.world.level.block.DaylightDetectorBlock.INVERTED, inv);
@@ -1189,6 +1571,28 @@ public class PhysicsVesselEntity extends Entity {
 			boolean deployed = (flags & PhysicsHelmBlock.FLAG_ANCHOR_DEPLOYED) != 0;
 			boolean nextDeployed = !deployed;
 			if (nextDeployed) {
+				Vector3f wp = new Vector3f(entry.lx() - comLocal.x, entry.ly() - comLocal.y - 0.5f, entry.lz() - comLocal.z)
+					.rotate(getRotation()).add((float) getX(), (float) getY(), (float) getZ());
+				boolean withinReach = wp.y <= seaLevel + 22.0f;
+				if (!withinReach) {
+					BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
+					int px = (int) Math.floor(wp.x);
+					int pz = (int) Math.floor(wp.z);
+					int startY = (int) Math.floor(wp.y);
+					for (int y = startY; y >= startY - 22 && y >= level.getMinY(); y--) {
+						probe.set(px, y, pz);
+						BlockState pbs = level.getBlockState(probe);
+						if (!pbs.getCollisionShape(level, probe).isEmpty() || pbs.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) {
+							withinReach = true;
+							break;
+						}
+					}
+				}
+				if (!withinReach) {
+					level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.CHAIN_HIT, SoundSource.BLOCKS, 0.55f, 0.7f);
+					player.sendOverlayMessage(Component.literal("Anchor out of reach (max 22 blocks above ground/water)"));
+					return true;
+				}
 				flags |= PhysicsHelmBlock.FLAG_ANCHOR_DEPLOYED;
 			} else {
 				flags &= ~PhysicsHelmBlock.FLAG_ANCHOR_DEPLOYED;
@@ -1211,7 +1615,7 @@ public class PhysicsVesselEntity extends Entity {
 
 		if (changed) {
 			voxels.set(hit.index, new ModPayloads.VoxelEntry(entry.lx(), entry.ly(), entry.lz(), Block.getId(bs), flags));
-			PhysicsHelmBlock.propagateRedstone(voxels);
+			triggerAdjacentObservers(entry.lx(), entry.ly(), entry.lz());
 			syncRebuildAfterEdit(level);
 		}
 		return changed;
@@ -1240,15 +1644,18 @@ public class PhysicsVesselEntity extends Entity {
 		if (!player.getAbilities().instabuild && hardness > 0.0f) {
 			long key = HullPocketHelper.packPos(hit.voxel.lx(), hit.voxel.ly(), hit.voxel.lz());
 			MiningProgress mp = miningProgress.computeIfAbsent(player.getUUID(), k -> new MiningProgress());
+			int dtTicks = 1;
 			if (mp.posKey != key || (this.tickCount - mp.lastTick) > 10) {
 				mp.posKey = key;
 				mp.progress = 0.0f;
+			} else {
+				dtTicks = Math.max(1, Math.min(4, this.tickCount - mp.lastTick));
 			}
 			mp.lastTick = this.tickCount;
 			float speed = player.getDestroySpeed(bs);
 			boolean canHarvest = !bs.requiresCorrectToolForDrops() || player.hasCorrectToolForDrops(bs);
 			float divisor = canHarvest ? 30.0f : 100.0f;
-			mp.progress += speed / Math.max(0.05f, hardness) / divisor;
+			mp.progress += (speed / Math.max(0.05f, hardness) / divisor) * dtTicks;
 			if (mp.progress < 1.0f) {
 				int stage = Math.max(0, Math.min(9, (int) (mp.progress * 10.0f)));
 				this.entityData.set(DATA_BREAK_POS, key);
@@ -1315,9 +1722,10 @@ public class PhysicsVesselEntity extends Entity {
 
 		if (!player.getAbilities().instabuild) {
 			boolean canHarvest = !bs.requiresCorrectToolForDrops() || player.hasCorrectToolForDrops(bs);
-			if (canHarvest && bs.getBlock().asItem() != Items.AIR) {
+			net.minecraft.world.item.Item dropItem = bs.is(Blocks.FARMLAND) ? Items.DIRT : bs.getBlock().asItem();
+			if (canHarvest && dropItem != Items.AIR) {
 				level.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(
-					level, dropWorld.x, dropWorld.y + 0.25, dropWorld.z, new ItemStack(bs.getBlock().asItem())
+					level, dropWorld.x, dropWorld.y + 0.25, dropWorld.z, new ItemStack(dropItem)
 				));
 			}
 			ItemStack tool = player.getMainHandItem();
@@ -1330,6 +1738,19 @@ public class PhysicsVesselEntity extends Entity {
 		int by = hit.voxel.ly();
 		int bz = hit.voxel.lz();
 		voxels.remove(hit.index);
+		// Break unsupported crop / sugar cane sitting directly above the broken block
+		int aboveIdx = findVoxelIndex(bx, by + 1, bz);
+		if (aboveIdx >= 0) {
+			BlockState aboveBs = Block.stateById(voxels.get(aboveIdx).blockStateId());
+			if (aboveBs.getBlock() instanceof net.minecraft.world.level.block.CropBlock || aboveBs.is(Blocks.SUGAR_CANE)) {
+				voxels.remove(aboveIdx);
+				if (!player.getAbilities().instabuild && aboveBs.getBlock().asItem() != Items.AIR) {
+					level.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(
+						level, dropWorld.x, dropWorld.y + 1.0, dropWorld.z, new ItemStack(aboveBs.getBlock().asItem())
+					));
+				}
+			}
+		}
 		if (bs.getBlock() instanceof net.minecraft.world.level.block.DoorBlock) {
 			int otherY = by + (bs.getValue(net.minecraft.world.level.block.DoorBlock.HALF) == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER ? 1 : -1);
 			int otherIdx = findVoxelIndex(bx, otherY, bz);
@@ -1343,6 +1764,8 @@ public class PhysicsVesselEntity extends Entity {
 			if (otherIdx >= 0 && Block.stateById(voxels.get(otherIdx).blockStateId()).getBlock() instanceof net.minecraft.world.level.block.BedBlock) {
 				voxels.remove(otherIdx);
 			}
+		} else {
+			unpairChestIfDouble(bx, by, bz, bs);
 		}
 		syncRebuildAfterEdit(level);
 		return true;
@@ -1448,9 +1871,137 @@ public class PhysicsVesselEntity extends Entity {
 			|| neighbor.isFaceSturdy(level, BlockPos.ZERO, dirToSelf);
 	}
 
+	private void triggerAdjacentObservers(int lx, int ly, int lz) {
+		for (int i = 0; i < voxels.size(); i++) {
+			ModPayloads.VoxelEntry v = voxels.get(i);
+			int dist = Math.abs(v.lx() - lx) + Math.abs(v.ly() - ly) + Math.abs(v.lz() - lz);
+			if (dist != 1) {
+				continue;
+			}
+			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.getBlock() instanceof net.minecraft.world.level.block.ObserverBlock) {
+				Direction facing = bs.getValue(net.minecraft.world.level.block.ObserverBlock.FACING);
+				if (v.lx() + facing.getStepX() == lx
+					&& v.ly() + facing.getStepY() == ly
+					&& v.lz() + facing.getStepZ() == lz) {
+					bs = bs.setValue(net.minecraft.world.level.block.ObserverBlock.POWERED, true);
+					voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(bs), v.flags()));
+					buttonTimers.put(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()), 2);
+				}
+			}
+		}
+	}
+
+	private void recomputeVesselRedstone(ServerLevel level) {
+		PhysicsHelmBlock.propagateRedstone(voxels);
+		boolean removedAny = false;
+		for (int i = voxels.size() - 1; i >= 0; i--) {
+			ModPayloads.VoxelEntry v = voxels.get(i);
+			if ((v.flags() & PhysicsHelmBlock.FLAG_REDSTONE_TRIGGER) == 0) {
+				continue;
+			}
+			int cleanFlags = v.flags() & ~PhysicsHelmBlock.FLAG_REDSTONE_TRIGGER;
+			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.getBlock() instanceof net.minecraft.world.level.block.TntBlock) {
+				Vector3f wp = new Vector3f(v.lx() - comLocal.x, v.ly() - comLocal.y, v.lz() - comLocal.z)
+					.rotate(getRotation()).add((float) getX(), (float) getY(), (float) getZ());
+				voxels.remove(i);
+				removedAny = true;
+				net.minecraft.world.entity.item.PrimedTnt tnt = new net.minecraft.world.entity.item.PrimedTnt(level, wp.x, wp.y, wp.z, null);
+				level.addFreshEntity(tnt);
+				level.playSound(null, wp.x, wp.y, wp.z, SoundEvents.TNT_PRIMED, SoundSource.BLOCKS, 1.0f, 1.0f);
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.DispenserBlock) {
+				voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), v.blockStateId(), cleanFlags));
+				dispenseFromVoxel(level, v, bs);
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.piston.PistonBaseBlock) {
+				voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), v.blockStateId(), cleanFlags));
+				if (handleVesselPiston(level, i, v, bs)) {
+					pruneDisconnectedIslands(level);
+					removedAny = true;
+				}
+			} else {
+				voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), v.blockStateId(), cleanFlags));
+			}
+		}
+		if (removedAny) {
+			this.solidVoxelSetDirty = true;
+			this.exposedVoxelsDirty = true;
+		}
+	}
+
+	private void dispenseFromVoxel(ServerLevel level, ModPayloads.VoxelEntry v, BlockState bs) {
+		long cKey = HullPocketHelper.packPos(v.lx(), v.ly(), v.lz());
+		SimpleContainer inv = storageContainers.get(cKey);
+		if (inv == null) {
+			return;
+		}
+		int chosenSlot = -1;
+		int count = 0;
+		for (int s = 0; s < inv.getContainerSize(); s++) {
+			if (!inv.getItem(s).isEmpty()) {
+				count++;
+				if (level.getRandom().nextInt(count) == 0) {
+					chosenSlot = s;
+				}
+			}
+		}
+		if (chosenSlot < 0) {
+			level.playSound(null, getX(), getY(), getZ(), SoundEvents.DISPENSER_FAIL, SoundSource.BLOCKS, 0.8f, 1.2f);
+			return;
+		}
+		ItemStack taken = inv.removeItem(chosenSlot, 1);
+		if (taken.isEmpty()) {
+			return;
+		}
+		Direction dir = bs.getValue(net.minecraft.world.level.block.DispenserBlock.FACING);
+		if (bs.getBlock() instanceof net.minecraft.world.level.block.DropperBlock) {
+			long targetKey = HullPocketHelper.packPos(v.lx() + dir.getStepX(), v.ly() + dir.getStepY(), v.lz() + dir.getStepZ());
+			SimpleContainer target = storageContainers.get(targetKey);
+			if (target != null) {
+				ItemStack rem = insertIntoContainer(target, taken);
+				if (rem.isEmpty()) {
+					return;
+				}
+				taken = rem;
+			}
+		}
+		Vector3f localOut = new Vector3f(
+			v.lx() + dir.getStepX() * 0.7f - comLocal.x,
+			v.ly() + dir.getStepY() * 0.7f - comLocal.y,
+			v.lz() + dir.getStepZ() * 0.7f - comLocal.z
+		).rotate(getRotation()).add((float) getX(), (float) getY(), (float) getZ());
+		Vector3f worldDir = new Vector3f(dir.getStepX(), dir.getStepY(), dir.getStepZ()).rotate(getRotation());
+		var itemEnt = new net.minecraft.world.entity.item.ItemEntity(level, localOut.x, localOut.y, localOut.z, taken);
+		itemEnt.setDeltaMovement(
+			worldDir.x * 0.25 + linVel.x * 0.05,
+			worldDir.y * 0.25 + Math.max(0.0, linVel.y * 0.05),
+			worldDir.z * 0.25 + linVel.z * 0.05
+		);
+		level.addFreshEntity(itemEnt);
+		level.playSound(null, localOut.x, localOut.y, localOut.z, SoundEvents.DISPENSER_DISPENSE, SoundSource.BLOCKS, 0.8f, 1.0f);
+	}
+
+	private static ItemStack insertIntoContainer(SimpleContainer target, ItemStack stack) {
+		ItemStack rem = stack.copy();
+		for (int s = 0; s < target.getContainerSize() && !rem.isEmpty(); s++) {
+			ItemStack cur = target.getItem(s);
+			if (!cur.isEmpty() && ItemStack.isSameItemSameComponents(cur, rem) && cur.getCount() < cur.getMaxStackSize()) {
+				int move = Math.min(rem.getCount(), cur.getMaxStackSize() - cur.getCount());
+				cur.grow(move);
+				rem.shrink(move);
+			}
+		}
+		for (int s = 0; s < target.getContainerSize() && !rem.isEmpty(); s++) {
+			if (target.getItem(s).isEmpty()) {
+				target.setItem(s, rem.split(Math.min(rem.getCount(), target.getMaxStackSize())));
+			}
+		}
+		return rem;
+	}
+
 	private void syncRebuildAfterEdit(ServerLevel level) {
 		updateBlockConnections(level);
-		PhysicsHelmBlock.propagateRedstone(voxels);
+		recomputeVesselRedstone(level);
 		Vector3f oldCom = new Vector3f(comLocal);
 		recomputeComLocal();
 		Vector3f comShiftWorld = new Vector3f(comLocal).sub(oldCom).rotate(rotation);
@@ -1464,6 +2015,8 @@ public class PhysicsVesselEntity extends Entity {
 		this.dirtyPalette = true;
 		this.solidVoxelSetDirty = true;
 		exposedVoxelsDirty = true;
+		localBlockLightsDirty = true;
+		this.cachedMapFootprint = null;
 		broadcastSync(true);
 	}
 
@@ -1487,6 +2040,10 @@ public class PhysicsVesselEntity extends Entity {
 	}
 
 	public float raycastClientVoxelDistance(Vec3 eye, Vec3 look, double maxDist, float partialTick) {
+		return raycastClientVoxel(eye, look, maxDist, partialTick, null);
+	}
+
+	public float raycastClientVoxel(Vec3 eye, Vec3 look, double maxDist, float partialTick, int[] outLocalPos) {
 		if (voxels.isEmpty()) {
 			return -1.0f;
 		}
@@ -1503,6 +2060,7 @@ public class PhysicsVesselEntity extends Entity {
 
 		float bestT = (float) maxDist;
 		boolean hitAny = false;
+		int hitLx = 0, hitLy = 0, hitLz = 0;
 		for (int i = 0; i < voxels.size(); i++) {
 			ModPayloads.VoxelEntry v = voxels.get(i);
 			BlockState bs = Block.stateById(v.blockStateId());
@@ -1512,6 +2070,40 @@ public class PhysicsVesselEntity extends Entity {
 			float minX = v.lx() - 0.5f, maxX = v.lx() + 0.5f;
 			float minY = v.ly() - 0.5f, maxY = v.ly() + 0.5f;
 			float minZ = v.lz() - 0.5f, maxZ = v.lz() + 0.5f;
+			if (bs.is(Blocks.REDSTONE_WIRE)) {
+				int attach = (v.flags() >> PhysicsHelmBlock.WIRE_ATTACH_SHIFT) & 0x7;
+				float bMinX = 0.0f, bMaxX = 1.0f;
+				float bMinY = 0.0f, bMaxY = 1.0f;
+				float bMinZ = 0.0f, bMaxZ = 1.0f;
+				switch (attach) {
+					case 1 -> bMinY = 0.75f;
+					case 2 -> bMinZ = 0.75f;
+					case 3 -> bMaxZ = 0.25f;
+					case 4 -> bMinX = 0.75f;
+					case 5 -> bMaxX = 0.25f;
+					default -> bMaxY = 0.25f;
+				}
+				minX = (v.lx() - 0.5f) + bMinX;
+				maxX = (v.lx() - 0.5f) + bMaxX;
+				minY = (v.ly() - 0.5f) + bMinY;
+				maxY = (v.ly() - 0.5f) + bMaxY;
+				minZ = (v.lz() - 0.5f) + bMinZ;
+				maxZ = (v.lz() - 0.5f) + bMaxZ;
+			} else {
+				try {
+					var shape = bs.getShape(level(), BlockPos.ZERO);
+					if (!shape.isEmpty()) {
+						var b = shape.bounds();
+						minX = (v.lx() - 0.5f) + (float) b.minX;
+						maxX = (v.lx() - 0.5f) + (float) b.maxX;
+						minY = (v.ly() - 0.5f) + (float) b.minY;
+						maxY = (v.ly() - 0.5f) + (float) b.maxY;
+						minZ = (v.lz() - 0.5f) + (float) b.minZ;
+						maxZ = (v.lz() - 0.5f) + (float) b.maxZ;
+					}
+				} catch (Exception ignored) {
+				}
+			}
 			float tmin = 0.0f;
 			float tmax = bestT;
 			if (Math.abs(rayDir.x) < 1e-6f) {
@@ -1550,9 +2142,487 @@ public class PhysicsVesselEntity extends Entity {
 			if (tmin < bestT) {
 				bestT = tmin;
 				hitAny = true;
+				hitLx = v.lx();
+				hitLy = v.ly();
+				hitLz = v.lz();
 			}
 		}
+		if (hitAny && outLocalPos != null && outLocalPos.length >= 3) {
+			outLocalPos[0] = hitLx;
+			outLocalPos[1] = hitLy;
+			outLocalPos[2] = hitLz;
+		}
 		return hitAny ? bestT : -1.0f;
+	}
+
+	private boolean isClientAimingToolTarget(Player player, ItemStack held) {
+		if (!held.is(ItemTags.HOES)
+			&& !held.is(ItemTags.SHOVELS)
+			&& !held.is(Items.FLINT_AND_STEEL)
+			&& !held.is(Items.FIRE_CHARGE)) {
+			return false;
+		}
+		double reach = player.getAbilities().instabuild ? 5.0 : 4.5;
+		int[] pos = new int[3];
+		if (raycastClientVoxel(player.getEyePosition(1.0f), player.getLookAngle(), reach, 1.0f, pos) < 0.0f) {
+			return false;
+		}
+		int idx = findVoxelIndex(pos[0], pos[1], pos[2]);
+		if (idx < 0) {
+			return false;
+		}
+		BlockState bs = Block.stateById(voxels.get(idx).blockStateId());
+		if (held.is(ItemTags.HOES)) {
+			if (bs.is(Blocks.COARSE_DIRT) || bs.is(Blocks.ROOTED_DIRT)) {
+				return true;
+			}
+			return (bs.is(Blocks.DIRT) || bs.is(Blocks.GRASS_BLOCK) || bs.is(Blocks.DIRT_PATH))
+				&& findVoxelIndex(pos[0], pos[1] + 1, pos[2]) < 0;
+		}
+		if (held.is(ItemTags.SHOVELS)) {
+			return bs.getBlock() instanceof CampfireBlock && bs.getValue(CampfireBlock.LIT);
+		}
+		return bs.getBlock() instanceof net.minecraft.world.level.block.TntBlock
+			|| bs.getBlock() instanceof net.minecraft.world.level.block.CandleBlock
+			|| (bs.getBlock() instanceof CampfireBlock && !bs.getValue(CampfireBlock.LIT));
+	}
+
+	private boolean isClientAimingInteractive(Player player) {
+		double reach = player.getAbilities().instabuild ? 5.0 : 4.5;
+		int[] pos = new int[3];
+		if (raycastClientVoxel(player.getEyePosition(1.0f), player.getLookAngle(), reach, 1.0f, pos) < 0.0f) {
+			return false;
+		}
+		int idx = findVoxelIndex(pos[0], pos[1], pos[2]);
+		if (idx < 0) {
+			return false;
+		}
+		ModPayloads.VoxelEntry entry = voxels.get(idx);
+		if ((entry.flags() & (PhysicsHelmBlock.FLAG_HELM | PhysicsHelmBlock.FLAG_SHIP_ANCHOR | PhysicsHelmBlock.FLAG_TRIM_BALLAST)) != 0) {
+			return true;
+		}
+		Block b = Block.stateById(entry.blockStateId()).getBlock();
+		return b instanceof AbstractFurnaceBlock
+			|| b instanceof net.minecraft.world.level.block.BrewingStandBlock
+			|| b instanceof net.minecraft.world.level.block.ChestBlock
+			|| b instanceof net.minecraft.world.level.block.BarrelBlock
+			|| b instanceof net.minecraft.world.level.block.ShulkerBoxBlock
+			|| b instanceof net.minecraft.world.level.block.EnderChestBlock
+			|| b instanceof net.minecraft.world.level.block.HopperBlock
+			|| b instanceof net.minecraft.world.level.block.DispenserBlock
+			|| b instanceof CraftingTableBlock
+			|| b instanceof net.minecraft.world.level.block.AnvilBlock
+			|| b instanceof net.minecraft.world.level.block.StonecutterBlock
+			|| b instanceof net.minecraft.world.level.block.LoomBlock
+			|| b instanceof net.minecraft.world.level.block.CartographyTableBlock
+			|| b instanceof net.minecraft.world.level.block.GrindstoneBlock
+			|| b instanceof net.minecraft.world.level.block.SmithingTableBlock
+			|| b instanceof net.minecraft.world.level.block.EnchantingTableBlock
+			|| b instanceof LeverBlock
+			|| b instanceof ButtonBlock
+			|| b instanceof LecternBlock
+			|| b instanceof TrapDoorBlock
+			|| b instanceof net.minecraft.world.level.block.DoorBlock
+			|| b instanceof net.minecraft.world.level.block.BedBlock
+			|| b instanceof FenceGateBlock
+			|| b instanceof net.minecraft.world.level.block.NoteBlock
+			|| b instanceof net.minecraft.world.level.block.CampfireBlock
+			|| b instanceof net.minecraft.world.level.block.DaylightDetectorBlock
+			|| b instanceof net.minecraft.world.level.block.SignBlock
+			|| b instanceof net.minecraft.world.level.block.JukeboxBlock
+			|| b instanceof net.minecraft.world.level.block.RepeaterBlock
+			|| b instanceof net.minecraft.world.level.block.ComparatorBlock
+			|| b instanceof net.minecraft.world.level.block.BellBlock
+			|| b instanceof net.minecraft.world.level.block.ComposterBlock
+			|| b instanceof net.minecraft.world.level.block.CakeBlock
+			|| b instanceof net.minecraft.world.level.block.AbstractCandleBlock
+			|| b instanceof net.minecraft.world.level.block.TntBlock
+			|| b instanceof net.minecraft.world.level.block.FlowerPotBlock;
+	}
+
+	private static Map<Block, Block> POTTED_BY_CONTENT;
+
+	private static Block getPottedBlockForContent(Block content) {
+		if (POTTED_BY_CONTENT == null) {
+			Map<Block, Block> map = new HashMap<>();
+			for (Block blk : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
+				if (blk instanceof net.minecraft.world.level.block.FlowerPotBlock fp && fp.getPotted() != Blocks.AIR) {
+					map.put(fp.getPotted(), fp);
+				}
+			}
+			POTTED_BY_CONTENT = map;
+		}
+		return POTTED_BY_CONTENT.get(content);
+	}
+
+	private boolean isVoxelMovable(ModPayloads.VoxelEntry v) {
+		if ((v.flags() & PhysicsHelmBlock.FLAG_HELM) != 0) {
+			return false;
+		}
+		BlockState bs = Block.stateById(v.blockStateId());
+		if (bs.is(Blocks.OBSIDIAN) || bs.is(Blocks.CRYING_OBSIDIAN) || bs.is(Blocks.BEDROCK)
+			|| bs.is(Blocks.PISTON_HEAD)
+			|| bs.getBlock() instanceof net.minecraft.world.level.block.DoorBlock
+			|| bs.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+			|| (bs.getBlock() instanceof net.minecraft.world.level.block.piston.PistonBaseBlock
+				&& bs.getValue(net.minecraft.world.level.block.piston.PistonBaseBlock.EXTENDED))) {
+			return false;
+		}
+		long key = HullPocketHelper.packPos(v.lx(), v.ly(), v.lz());
+		return !storageContainers.containsKey(key)
+			&& !furnaceStates.containsKey(key)
+			&& !brewingStates.containsKey(key)
+			&& !campfireContainers.containsKey(key)
+			&& !jukeboxRecords.containsKey(key)
+			&& !signTexts.containsKey(key);
+	}
+
+	private boolean handleVesselPiston(ServerLevel level, int pistonIdx, ModPayloads.VoxelEntry piston, BlockState bs) {
+		Direction dir = bs.getValue(net.minecraft.world.level.block.piston.PistonBaseBlock.FACING);
+		boolean isSticky = bs.is(Blocks.STICKY_PISTON);
+		boolean extended = bs.getValue(net.minecraft.world.level.block.piston.PistonBaseBlock.EXTENDED);
+		int dx = dir.getStepX(), dy = dir.getStepY(), dz = dir.getStepZ();
+
+		if (!extended) {
+			int pushCount = 0;
+			for (int k = 1; k <= 12; k++) {
+				int nx = piston.lx() + dx * k;
+				int ny = piston.ly() + dy * k;
+				int nz = piston.lz() + dz * k;
+				if (Math.abs(nx) > PhysicsHelmBlock.MAX_RADIUS
+					|| Math.abs(ny) > PhysicsHelmBlock.MAX_RADIUS
+					|| Math.abs(nz) > PhysicsHelmBlock.MAX_RADIUS) {
+					return false;
+				}
+				int idx = findVoxelIndex(nx, ny, nz);
+				if (idx < 0) {
+					break;
+				}
+				if (k == 12 || !isVoxelMovable(voxels.get(idx))) {
+					return false;
+				}
+				pushCount++;
+			}
+			if (voxels.size() + 1 > PhysicsHelmBlock.MAX_VOXELS) {
+				return false;
+			}
+			for (int k = pushCount; k >= 1; k--) {
+				int nx = piston.lx() + dx * k;
+				int ny = piston.ly() + dy * k;
+				int nz = piston.lz() + dz * k;
+				int idx = findVoxelIndex(nx, ny, nz);
+				if (idx >= 0) {
+					ModPayloads.VoxelEntry mv = voxels.get(idx);
+					voxels.set(idx, new ModPayloads.VoxelEntry(
+						(short) (nx + dx), (short) (ny + dy), (short) (nz + dz),
+						mv.blockStateId(), mv.flags()));
+				}
+			}
+			BlockState head = Blocks.PISTON_HEAD.defaultBlockState()
+				.setValue(net.minecraft.world.level.block.piston.PistonHeadBlock.FACING, dir)
+				.setValue(net.minecraft.world.level.block.piston.PistonHeadBlock.TYPE,
+					isSticky ? net.minecraft.world.level.block.state.properties.PistonType.STICKY
+						: net.minecraft.world.level.block.state.properties.PistonType.DEFAULT);
+			voxels.add(new ModPayloads.VoxelEntry(
+				(short) (piston.lx() + dx), (short) (piston.ly() + dy), (short) (piston.lz() + dz),
+				Block.getId(head), PhysicsHelmBlock.flagsFor(head, piston.ly() + dy, head)));
+			BlockState nextPiston = bs.setValue(net.minecraft.world.level.block.piston.PistonBaseBlock.EXTENDED, true);
+			voxels.set(pistonIdx, new ModPayloads.VoxelEntry(piston.lx(), piston.ly(), piston.lz(), Block.getId(nextPiston), piston.flags()));
+			level.playSound(null, getX(), getY(), getZ(), SoundEvents.PISTON_EXTEND, SoundSource.BLOCKS, 0.7f, 1.0f);
+			return true;
+		} else {
+			int hx = piston.lx() + dx, hy = piston.ly() + dy, hz = piston.lz() + dz;
+			int headIdx = findVoxelIndex(hx, hy, hz);
+			if (headIdx >= 0 && Block.stateById(voxels.get(headIdx).blockStateId()).is(Blocks.PISTON_HEAD)) {
+				voxels.remove(headIdx);
+				if (headIdx < pistonIdx) {
+					pistonIdx--;
+				}
+			}
+			if (isSticky) {
+				int px = piston.lx() + dx * 2, py = piston.ly() + dy * 2, pz = piston.lz() + dz * 2;
+				int pullIdx = findVoxelIndex(px, py, pz);
+				if (pullIdx >= 0 && isVoxelMovable(voxels.get(pullIdx))) {
+					ModPayloads.VoxelEntry mv = voxels.get(pullIdx);
+					voxels.set(pullIdx, new ModPayloads.VoxelEntry(
+						(short) hx, (short) hy, (short) hz, mv.blockStateId(), mv.flags()));
+				}
+			}
+			BlockState nextPiston = bs.setValue(net.minecraft.world.level.block.piston.PistonBaseBlock.EXTENDED, false);
+			voxels.set(pistonIdx, new ModPayloads.VoxelEntry(piston.lx(), piston.ly(), piston.lz(), Block.getId(nextPiston), piston.flags()));
+			level.playSound(null, getX(), getY(), getZ(), SoundEvents.PISTON_CONTRACT, SoundSource.BLOCKS, 0.7f, 1.0f);
+			return true;
+		}
+	}
+
+	/**
+	 * Applies collision-induced hull breaks emitted by the Rust physics solver,
+	 * dropping raw items/container contents, pruning disconnected islands, and resyncing native colliders.
+	 */
+	public void applyCollisionBreaks(ServerLevel level, List<int[]> localCoords) {
+		if (localCoords.isEmpty() || voxels.isEmpty()) {
+			return;
+		}
+		boolean removedAny = false;
+		Quaternionf rot = getRotation();
+		for (int[] c : localCoords) {
+			int lx = c[0], ly = c[1], lz = c[2];
+			for (int i = voxels.size() - 1; i >= 0; i--) {
+				ModPayloads.VoxelEntry v = voxels.get(i);
+				if (v.lx() != lx || v.ly() != ly || v.lz() != lz) {
+					continue;
+				}
+				if ((v.flags() & PhysicsHelmBlock.FLAG_HELM) != 0) {
+					break;
+				}
+				voxels.remove(i);
+				removedAny = true;
+				BlockState bs = Block.stateById(v.blockStateId());
+				Vector3f wp = new Vector3f(v.lx() - comLocal.x, v.ly() - comLocal.y, v.lz() - comLocal.z)
+					.rotate(rot).add((float) getX(), (float) getY(), (float) getZ());
+				long posKey = HullPocketHelper.packPos(lx, ly, lz);
+				SimpleContainer inv = storageContainers.remove(posKey);
+				if (inv != null) {
+					net.minecraft.world.Containers.dropContents(level, BlockPos.containing(wp.x, wp.y, wp.z), inv);
+				}
+				if (bs.getBlock().asItem() != Items.AIR) {
+					var drop = new net.minecraft.world.entity.item.ItemEntity(
+						level, wp.x, wp.y, wp.z, new ItemStack(bs.getBlock().asItem())
+					);
+					drop.setDeltaMovement(linVel.x * 0.08, Math.max(0.08, linVel.y * 0.08), linVel.z * 0.08);
+					level.addFreshEntity(drop);
+				}
+				unpairChestIfDouble(lx, ly, lz, bs);
+				int aboveIdx = findVoxelIndex(lx, ly + 1, lz);
+				if (aboveIdx >= 0) {
+					BlockState aboveBs = Block.stateById(voxels.get(aboveIdx).blockStateId());
+					if (aboveBs.getBlock() instanceof net.minecraft.world.level.block.CropBlock || aboveBs.is(Blocks.SUGAR_CANE)) {
+						voxels.remove(aboveIdx);
+						if (aboveBs.getBlock().asItem() != Items.AIR) {
+							level.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(
+								level, wp.x, wp.y + 1.0, wp.z, new ItemStack(aboveBs.getBlock().asItem())
+							));
+						}
+					}
+				}
+				level.playSound(null, wp.x, wp.y, wp.z, bs.getSoundType().getBreakSound(), SoundSource.BLOCKS, 0.9f, 0.95f);
+				level.sendParticles(
+					new net.minecraft.core.particles.BlockParticleOption(net.minecraft.core.particles.ParticleTypes.BLOCK, bs),
+					wp.x, wp.y, wp.z, 8, 0.25, 0.25, 0.25, 0.08
+				);
+				break;
+			}
+		}
+		if (removedAny) {
+			pruneDisconnectedIslands(level);
+			this.solidVoxelSetDirty = true;
+			this.exposedVoxelsDirty = true;
+			this.localBlockLightsDirty = true;
+			PhysicsWorldManager mgr = PhysicsWorldManager.get(level.getServer());
+			if (mgr != null) {
+				mgr.updateVesselVoxels(bodyId, voxels);
+			}
+			broadcastSync(true);
+		}
+	}
+
+	private void unpairChestIfDouble(int bx, int by, int bz, BlockState bs) {
+		if (!(bs.getBlock() instanceof net.minecraft.world.level.block.ChestBlock)
+			|| !bs.hasProperty(net.minecraft.world.level.block.ChestBlock.TYPE)) {
+			return;
+		}
+		var type = bs.getValue(net.minecraft.world.level.block.ChestBlock.TYPE);
+		if (type == net.minecraft.world.level.block.state.properties.ChestType.SINGLE) {
+			return;
+		}
+		Direction conn = net.minecraft.world.level.block.ChestBlock.getConnectedDirection(bs);
+		int px = bx + conn.getStepX();
+		int pz = bz + conn.getStepZ();
+		int pIdx = findVoxelIndex(px, by, pz);
+		if (pIdx >= 0) {
+			ModPayloads.VoxelEntry pV = voxels.get(pIdx);
+			BlockState pBs = Block.stateById(pV.blockStateId());
+			if (pBs.getBlock() == bs.getBlock()
+				&& pBs.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) == type.getOpposite()) {
+				BlockState single = pBs.setValue(
+					net.minecraft.world.level.block.ChestBlock.TYPE,
+					net.minecraft.world.level.block.state.properties.ChestType.SINGLE
+				);
+				voxels.set(pIdx, new ModPayloads.VoxelEntry(pV.lx(), pV.ly(), pV.lz(), Block.getId(single), pV.flags()));
+			}
+		}
+	}
+
+	private void pruneDisconnectedIslands(ServerLevel level) {
+		unsealOrphanedWaterVoxels(level);
+		int helmIdx = -1;
+		Map<Long, Integer> idxByPos = new HashMap<>(voxels.size() * 2);
+		for (int i = 0; i < voxels.size(); i++) {
+			ModPayloads.VoxelEntry v = voxels.get(i);
+			idxByPos.put(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()), i);
+			if ((v.flags() & PhysicsHelmBlock.FLAG_HELM) != 0) {
+				helmIdx = i;
+			}
+		}
+		if (helmIdx < 0) {
+			return;
+		}
+		boolean[] visited = new boolean[voxels.size()];
+		java.util.ArrayDeque<Integer> q = new java.util.ArrayDeque<>();
+		visited[helmIdx] = true;
+		q.add(helmIdx);
+		final int[][] dirs = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+		while (!q.isEmpty()) {
+			ModPayloads.VoxelEntry cur = voxels.get(q.poll());
+			for (int[] d : dirs) {
+				Integer ni = idxByPos.get(HullPocketHelper.packPos(cur.lx() + d[0], cur.ly() + d[1], cur.lz() + d[2]));
+				if (ni != null && !visited[ni]) {
+					visited[ni] = true;
+					q.add(ni);
+				}
+			}
+		}
+		List<ModPayloads.VoxelEntry> detached = new java.util.ArrayList<>();
+		for (int i = voxels.size() - 1; i >= 0; i--) {
+			if (visited[i]) {
+				continue;
+			}
+			ModPayloads.VoxelEntry v = voxels.remove(i);
+			BlockState bs = Block.stateById(v.blockStateId());
+			if (!bs.is(Blocks.PISTON_HEAD)) {
+				detached.add(v);
+			}
+		}
+		if (detached.isEmpty()) {
+			return;
+		}
+		if (tryPistonWorldTransfer(level, detached)) {
+			return;
+		}
+		for (ModPayloads.VoxelEntry v : detached) {
+			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.getBlock().asItem() != Items.AIR) {
+				Vector3f wp = new Vector3f(v.lx() - comLocal.x, v.ly() - comLocal.y, v.lz() - comLocal.z)
+					.rotate(rotation).add((float) getX(), (float) getY(), (float) getZ());
+				var drop = new net.minecraft.world.entity.item.ItemEntity(level, wp.x, wp.y, wp.z, new ItemStack(bs.getBlock().asItem()));
+				drop.setDeltaMovement(linVel.x * 0.05, Math.max(0.0, linVel.y * 0.05), linVel.z * 0.05);
+				level.addFreshEntity(drop);
+			}
+		}
+	}
+
+	private static boolean isTransferDropOnly(BlockState bs) {
+		return bs.is(Blocks.SPONGE) || bs.is(Blocks.WET_SPONGE);
+	}
+
+	private boolean tryPistonWorldTransfer(ServerLevel level, List<ModPayloads.VoxelEntry> detached) {
+		if (angVel.lengthSquared() > 0.35f * 0.35f) {
+			return false;
+		}
+		Vector3f up = new Vector3f(0.0f, 1.0f, 0.0f).rotate(rotation);
+		if (up.y < 0.965f) {
+			return false;
+		}
+		Vector3f fwd = new Vector3f(0.0f, 0.0f, 1.0f).rotate(rotation);
+		if (Math.abs(up.dot(fwd)) > 0.05f) {
+			return false;
+		}
+		net.minecraft.world.level.block.Rotation gridRot;
+		if (fwd.z >= 0.965f) {
+			gridRot = net.minecraft.world.level.block.Rotation.NONE;
+		} else if (fwd.x <= -0.965f) {
+			gridRot = net.minecraft.world.level.block.Rotation.CLOCKWISE_90;
+		} else if (fwd.z <= -0.965f) {
+			gridRot = net.minecraft.world.level.block.Rotation.CLOCKWISE_180;
+		} else if (fwd.x >= 0.965f) {
+			gridRot = net.minecraft.world.level.block.Rotation.COUNTERCLOCKWISE_90;
+		} else {
+			return false;
+		}
+
+		ModPayloads.VoxelEntry root = detached.get(0);
+		Vector3f rootWorld = new Vector3f(root.lx() - comLocal.x, root.ly() - comLocal.y, root.lz() - comLocal.z)
+			.rotate(rotation).add((float) getX(), (float) getY(), (float) getZ());
+		BlockPos rootPos = BlockPos.containing(rootWorld.x, rootWorld.y, rootWorld.z);
+
+		List<BlockPos> targetPositions = new java.util.ArrayList<>(detached.size());
+		List<BlockState> targetStates = new java.util.ArrayList<>(detached.size());
+		java.util.Set<BlockPos> uniqueTargets = new java.util.HashSet<>(detached.size() * 2);
+		Vector3f rWorld = new Vector3f();
+		Vector3f vPoint = new Vector3f();
+
+		Quaternionf invRot = new Quaternionf(rotation).invert();
+		Vector3f localProbe = new Vector3f();
+		for (ModPayloads.VoxelEntry v : detached) {
+			BlockState bs = Block.stateById(v.blockStateId());
+			long key = HullPocketHelper.packPos(v.lx(), v.ly(), v.lz());
+			if (bs.hasBlockEntity()
+				|| isTransferDropOnly(bs)
+				|| bs.getBlock() instanceof net.minecraft.world.level.block.DoorBlock
+				|| bs.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+				|| storageContainers.containsKey(key)
+				|| furnaceStates.containsKey(key)
+				|| brewingStates.containsKey(key)
+				|| campfireContainers.containsKey(key)
+				|| jukeboxRecords.containsKey(key)
+				|| signTexts.containsKey(key)) {
+				return false;
+			}
+			rWorld.set(v.lx() - comLocal.x, v.ly() - comLocal.y, v.lz() - comLocal.z).rotate(rotation);
+			angVel.cross(rWorld, vPoint).add(linVel);
+			if (vPoint.lengthSquared() > 0.75f * 0.75f) {
+				return false;
+			}
+			int dlx = v.lx() - root.lx();
+			int dly = v.ly() - root.ly();
+			int dlz = v.lz() - root.lz();
+			int rx, rz;
+			switch (gridRot) {
+				case CLOCKWISE_90 -> { rx = -dlz; rz = dlx; }
+				case CLOCKWISE_180 -> { rx = -dlx; rz = -dlz; }
+				case COUNTERCLOCKWISE_90 -> { rx = dlz; rz = -dlx; }
+				default -> { rx = dlx; rz = dlz; }
+			}
+			BlockPos targetPos = rootPos.offset(rx, dly, rz);
+			if (!uniqueTargets.add(targetPos)
+				|| level.isOutsideBuildHeight(targetPos)
+				|| !level.isLoaded(targetPos)
+				|| !level.getBlockState(targetPos).canBeReplaced()) {
+				return false;
+			}
+			net.minecraft.world.phys.AABB cellBox = new net.minecraft.world.phys.AABB(targetPos);
+			if (!level.getEntitiesOfClass(net.minecraft.world.entity.LivingEntity.class, cellBox).isEmpty()) {
+				return false;
+			}
+			localProbe.set(
+				(float) (targetPos.getX() + 0.5 - getX()),
+				(float) (targetPos.getY() + 0.5 - getY()),
+				(float) (targetPos.getZ() + 0.5 - getZ())
+			).rotate(invRot).add(comLocal);
+			if (findVoxelIndex(Math.round(localProbe.x), Math.round(localProbe.y), Math.round(localProbe.z)) >= 0) {
+				return false;
+			}
+			targetPositions.add(targetPos);
+			targetStates.add(bs.rotate(gridRot));
+		}
+
+		PhysicsWorldManager mgr = PhysicsWorldManager.get(level.getServer());
+		for (int i = 0; i < targetPositions.size(); i++) {
+			level.setBlock(targetPositions.get(i), targetStates.get(i), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+		}
+		for (int i = 0; i < targetPositions.size(); i++) {
+			BlockPos pos = targetPositions.get(i);
+			level.updateNeighborsAt(pos, targetStates.get(i).getBlock());
+			if (mgr != null) {
+				mgr.invalidateChunkAt(pos.getX(), pos.getZ());
+			}
+		}
+		BlockState firstState = targetStates.get(0);
+		var st = firstState.getSoundType();
+		BlockPos firstPos = targetPositions.get(0);
+		level.playSound(null, firstPos.getX() + 0.5, firstPos.getY() + 0.5, firstPos.getZ() + 0.5,
+			st.getPlaceSound(), SoundSource.BLOCKS, (st.getVolume() + 1.0f) / 2.0f, st.getPitch() * 0.8f);
+		return true;
 	}
 
 	public VoxelHit raycastLocalVoxel(Player player, double maxDist, boolean skipClimbable) {
@@ -1723,8 +2793,68 @@ public class PhysicsVesselEntity extends Entity {
 			|| b instanceof CraftingTableBlock;
 	}
 
+	private boolean isSealedBasinCell(int lx, int ly, int lz) {
+		int[][] dirs = {{0, -1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}};
+		for (int[] d : dirs) {
+			int idx = findVoxelIndex(lx + d[0], ly + d[1], lz + d[2]);
+			if (idx < 0 || (voxels.get(idx).flags() & PhysicsHelmBlock.FLAG_SOLID) == 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private boolean hasAdjacentWaterVoxel(int lx, int ly, int lz) {
+		int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+		Quaternionf rot = getRotation();
+		PhysicsWorldManager mgr = (level() instanceof ServerLevel sl) ? PhysicsWorldManager.get(sl.getServer()) : null;
+		for (int[] d : dirs) {
+			int nx = lx + d[0];
+			int nz = lz + d[1];
+			int idx = findVoxelIndex(nx, ly, nz);
+			if (idx >= 0) {
+				BlockState bs = Block.stateById(voxels.get(idx).blockStateId());
+				if (bs.is(Blocks.WATER) || (bs.hasProperty(BlockStateProperties.WATERLOGGED) && bs.getValue(BlockStateProperties.WATERLOGGED))) {
+					return true;
+				}
+			} else if (level() instanceof ServerLevel sl) {
+				Vector3f wp = new Vector3f(nx - comLocal.x, ly - comLocal.y, nz - comLocal.z)
+					.rotate(rot).add((float) getX(), (float) getY(), (float) getZ());
+				if (sl.getFluidState(BlockPos.containing(wp.x, wp.y, wp.z)).is(net.minecraft.tags.FluidTags.WATER)
+					|| (mgr != null && mgr.sampleWetWaveHeight(wp.x, wp.z, -999.0f) >= wp.y - 0.25f)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private void unsealOrphanedWaterVoxels(ServerLevel level) {
+		boolean changed = false;
+		for (int i = voxels.size() - 1; i >= 0; i--) {
+			ModPayloads.VoxelEntry v = voxels.get(i);
+			if (!Block.stateById(v.blockStateId()).is(Blocks.WATER)) {
+				continue;
+			}
+			if (!isSealedBasinCell(v.lx(), v.ly(), v.lz())) {
+				voxels.remove(i);
+				changed = true;
+				if (dryPockets.dryCells().contains(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()))) {
+					PhysicsWorldManager mgr = PhysicsWorldManager.get(level.getServer());
+					if (mgr != null) {
+						mgr.pourVessel(bodyId, 1.0f);
+					}
+				}
+			}
+		}
+		if (changed) {
+			this.solidVoxelSetDirty = true;
+			this.exposedVoxelsDirty = true;
+		}
+	}
+
 	private static boolean isNonBlockingPassThrough(BlockState bs) {
-		if (bs.is(net.minecraft.tags.BlockTags.CLIMBABLE) || bs.is(Blocks.REDSTONE_WIRE)) {
+		if (bs.is(net.minecraft.tags.BlockTags.CLIMBABLE) || bs.is(Blocks.REDSTONE_WIRE) || bs.is(Blocks.WATER)) {
 			return true;
 		}
 		Block b = bs.getBlock();
@@ -1855,6 +2985,11 @@ public class PhysicsVesselEntity extends Entity {
 				for (int slot = 0; slot < 27 && stackIdx < merged.size(); slot++) {
 					barrel.setItem(slot, merged.get(stackIdx++));
 				}
+				barrel.setComponents(net.minecraft.core.component.DataComponentMap.builder()
+					.addAll(barrel.components())
+					.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+						Component.literal("Vessel #" + bodyId + " (" + (b + 1) + "/" + barrelCount + ")"))
+					.build());
 				barrel.setChanged();
 			}
 		}
@@ -1894,8 +3029,8 @@ public class PhysicsVesselEntity extends Entity {
 		if (level().isClientSide() && hasClientSync) {
 			this.prevRenderPos.set(this.renderPos);
 			this.prevRotation.set(this.rotation);
-			this.renderPos.lerp(this.targetPos, 0.7f);
-			this.rotation.slerp(this.targetRotation, 0.7f).normalize();
+			this.renderPos.set(this.targetPos);
+			this.rotation.set(this.targetRotation).normalize();
 			this.setPos(this.renderPos.x, this.renderPos.y, this.renderPos.z);
 			updateWorldBoundingBox();
 		} else if (level() instanceof ServerLevel serverLevel) {
@@ -1908,12 +3043,16 @@ public class PhysicsVesselEntity extends Entity {
 						this.dirtyPalette = true;
 		this.solidVoxelSetDirty = true;
 		exposedVoxelsDirty = true;
+		localBlockLightsDirty = true;
+		this.cachedMapFootprint = null;
 					}
 				}
 			}
 			tickVesselFurnaces(serverLevel);
 			tickVesselBrewing(serverLevel);
 			tickVesselCampfires(serverLevel);
+			tickVesselLogistics(serverLevel);
+			tickVesselCrops(serverLevel);
 			tickVesselButtons(serverLevel);
 			if ((this.tickCount & 1) == 0) {
 				tickVesselPressurePlates(serverLevel);
@@ -2019,6 +3158,7 @@ public class PhysicsVesselEntity extends Entity {
 			return;
 		}
 		boolean anyExpired = false;
+		boolean anyButtonSound = false;
 		Iterator<Map.Entry<Long, Integer>> it = buttonTimers.entrySet().iterator();
 		while (it.hasNext()) {
 			Map.Entry<Long, Integer> entry = it.next();
@@ -2038,15 +3178,158 @@ public class PhysicsVesselEntity extends Entity {
 						int flags = v.flags() & ~PhysicsHelmBlock.FLAG_POWER_ACTIVE;
 						voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(bs), flags));
 						anyExpired = true;
+						anyButtonSound = true;
+					} else if (bs.getBlock() instanceof net.minecraft.world.level.block.ObserverBlock
+						&& bs.getValue(net.minecraft.world.level.block.ObserverBlock.POWERED)) {
+						bs = bs.setValue(net.minecraft.world.level.block.ObserverBlock.POWERED, false);
+						voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(bs), v.flags()));
+						anyExpired = true;
 					}
 					break;
 				}
 			}
 		}
 		if (anyExpired) {
-			serverLevel.playSound(null, getX(), getY(), getZ(), SoundEvents.STONE_BUTTON_CLICK_OFF, SoundSource.BLOCKS, 0.6f, 0.9f);
-			PhysicsHelmBlock.propagateRedstone(voxels);
+			if (anyButtonSound) {
+				serverLevel.playSound(null, getX(), getY(), getZ(), SoundEvents.STONE_BUTTON_CLICK_OFF, SoundSource.BLOCKS, 0.6f, 0.9f);
+			}
 			syncRebuildAfterEdit(serverLevel);
+		}
+	}
+
+	private void tickVesselCrops(ServerLevel serverLevel) {
+		if ((this.tickCount % 20) != 0 || voxels.isEmpty()) {
+			return;
+		}
+		boolean anyChanged = false;
+		var rng = serverLevel.getRandom();
+		int worldLight = serverLevel.getMaxLocalRawBrightness(blockPosition());
+		for (int i = 0; i < voxels.size(); i++) {
+			ModPayloads.VoxelEntry v = voxels.get(i);
+			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.is(Blocks.FARMLAND)) {
+				boolean hydrated = serverLevel.isRainingAt(blockPosition().above());
+				if (!hydrated) {
+					for (int j = 0; j < voxels.size(); j++) {
+						ModPayloads.VoxelEntry w = voxels.get(j);
+						int dx = Math.abs(w.lx() - v.lx());
+						int dz = Math.abs(w.lz() - v.lz());
+						int dy = w.ly() - v.ly();
+						if (dx <= 4 && dz <= 4 && (dy == 0 || dy == 1)) {
+							BlockState wbs = Block.stateById(w.blockStateId());
+							if (wbs.is(Blocks.WATER) || (wbs.hasProperty(BlockStateProperties.WATERLOGGED) && wbs.getValue(BlockStateProperties.WATERLOGGED))) {
+								hydrated = true;
+								break;
+							}
+						}
+					}
+				}
+				// Also hydrate from open moon-pool holes / hull cutouts sitting in ocean or wave water
+				if (!hydrated) {
+					PhysicsWorldManager mgr = PhysicsWorldManager.get(serverLevel.getServer());
+					Quaternionf rot = getRotation();
+					Vector3f wp = new Vector3f();
+					for (int dx = -4; dx <= 4 && !hydrated; dx++) {
+						for (int dz = -4; dz <= 4 && !hydrated; dz++) {
+							if (dx == 0 && dz == 0) {
+								continue;
+							}
+							if (findVoxelIndex(v.lx() + dx, v.ly(), v.lz() + dz) >= 0) {
+								continue;
+							}
+							wp.set(v.lx() + dx - comLocal.x, v.ly() - comLocal.y, v.lz() + dz - comLocal.z)
+								.rotate(rot).add((float) getX(), (float) getY(), (float) getZ());
+							if (serverLevel.getFluidState(BlockPos.containing(wp.x, wp.y, wp.z)).is(net.minecraft.tags.FluidTags.WATER)
+								|| (mgr != null && mgr.sampleWetWaveHeight(wp.x, wp.z, -999.0f) >= wp.y - 0.25f)) {
+								hydrated = true;
+							}
+						}
+					}
+				}
+				int curMoist = bs.getValue(BlockStateProperties.MOISTURE);
+				if (hydrated && curMoist < 7) {
+					BlockState next = bs.setValue(BlockStateProperties.MOISTURE, 7);
+					voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(next), v.flags()));
+					anyChanged = true;
+				} else if (!hydrated && curMoist > 0 && rng.nextInt(4) == 0) {
+					BlockState next = bs.setValue(BlockStateProperties.MOISTURE, curMoist - 1);
+					voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(next), v.flags()));
+					anyChanged = true;
+				}
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.CropBlock crop) {
+				int localBlk = getLocalBlockLights().getOrDefault(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()), 0);
+				if (!crop.isMaxAge(bs) && Math.max(worldLight, localBlk) >= 9) {
+					int bIdx = findVoxelIndex(v.lx(), v.ly() - 1, v.lz());
+					boolean moist = bIdx >= 0
+						&& Block.stateById(voxels.get(bIdx).blockStateId()).is(Blocks.FARMLAND)
+						&& Block.stateById(voxels.get(bIdx).blockStateId()).getValue(BlockStateProperties.MOISTURE) > 0;
+					if (rng.nextInt(moist ? 12 : 28) == 0) {
+						BlockState next = crop.getStateForAge(crop.getAge(bs) + 1);
+						voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(next), v.flags()));
+						anyChanged = true;
+					}
+				}
+			} else if (bs.is(Blocks.SUGAR_CANE) && findVoxelIndex(v.lx(), v.ly() + 1, v.lz()) < 0) {
+				int height = 1;
+				while (height < 3 && findVoxelIndex(v.lx(), v.ly() - height, v.lz()) >= 0
+					&& Block.stateById(voxels.get(findVoxelIndex(v.lx(), v.ly() - height, v.lz())).blockStateId()).is(Blocks.SUGAR_CANE)) {
+					height++;
+				}
+				if (height < 3 && rng.nextInt(16) == 0 && voxels.size() < PhysicsHelmBlock.MAX_VOXELS) {
+					BlockState cane = Blocks.SUGAR_CANE.defaultBlockState();
+					voxels.add(new ModPayloads.VoxelEntry(v.lx(), (short) (v.ly() + 1), v.lz(), Block.getId(cane), PhysicsHelmBlock.flagsFor(cane, v.ly() + 1, bs)));
+					anyChanged = true;
+				}
+			}
+		}
+		if (anyChanged) {
+			dirtyPalette = true;
+			broadcastSync(false);
+		}
+	}
+
+	private void tickVesselLogistics(ServerLevel serverLevel) {
+		if ((this.tickCount & 7) != 0) {
+			return;
+		}
+		for (int i = 0; i < voxels.size(); i++) {
+			ModPayloads.VoxelEntry v = voxels.get(i);
+			BlockState bs = Block.stateById(v.blockStateId());
+			if (!(bs.getBlock() instanceof net.minecraft.world.level.block.HopperBlock)
+				|| !bs.getValue(net.minecraft.world.level.block.HopperBlock.ENABLED)) {
+				continue;
+			}
+			long hKey = HullPocketHelper.packPos(v.lx(), v.ly(), v.lz());
+			SimpleContainer hopperInv = storageContainers.computeIfAbsent(hKey, k -> new SimpleContainer(5));
+			// Pull 1 item from container above
+			SimpleContainer above = storageContainers.get(HullPocketHelper.packPos(v.lx(), v.ly() + 1, v.lz()));
+			if (above != null) {
+				for (int s = 0; s < above.getContainerSize(); s++) {
+					ItemStack cur = above.getItem(s);
+					if (!cur.isEmpty()) {
+						ItemStack one = cur.copyWithCount(1);
+						if (insertIntoContainer(hopperInv, one).isEmpty()) {
+							cur.shrink(1);
+							break;
+						}
+					}
+				}
+			}
+			// Push 1 item into facing container
+			Direction dir = bs.getValue(net.minecraft.world.level.block.HopperBlock.FACING);
+			SimpleContainer target = storageContainers.get(HullPocketHelper.packPos(v.lx() + dir.getStepX(), v.ly() + dir.getStepY(), v.lz() + dir.getStepZ()));
+			if (target != null) {
+				for (int s = 0; s < hopperInv.getContainerSize(); s++) {
+					ItemStack cur = hopperInv.getItem(s);
+					if (!cur.isEmpty()) {
+						ItemStack one = cur.copyWithCount(1);
+						if (insertIntoContainer(target, one).isEmpty()) {
+							cur.shrink(1);
+							break;
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -2242,7 +3525,6 @@ public class PhysicsVesselEntity extends Entity {
 			}
 		}
 		if (anyLitChanged) {
-			PhysicsHelmBlock.propagateRedstone(voxels);
 			syncRebuildAfterEdit(serverLevel);
 		}
 	}
@@ -2387,6 +3669,7 @@ public class PhysicsVesselEntity extends Entity {
 		);
 
 		this.voxels.clear();
+		this.cachedMapFootprint = null;
 		int[] packed = input.getIntArray("Voxels").orElse(new int[0]);
 		for (int i = 0; i + 4 < packed.length; i += 5) {
 			this.voxels.add(new ModPayloads.VoxelEntry(
@@ -2402,6 +3685,8 @@ public class PhysicsVesselEntity extends Entity {
 		this.dirtyPalette = true;
 		this.solidVoxelSetDirty = true;
 		exposedVoxelsDirty = true;
+		localBlockLightsDirty = true;
+		this.cachedMapFootprint = null;
 
 		this.storageContainers.clear();
 		for (ValueInput child : input.childrenListOrEmpty("VesselStorages")) {
@@ -2684,6 +3969,204 @@ public class PhysicsVesselEntity extends Entity {
 		return immutable;
 	}
 
+	/**
+	 * Returns a cached per-voxel block light map (0..15) propagated via 6-neighbor BFS
+	 * from any light-emitting blocks on the vessel (torches, lanterns, glowstone, etc.).
+	 * Opaque full-cube hull blocks receive surface light from adjacent air but block propagation through walls.
+	 */
+	public Long2IntOpenHashMap getLocalBlockLights() {
+		if (!localBlockLightsDirty) {
+			return localBlockLights;
+		}
+		Long2IntOpenHashMap map = new Long2IntOpenHashMap();
+		if (voxels.isEmpty()) {
+			this.localBlockLights = map;
+			this.localSkyLights = new Long2IntOpenHashMap();
+			this.localBlockLightsDirty = false;
+			return map;
+		}
+		int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+		int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+		LongOpenHashSet opaqueOccluders = new LongOpenHashSet(voxels.size());
+		it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<BlockState> stateByKey =
+			new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(voxels.size() * 2);
+		LongArrayFIFOQueue queue = new LongArrayFIFOQueue();
+
+		for (ModPayloads.VoxelEntry v : voxels) {
+			int lx = v.lx(), ly = v.ly(), lz = v.lz();
+			if (lx < minX) minX = lx;
+			if (ly < minY) minY = ly;
+			if (lz < minZ) minZ = lz;
+			if (lx > maxX) maxX = lx;
+			if (ly > maxY) maxY = ly;
+			if (lz > maxZ) maxZ = lz;
+
+			var bs = Block.stateById(v.blockStateId());
+			if (bs.isAir()) {
+				continue;
+			}
+			long key = HullPocketHelper.packPos(lx, ly, lz);
+			stateByKey.put(key, bs);
+			if (bs.canOcclude() && bs.isSolidRender() && Block.isShapeFullBlock(bs.getOcclusionShape())) {
+				opaqueOccluders.add(key);
+			}
+			int emission = bs.getLightEmission();
+			if (emission > 0) {
+				int prev = map.getOrDefault(key, 0);
+				if (emission > prev) {
+					map.put(key, emission);
+					queue.enqueue(key);
+				}
+			}
+		}
+
+		final int bMinX = minX - 14, bMaxX = maxX + 14;
+		final int bMinY = minY - 14, bMaxY = maxY + 14;
+		final int bMinZ = minZ - 14, bMaxZ = maxZ + 14;
+		final Direction[] dirs = Direction.values();
+
+		if (!queue.isEmpty()) {
+			while (!queue.isEmpty()) {
+				long key = queue.dequeueLong();
+				int level = map.getOrDefault(key, 0);
+				if (level <= 1) {
+					continue;
+				}
+				int x = ((int) (key >> 40) << 12) >> 12;
+				int y = ((int) (key >> 20) << 12) >> 12;
+				int z = ((int) key << 12) >> 12;
+				BlockState fromState = stateByKey.get(key);
+
+				for (Direction dir : dirs) {
+					int nx = x + dir.getStepX();
+					int ny = y + dir.getStepY();
+					int nz = z + dir.getStepZ();
+					if (nx < bMinX || nx > bMaxX || ny < bMinY || ny > bMaxY || nz < bMinZ || nz > bMaxZ) {
+						continue;
+					}
+					long nKey = HullPocketHelper.packPos(nx, ny, nz);
+					BlockState toState = stateByKey.get(nKey);
+					if (opaqueOccluders.contains(nKey)) {
+						int prev = map.getOrDefault(nKey, 0);
+						if (level - 1 > prev) {
+							map.put(nKey, level - 1);
+						}
+						continue;
+					}
+					var fromFace = (fromState != null && fromState.canOcclude())
+						? fromState.getFaceOcclusionShape(dir)
+						: net.minecraft.world.phys.shapes.Shapes.empty();
+					var toFace = (toState != null && toState.canOcclude())
+						? toState.getFaceOcclusionShape(dir.getOpposite())
+						: net.minecraft.world.phys.shapes.Shapes.empty();
+					if (net.minecraft.world.phys.shapes.Shapes.faceShapeOccludes(fromFace, toFace)) {
+						continue;
+					}
+					int targetLevel = level - 1;
+					if (targetLevel <= 0) {
+						continue;
+					}
+					int prev = map.getOrDefault(nKey, 0);
+					if (targetLevel > prev) {
+						map.put(nKey, targetLevel);
+						queue.enqueue(nKey);
+					}
+				}
+			}
+		}
+
+		// Local sky-light propagation: scan columns downward from open sky, then diffuse
+		// horizontally/downward into cabins, doorways, and hatches using face occlusion.
+		final int sMinX = minX - 2, sMaxX = maxX + 2;
+		final int sMinY = minY - 2, sMaxY = maxY + 2;
+		final int sMinZ = minZ - 2, sMaxZ = maxZ + 2;
+		Long2IntOpenHashMap skyMap = new Long2IntOpenHashMap((sMaxX - sMinX + 1) * (sMaxZ - sMinZ + 1) * 4);
+		skyMap.defaultReturnValue(0);
+		LongArrayFIFOQueue skyQueue = new LongArrayFIFOQueue();
+
+		for (int x = sMinX; x <= sMaxX; x++) {
+			for (int z = sMinZ; z <= sMaxZ; z++) {
+				boolean skyOpen = true;
+				BlockState aboveState = null;
+				for (int y = sMaxY; y >= sMinY; y--) {
+					long key = HullPocketHelper.packPos(x, y, z);
+					BlockState bs = stateByKey.get(key);
+					if (skyOpen) {
+						var fromFace = (aboveState != null && aboveState.canOcclude())
+							? aboveState.getFaceOcclusionShape(Direction.DOWN)
+							: net.minecraft.world.phys.shapes.Shapes.empty();
+						var toFace = (bs != null && bs.canOcclude())
+							? bs.getFaceOcclusionShape(Direction.UP)
+							: net.minecraft.world.phys.shapes.Shapes.empty();
+						if (opaqueOccluders.contains(key) || net.minecraft.world.phys.shapes.Shapes.faceShapeOccludes(fromFace, toFace)) {
+							skyOpen = false;
+						} else {
+							skyMap.put(key, 15);
+							skyQueue.enqueue(key);
+						}
+					}
+					aboveState = bs;
+				}
+			}
+		}
+
+		while (!skyQueue.isEmpty()) {
+			long key = skyQueue.dequeueLong();
+			int level = skyMap.get(key);
+			if (level <= 1) {
+				continue;
+			}
+			int x = ((int) (key >> 40) << 12) >> 12;
+			int y = ((int) (key >> 20) << 12) >> 12;
+			int z = ((int) key << 12) >> 12;
+			BlockState fromState = stateByKey.get(key);
+
+			for (Direction dir : dirs) {
+				int nx = x + dir.getStepX();
+				int ny = y + dir.getStepY();
+				int nz = z + dir.getStepZ();
+				if (nx < sMinX || nx > sMaxX || ny < sMinY || ny > sMaxY || nz < sMinZ || nz > sMaxZ) {
+					continue;
+				}
+				long nKey = HullPocketHelper.packPos(nx, ny, nz);
+				if (opaqueOccluders.contains(nKey)) {
+					int prev = skyMap.get(nKey);
+					if (level - 1 > prev) {
+						skyMap.put(nKey, level - 1);
+					}
+					continue;
+				}
+				BlockState toState = stateByKey.get(nKey);
+				var fromFace = (fromState != null && fromState.canOcclude())
+					? fromState.getFaceOcclusionShape(dir)
+					: net.minecraft.world.phys.shapes.Shapes.empty();
+				var toFace = (toState != null && toState.canOcclude())
+					? toState.getFaceOcclusionShape(dir.getOpposite())
+					: net.minecraft.world.phys.shapes.Shapes.empty();
+				if (net.minecraft.world.phys.shapes.Shapes.faceShapeOccludes(fromFace, toFace)) {
+					continue;
+				}
+				int targetLevel = (dir == Direction.DOWN && level == 15) ? 15 : (level - 1);
+				if (targetLevel > skyMap.get(nKey)) {
+					skyMap.put(nKey, targetLevel);
+					skyQueue.enqueue(nKey);
+				}
+			}
+		}
+
+		this.localBlockLights = map;
+		this.localSkyLights = skyMap;
+		this.localBlockLightsDirty = false;
+		return map;
+	}
+
+	public Long2IntOpenHashMap getLocalSkyLights() {
+		if (localBlockLightsDirty) {
+			getLocalBlockLights();
+		}
+		return localSkyLights;
+	}
+
 	public Quaternionf getRotation() {
 		return rotation;
 	}
@@ -2702,6 +4185,10 @@ public class PhysicsVesselEntity extends Entity {
 
 	public double getInterpolatedZ(float partialTick) {
 		return hasClientSync ? net.minecraft.util.Mth.lerp(partialTick, prevRenderPos.z, renderPos.z) : getZ();
+	}
+
+	public void setBodyId(long bodyId) {
+		this.bodyId = bodyId;
 	}
 
 	public Vector3f getLinVel() {
@@ -2782,7 +4269,7 @@ public class PhysicsVesselEntity extends Entity {
 		if (lx < 0 || lz < 0 || lx >= hfSizeX || lz >= hfSizeZ || heightfield.length < hfSizeX * hfSizeZ) {
 			return fallback;
 		}
-		float cur = heightfield[lx * hfSizeZ + lz];
+		float cur = heightfield[lz * hfSizeX + lx];
 		if (prevHeightfield.length < prevHfSizeX * prevHfSizeZ || prevHfSizeX <= 0 || prevHfSizeZ <= 0 || lastHfSyncNanos == 0L) {
 			return cur;
 		}
@@ -2791,7 +4278,7 @@ public class PhysicsVesselEntity extends Entity {
 		if (plx < 0 || plz < 0 || plx >= prevHfSizeX || plz >= prevHfSizeZ) {
 			return cur;
 		}
-		float prev = prevHeightfield[plx * prevHfSizeZ + plz];
+		float prev = prevHeightfield[plz * prevHfSizeX + plx];
 		float alpha = Math.max(0.0f, Math.min(1.0f, (nowNanos - lastHfSyncNanos) / 50_000_000.0f));
 		return prev + (cur - prev) * alpha;
 	}
@@ -2821,6 +4308,79 @@ public class PhysicsVesselEntity extends Entity {
 			return 0.0f;
 		}
 		return Math.min(1.0f, rem / 2_000_000_000.0f);
+	}
+
+	public record MapSpan(float x0, float x1, float z0, float z1, int argb) {
+	}
+
+	private volatile List<MapSpan> cachedMapFootprint;
+
+	public List<MapSpan> getMapFootprint(Level level) {
+		List<MapSpan> cached = this.cachedMapFootprint;
+		if (cached != null) {
+			return cached;
+		}
+		if (this.voxels.isEmpty()) {
+			return List.of();
+		}
+		int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+		int minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
+		int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
+		for (ModPayloads.VoxelEntry ve : this.voxels) {
+			if (ve.lx() < minX) minX = ve.lx();
+			if (ve.lx() > maxX) maxX = ve.lx();
+			if (ve.ly() < minY) minY = ve.ly();
+			if (ve.ly() > maxY) maxY = ve.ly();
+			if (ve.lz() < minZ) minZ = ve.lz();
+			if (ve.lz() > maxZ) maxZ = ve.lz();
+		}
+		int w = maxX - minX + 1;
+		int d = maxZ - minZ + 1;
+		int[] topY = new int[w * d];
+		int[] topColor = new int[w * d];
+		java.util.Arrays.fill(topY, Integer.MIN_VALUE);
+		float ySpan = Math.max(1.0f, (float) (maxY - minY));
+		for (ModPayloads.VoxelEntry ve : this.voxels) {
+			int col = (ve.lz() - minZ) * w + (ve.lx() - minX);
+			if (ve.ly() >= topY[col]) {
+				BlockState bs = Block.stateById(ve.blockStateId());
+				int rgb = bs.getMapColor(level, BlockPos.ZERO).col;
+				if (rgb == 0 && (ve.flags() & 1) == 0) {
+					continue;
+				}
+				topY[col] = ve.ly();
+				float shade = 0.80f + 0.20f * ((ve.ly() - minY) / ySpan);
+				int r = Math.min(255, (int) (((rgb >> 16) & 0xFF) * shade));
+				int g = Math.min(255, (int) (((rgb >> 8) & 0xFF) * shade));
+				int b = Math.min(255, (int) ((rgb & 0xFF) * shade));
+				topColor[col] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+			}
+		}
+		List<MapSpan> spans = new ArrayList<>();
+		float cx = this.comLocal.x;
+		float cz = this.comLocal.z;
+		for (int iz = 0; iz < d; iz++) {
+			float z0 = (minZ + iz) - 0.5f - cz;
+			float z1 = z0 + 1.0f;
+			int ix = 0;
+			while (ix < w) {
+				int c = topColor[iz * w + ix];
+				if (c == 0) {
+					ix++;
+					continue;
+				}
+				int start = ix;
+				while (ix < w && topColor[iz * w + ix] == c) {
+					ix++;
+				}
+				float x0 = (minX + start) - 0.5f - cx;
+				float x1 = (minX + ix) - 0.5f - cx;
+				spans.add(new MapSpan(x0, x1, z0, z1, c));
+			}
+		}
+		List<MapSpan> result = List.copyOf(spans);
+		this.cachedMapFootprint = result;
+		return result;
 	}
 
 	public boolean isWreck() {

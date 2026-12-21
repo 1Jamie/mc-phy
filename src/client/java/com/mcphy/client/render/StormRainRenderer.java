@@ -45,18 +45,32 @@ public final class StormRainRenderer {
 		LevelRenderEvents.COLLECT_SUBMITS.register(StormRainRenderer::onCollectSubmits);
 	}
 
+	public static float getEffectivePrecip(net.minecraft.client.multiplayer.ClientLevel level, net.minecraft.world.entity.player.Player player) {
+		if (level == null || player == null || !WeatherClientState.hasData()) {
+			return 0.0f;
+		}
+		float localRain = WeatherClientState.getNormalizedRain();
+		float eyeFactor = WeatherClientState.getCycloneEyeFactor((float) player.getX(), (float) player.getZ());
+		localRain *= (1.0f - eyeFactor * 0.75f);
+		// level.getRainLevel(1.0f) already returns max(vanillaRain, localRain) via WeatherLevelMixin without compounding
+		float rain = Math.max(localRain, level.getRainLevel(1.0f));
+		float localTemp = WeatherClientState.getLocalTemp();
+		float windSpeed = WeatherClientState.getWindSpeedHoriz();
+		float aridFactor = WeatherClientState.getAridFactor();
+		boolean dustStorm = aridFactor > 0.05f && localTemp > 1.20f && windSpeed > 7.5f;
+		if (rain <= 0.02f && !dustStorm) {
+			return 0.0f;
+		}
+		if (dustStorm && rain <= 0.02f) {
+			rain = Math.min(0.65f, (windSpeed - 7.5f) * 0.08f) * aridFactor;
+		}
+		return rain;
+	}
+
 	private static void onCollectSubmits(LevelRenderContext context) {
 		Minecraft mc = Minecraft.getInstance();
-		if (mc.level == null || mc.player == null || !WeatherClientState.hasData()) {
-			return;
-		}
-		float rawRain = WeatherClientState.getLocalRain();
-		float localRain = rawRain <= 0.18f ? 0.0f : (rawRain - 0.18f) / 0.82f;
-		float eyeFactor = WeatherClientState.getCycloneEyeFactor((float) mc.player.getX(), (float) mc.player.getZ());
-		localRain *= (1.0f - eyeFactor * 0.75f);
-		float vanillaRain = mc.level.getRainLevel(1.0f);
-		float rain = Math.max(localRain, vanillaRain);
-		if (rain <= 0.04f) {
+		float rain = getEffectivePrecip(mc.level, mc.player);
+		if (rain <= 0.02f) {
 			return;
 		}
 
@@ -128,39 +142,157 @@ public final class StormRainRenderer {
 		float leanX = Math.max(-10.5f, Math.min(10.5f, windX * shearScale));
 		float leanZ = Math.max(-10.5f, Math.min(10.5f, windZ * shearScale));
 
-		float timeSec = (float) (System.nanoTime() * 1.0e-9 % 4096.0);
-		float vScroll = timeSec * (1.8f + rain * 1.4f + windSpeed * 0.08f);
-		float swirlSpeed = 0.25f + windSpeed * 0.03f;
+		float localTemp = WeatherClientState.getLocalTemp();
+		float thunder = WeatherClientState.getNormalizedThunder();
+		boolean isSnow = localTemp < 0.15f;
+		boolean isHail = !isSnow && domKind == 5 && thunder > 0.45f && rain > 0.40f;
+		boolean isDust = !isSnow && localTemp > 1.20f && windSpeed > 7.5f
+			&& WeatherClientState.getAridFactor() > 0.05f;
 
-		int radius = rain > 0.65f ? 11 : (rain > 0.35f ? 9 : 7);
-		int step = rain > 0.55f ? 2 : 3;
+		float timeSec = (float) (System.nanoTime() * 1.0e-9 % 4096.0);
+		float vScrollRate = isSnow ? (0.55f + windSpeed * 0.05f) : (isHail ? 2.6f : (1.7f + rain * 1.5f + windSpeed * 0.08f));
+		float vScroll = timeSec * vScrollRate;
+		float swirlSpeed = 0.65f + windSpeed * 0.14f;
+
+		// Continuous grid calibrated so standard OG Minecraft density sits around rain ~0.55-0.65,
+		// light showers (<0.40) are sparse, and only major storms (>0.75) push past OG density.
+		int nearRadius = 9;
+		int farRadius = 18;
+		float oddColFade = smoothstep(0.52f, 0.88f, rain);
 		int cx0 = (int) Math.floor(camX);
 		int cz0 = (int) Math.floor(camZ);
 		Matrix4f mat = pose.pose();
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
-		for (int dx = -radius; dx <= radius; dx += step) {
-			for (int dz = -radius; dz <= radius; dz += step) {
+		renderRainRing(mc, pose, vc, mat, cursor, camX, camY, camZ, rain, windX, windZ, windSpeed,
+			domKind, isSnow, isHail, isDust, leanX, leanZ, timeSec, vScroll, swirlSpeed,
+			cx0, cz0, 1, nearRadius, 1, oddColFade, false);
+
+		if (rain > 0.50f) {
+			float farFade = smoothstep(0.50f, 0.92f, rain);
+			int farCx0 = Math.floorDiv(cx0, 3) * 3;
+			int farCz0 = Math.floorDiv(cz0, 3) * 3;
+			renderRainRing(mc, pose, vc, mat, cursor, camX, camY, camZ, rain, windX, windZ, windSpeed,
+				domKind, isSnow, isHail, isDust, leanX, leanZ, timeSec, vScroll, swirlSpeed,
+				farCx0, farCz0, 6, farRadius, 3, farFade, true);
+		}
+		if (profT0 != 0L) {
+			PerfProfiler.recordRain(System.nanoTime() - profT0);
+		}
+	}
+
+	private static void renderRainRing(
+		Minecraft mc,
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		Matrix4f mat,
+		BlockPos.MutableBlockPos cursor,
+		float camX,
+		float camY,
+		float camZ,
+		float rain,
+		float windX,
+		float windZ,
+		float windSpeed,
+		int domKind,
+		boolean isSnow,
+		boolean isHail,
+		boolean isDust,
+		float leanX,
+		float leanZ,
+		float timeSec,
+		float vScroll,
+		float swirlSpeed,
+		int cx0,
+		int cz0,
+		int minRadius,
+		int maxRadius,
+		int step,
+		float densityFade,
+		boolean isFarRing
+	) {
+		int minRadiusSq = minRadius * minRadius;
+		int maxRadiusSq = maxRadius * maxRadius;
+		int upwindOx = Math.round(-leanX * 0.30f);
+		int upwindOz = Math.round(-leanZ * 0.30f);
+
+		for (int dx = -maxRadius; dx <= maxRadius; dx += step) {
+			for (int dz = -maxRadius; dz <= maxRadius; dz += step) {
 				if (dx == 0 && dz == 0) {
 					continue;
 				}
 				int distSq = dx * dx + dz * dz;
-				if (distSq > radius * radius) {
+				if (distSq < minRadiusSq || distSq > maxRadiusSq) {
 					continue;
 				}
 				int wx = cx0 + dx;
 				int wz = cz0 + dz;
-				cursor.set(wx, (int) Math.floor(camY), wz);
-				if (mc.level.getBiome(cursor).value().getPrecipitationAt(cursor, mc.level.getSeaLevel()) != Biome.Precipitation.RAIN) {
+				float colDensity = 1.0f;
+				if (!isFarRing) {
+					if (((wx ^ wz) & 1) != 0) {
+						colDensity = densityFade;
+					} else if ((wx & 1) != 0) {
+						// Even-checkerboard columns fade in over light-to-moderate rain (0.18..0.48)
+						colDensity = smoothstep(0.18f, 0.48f, rain);
+					}
+					if (colDensity <= 0.04f) {
+						continue;
+					}
+				} else {
+					colDensity = densityFade;
+				}
+				// 5-tap biome weather blending across +-8 blocks so biome borders fade smoothly
+				float rainWeight = 0.0f;
+				float snowWeight = 0.0f;
+				float dustWeight = 0.0f;
+				int seaLvl = mc.level.getSeaLevel();
+				int camYi = (int) Math.floor(camY);
+				final int[] tapOx = { 0, -8, 8, 0, 0 };
+				final int[] tapOz = { 0, 0, 0, -8, 8 };
+				final float[] tapW = { 2.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+				for (int t = 0; t < 5; t++) {
+					cursor.set(wx + tapOx[t], camYi, wz + tapOz[t]);
+					var b = mc.level.getBiome(cursor);
+					Biome.Precipitation p = b.value().getPrecipitationAt(cursor, seaLvl);
+					boolean sav = b.is(net.minecraft.tags.BiomeTags.IS_SAVANNA);
+					boolean hasP = b.value().hasPrecipitation();
+					float w = tapW[t] / 6.0f;
+					if (p == Biome.Precipitation.SNOW || (isSnow && hasP)) {
+						snowWeight += w;
+					} else if (p == Biome.Precipitation.RAIN || sav) {
+						rainWeight += w;
+					} else if (isDust && !hasP && !sav) {
+						dustWeight += w;
+					}
+				}
+				float biomeWeight = Math.max(rainWeight, Math.max(snowWeight, dustWeight));
+				if (biomeWeight <= 0.02f) {
 					continue;
 				}
+				cursor.set(wx, camYi, wz);
+				boolean colSnow = snowWeight >= rainWeight && snowWeight >= dustWeight;
+				boolean colDust = !colSnow && dustWeight > rainWeight;
 
 				int terrainY = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz);
 				int roofY = ROOF_BY_COL.get(HullPocketHelper.packXZ(wx, wz));
 				int bottomY = roofY != Integer.MIN_VALUE ? Math.max(terrainY, roofY) : terrainY;
+				float shelterFactor = 1.0f;
 				float yBot = Math.max(bottomY, camY - 9.0f);
 				float yTop = camY + 11.0f;
-				if (yTop <= yBot + 0.5f) {
+				// Trajectory-aware overhang transition: if covered directly overhead, check if wind
+				// slants rain in from an open upwind edge, allowing reduced overhang rain.
+				if (yTop <= yBot + 0.5f && (upwindOx != 0 || upwindOz != 0)) {
+					int upTerrainY = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx + upwindOx, wz + upwindOz);
+					int upRoofY = ROOF_BY_COL.get(HullPocketHelper.packXZ(wx + upwindOx, wz + upwindOz));
+					int upBottomY = upRoofY != Integer.MIN_VALUE ? Math.max(upTerrainY, upRoofY) : upTerrainY;
+					float upYBot = Math.max(upBottomY, camY - 9.0f);
+					if (yTop > upYBot + 0.5f) {
+						yBot = upYBot;
+						shelterFactor = 0.42f;
+					} else {
+						continue;
+					}
+				} else if (yTop <= yBot + 0.5f) {
 					continue;
 				}
 
@@ -172,10 +304,15 @@ public final class StormRainRenderer {
 					swirlZ += (float) Math.cos(wx * 0.18f - timeSec * 1.4f) * 0.65f;
 				}
 				float band = valueNoise(swirlX, swirlZ);
-				float bandAlpha = 0.42f + 0.58f * smoothstep(0.28f, 0.78f, band);
-				float distFade = 1.0f - smoothstep(radius * 0.55f, radius, (float) Math.sqrt(distSq));
-				int alpha = (int) Math.max(0, Math.min(215, (38 + rain * 155) * bandAlpha * distFade));
-				if (alpha < 12) {
+				float minBand = rain > 0.78f ? 0.78f : (0.45f + 0.25f * rain);
+				float bandAlpha = minBand + (1.0f - minBand) * smoothstep(0.28f, 0.78f, band);
+				float dist = (float) Math.sqrt(distSq);
+				float distFade = isFarRing
+					? smoothstep(6.5f, 10.0f, dist) * (1.0f - smoothstep(12.5f, maxRadius, dist)) * 0.62f
+					: 1.0f - smoothstep(maxRadius * 0.55f, maxRadius + 1.0f, dist);
+				float rainCurve = rain * (0.45f + 0.55f * rain);
+				int alpha = (int) Math.max(0, Math.min(185, (14 + rainCurve * 126) * bandAlpha * distFade * biomeWeight * colDensity * shelterFactor));
+				if (alpha < 10) {
 					continue;
 				}
 
@@ -183,16 +320,26 @@ public final class StormRainRenderer {
 				int blk = mc.level.getBrightness(LightLayer.BLOCK, cursor);
 				int light = LightCoordsUtil.pack(blk, sky);
 
-				// Crossed diagonal sheets oriented around camera + slanted by wind shear
+				// Crossed diagonal sheets oriented around camera + slanted by wind shear, with per-column jitter
 				float hFrac = (yTop - yBot) / 12.0f;
 				float topShiftX = -leanX * hFrac;
 				float topShiftZ = -leanZ * hFrac;
-				float v0 = -vScroll;
+				float colScroll = colSnow ? (timeSec * (0.55f + windSpeed * 0.05f)) : vScroll;
+				float vPhase = hashNoise(wx * 3 + 7, wz * 3 - 11);
+				float v0 = -colScroll + vPhase;
 				float v1 = v0 + (yTop - yBot) * 0.25f;
 
-				float px = wx + 0.5f;
-				float pz = wz + 0.5f;
-				float halfW = 0.65f;
+				float jx = (hashNoise(wx + 19, wz - 23) - 0.5f) * 0.85f * step;
+				float jz = (hashNoise(wz - 37, wx + 41) - 0.5f) * 0.85f * step;
+				float px = wx + 0.5f + jx;
+				float pz = wz + 0.5f + jz;
+				float halfW = (colSnow ? 0.85f : (colDust ? 0.90f : 0.82f)) * (isFarRing ? 1.45f : 1.0f);
+				int cr = colDust ? 218 : (colSnow ? 242 : (isHail ? 235 : 215));
+				int cg = colDust ? 184 : (colSnow ? 248 : (isHail ? 245 : 228));
+				int cb = colDust ? 130 : (colSnow ? 255 : (isHail ? 255 : 250));
+				int finalAlpha = colDust ? (int) (alpha * 0.55f) : (colSnow ? (int) (alpha * 0.82f) : alpha);
+				int alphaTop = (int) (finalAlpha * 0.35f);
+				int alphaBot = bottomY > camY - 9.0f ? finalAlpha : (int) (finalAlpha * 0.45f);
 
 				// Sheet A (NW-SE)
 				emitRainQuad(vc, mat, pose,
@@ -200,7 +347,7 @@ public final class StormRainRenderer {
 					px + halfW, yBot, pz + halfW,
 					px + halfW + topShiftX, yTop, pz + halfW + topShiftZ,
 					px - halfW + topShiftX, yTop, pz - halfW + topShiftZ,
-					0.0f, 1.0f, v0, v1, alpha, light);
+					0.0f, 1.0f, v0, v1, cr, cg, cb, alphaBot, alphaTop, light);
 
 				// Sheet B (NE-SW)
 				emitRainQuad(vc, mat, pose,
@@ -208,11 +355,8 @@ public final class StormRainRenderer {
 					px + halfW, yBot, pz - halfW,
 					px + halfW + topShiftX, yTop, pz - halfW + topShiftZ,
 					px - halfW + topShiftX, yTop, pz + halfW + topShiftZ,
-					0.0f, 1.0f, v0 + 0.35f, v1 + 0.35f, alpha, light);
+					0.0f, 1.0f, v0 + 0.35f, v1 + 0.35f, cr, cg, cb, alphaBot, alphaTop, light);
 			}
-		}
-		if (profT0 != 0L) {
-			PerfProfiler.recordRain(System.nanoTime() - profT0);
 		}
 	}
 
@@ -225,17 +369,17 @@ public final class StormRainRenderer {
 		float x2, float y2, float z2,
 		float x3, float y3, float z3,
 		float u0, float u1, float v0, float v1,
-		int alpha, int light
+		int r, int g, int b, int alphaBot, int alphaTop, int light
 	) {
-		vc.addVertex(mat, x0, y0, z0).setColor(215, 228, 250, alpha).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, x1, y1, z1).setColor(215, 228, 250, alpha).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, x2, y2, z2).setColor(215, 228, 250, alpha).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, x3, y3, z3).setColor(215, 228, 250, alpha).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x0, y0, z0).setColor(r, g, b, alphaBot).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x1, y1, z1).setColor(r, g, b, alphaBot).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x2, y2, z2).setColor(r, g, b, alphaTop).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x3, y3, z3).setColor(r, g, b, alphaTop).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
 
-		vc.addVertex(mat, x1, y1, z1).setColor(215, 228, 250, alpha).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, x0, y0, z0).setColor(215, 228, 250, alpha).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, x3, y3, z3).setColor(215, 228, 250, alpha).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, x2, y2, z2).setColor(215, 228, 250, alpha).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x1, y1, z1).setColor(r, g, b, alphaBot).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x0, y0, z0).setColor(r, g, b, alphaBot).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x3, y3, z3).setColor(r, g, b, alphaTop).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x2, y2, z2).setColor(r, g, b, alphaTop).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
 	}
 
 	private static float smoothstep(float edge0, float edge1, float x) {

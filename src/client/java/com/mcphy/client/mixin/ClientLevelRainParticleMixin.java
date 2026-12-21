@@ -1,6 +1,7 @@
 package com.mcphy.client.mixin;
 
 import com.mcphy.client.render.RegionalWaveRenderer;
+import com.mcphy.client.weather.WeatherClientState;
 import com.mcphy.entity.PhysicsVesselEntity;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.particles.ParticleOptions;
@@ -45,10 +46,16 @@ public abstract class ClientLevelRainParticleMixin {
 			&& options.getType() != ParticleTypes.DRIPPING_WATER) {
 			return;
 		}
+		if ((options.getType() == ParticleTypes.RAIN || options.getType() == ParticleTypes.SPLASH)
+			&& WeatherClientState.hasData()
+			&& WeatherClientState.getLocalRain() < 0.04f) {
+			ci.cancel();
+			return;
+		}
 		ClientLevel self = (ClientLevel) (Object) this;
 		List<PhysicsVesselEntity> vessels = self.getEntitiesOfClass(
 			PhysicsVesselEntity.class,
-			new AABB(x - 2.0, y - 2.0, z - 2.0, x + 2.0, y + 2.0, z + 2.0)
+			new AABB(x - 4.0, y - 4.0, z - 4.0, x + 4.0, y + 4.0, z + 4.0)
 		);
 		if (!vessels.isEmpty()
 			&& RegionalWaveRenderer.isPointInDryHullList(vessels, (float) x, (float) y, (float) z, new Vector3f(), new Quaternionf())) {

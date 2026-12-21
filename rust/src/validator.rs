@@ -21,6 +21,38 @@ pub const FLAG_TRIM_BALLAST: u32 = 1 << 20;
 pub const FLAG_ANCHOR_DEPLOYED: u32 = 1 << 25;
 pub const FLAG_SHIP_ANCHOR: u32 = 1 << 26;
 
+// Material toughness tiers (2 bits at 21..22 when FLAG_TRIM_BALLAST is unset; 0 = Timber default)
+pub const TIER_TIMBER: u8 = 0;
+pub const TIER_SOFT: u8 = 1;
+pub const TIER_MASONRY: u8 = 2;
+pub const TIER_ARMOR: u8 = 3;
+pub const FLAG_BUMPER: u32 = 1 << 23;
+
+#[inline]
+pub fn decode_material(flags: u32) -> (u8, bool, bool) {
+    let is_helm = (flags & FLAG_HELM) != 0;
+    if is_helm || (flags & FLAG_BALLAST) != 0 {
+        return (TIER_ARMOR, is_helm, false);
+    }
+    if (flags & FLAG_TRIM_BALLAST) != 0 {
+        return (TIER_MASONRY, false, false);
+    }
+    let tier = ((flags >> 21) & 0x3) as u8;
+    let is_bumper = (flags & FLAG_BUMPER) != 0;
+    (tier, false, is_bumper)
+}
+
+#[inline]
+pub fn tier_hardness_rank(tier: u8) -> u8 {
+    match tier {
+        TIER_SOFT => 0,
+        TIER_TIMBER => 1,
+        TIER_MASONRY => 2,
+        TIER_ARMOR => 3,
+        _ => 1,
+    }
+}
+
 pub fn decode_lift_level(flags: u32) -> f32 {
     ((flags >> 16) & 0xF) as f32
 }
@@ -55,6 +87,8 @@ pub struct ValidatedAssembly {
     pub collider: Collider,
     pub min_bounds: [i32; 3],
     pub max_bounds: [i32; 3],
+    /// Parallel to `ColliderBuilder::compound` subshape indices: `(lx, ly, lz, tier, is_helm, is_bumper)`.
+    pub solid_voxels: Vec<(i16, i16, i16, u8, bool, bool)>,
 }
 
 pub fn validate_and_build(
@@ -107,6 +141,7 @@ pub fn validate_and_build(
     // Build compound collider centered at CoM and accumulate diagonal inertia tensor
     // I = sum(m_i * (1/6 + ||r_i||^2 - r_i_axis^2)) for 1x1x1 unit cubes.
     let mut shapes: Vec<(Isometry<Real>, SharedShape)> = Vec::with_capacity(solid_count);
+    let mut solid_voxels: Vec<(i16, i16, i16, u8, bool, bool)> = Vec::with_capacity(solid_count);
     let mut inertia_diag = Vec3::ZERO;
     let unit_cube_inertia = 1.0f32 / 6.0;
 
@@ -121,6 +156,8 @@ pub fn validate_and_build(
             Isometry::translation(p.x, p.y, p.z),
             SharedShape::cuboid(0.5, 0.5, 0.5),
         ));
+        let (tier, is_helm, is_bumper) = decode_material(v.flags);
+        solid_voxels.push((v.local_x, v.local_y, v.local_z, tier, is_helm, is_bumper));
 
         inertia_diag.x += m * (unit_cube_inertia + p.y * p.y + p.z * p.z);
         inertia_diag.y += m * (unit_cube_inertia + p.x * p.x + p.z * p.z);
@@ -144,5 +181,6 @@ pub fn validate_and_build(
         collider,
         min_bounds,
         max_bounds,
+        solid_voxels,
     })
 }

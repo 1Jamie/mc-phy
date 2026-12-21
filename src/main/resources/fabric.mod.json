@@ -2,7 +2,7 @@
 	"schemaVersion": 1,
 	"id": "mc-phy",
 	"version": "${version}",
-	"name": "MC-Phy",
+	"name": "Displaced Atmosphere and Fluids (DAF)",
 	"description": "Off-heap Rust rigid-body & shallow-water physics mod for Minecraft via Java FFM.",
 	"authors": [
 		"autumn"

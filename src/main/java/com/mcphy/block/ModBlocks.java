@@ -129,6 +129,8 @@ public final class ModBlocks {
 				entries.accept(TRIM_BALLAST);
 				entries.accept(AERO_ROD);
 				entries.accept(ANCHOR_BLOCK);
+				entries.accept(com.mcphy.item.MarinerHandbook.createStack());
+				entries.accept(com.mcphy.item.SkywrightManual.createStack());
 			});
 	}
 }

@@ -68,6 +68,47 @@ public class PhysicsHelmBlock extends Block {
 	public static final int FLAG_ANCHOR_DEPLOYED = 1 << 25;
 	public static final int FLAG_SHIP_ANCHOR = 1 << 26;
 	public static final int WIRE_ATTACH_SHIFT = 27;
+	public static final int FLAG_REDSTONE_TRIGGER = 1 << 30;
+
+	public static final byte TIER_TIMBER = 0;
+	public static final byte TIER_SOFT = 1;
+	public static final byte TIER_MASONRY = 2;
+	public static final byte TIER_ARMOR = 3;
+	public static final int FLAG_BUMPER = 1 << 23;
+
+	public static byte classifyMaterialTier(BlockState state) {
+		if (state.is(ModBlocks.PHYSICS_HELM) || state.is(ModBlocks.BALLAST_BLOCK)
+			|| state.is(Blocks.OBSIDIAN) || state.is(Blocks.CRYING_OBSIDIAN)
+			|| state.is(Blocks.IRON_BLOCK) || state.is(Blocks.NETHERITE_BLOCK)
+			|| state.is(Blocks.ANCIENT_DEBRIS) || state.is(Blocks.REINFORCED_DEEPSLATE)
+			|| state.getBlock() instanceof net.minecraft.world.level.block.AnvilBlock) {
+			return TIER_ARMOR;
+		}
+		if (state.is(ModBlocks.TRIM_BALLAST)
+			|| state.is(BlockTags.BASE_STONE_OVERWORLD) || state.is(BlockTags.BASE_STONE_NETHER)
+			|| state.is(BlockTags.STONE_BRICKS) || state.is(BlockTags.TERRACOTTA)
+			|| state.is(Blocks.COBBLESTONE) || state.is(Blocks.MOSSY_COBBLESTONE)
+			|| state.is(Blocks.BLACKSTONE) || state.is(Blocks.BASALT) || state.is(Blocks.SMOOTH_STONE)
+			|| state.is(Blocks.SANDSTONE) || state.is(Blocks.RED_SANDSTONE) || state.is(Blocks.BRICKS)
+			|| state.is(Blocks.PRISMARINE) || state.is(Blocks.END_STONE) || state.is(Blocks.END_STONE_BRICKS)
+			|| state.is(Blocks.PACKED_ICE) || state.is(Blocks.BLUE_ICE)) {
+			return TIER_MASONRY;
+		}
+		if (state.is(BlockTags.SAND) || state.is(BlockTags.DIRT) || state.is(BlockTags.SNOW)
+			|| state.is(BlockTags.LEAVES) || state.is(Blocks.GRAVEL) || state.is(Blocks.CLAY)
+			|| state.is(Blocks.MUD) || state.is(Blocks.SOUL_SAND) || state.is(Blocks.SOUL_SOIL)
+			|| state.is(Blocks.MOSS_BLOCK)) {
+			return TIER_SOFT;
+		}
+		return TIER_TIMBER;
+	}
+
+	public static boolean isBumperBlock(BlockState state) {
+		return state.is(Blocks.DRIED_KELP_BLOCK)
+			|| state.is(Blocks.HAY_BLOCK)
+			|| state.is(Blocks.SLIME_BLOCK)
+			|| state.is(Blocks.HONEY_BLOCK);
+	}
 
 	public PhysicsHelmBlock(Properties properties) {
 		super(properties);
@@ -257,6 +298,7 @@ public class PhysicsHelmBlock extends Block {
 
 			level.addFreshEntity(vessel);
 			manager.registerVessel(bodyId, vessel);
+			com.mcphy.McPhyMod.awardAdvancement(player, "assemble_vessel", "assembled_vessel");
 
 			player.sendOverlayMessage(
 				Component.literal("Assembled physics vessel #" + bodyId + " (" + captured.size() + " blocks)")
@@ -267,7 +309,8 @@ public class PhysicsHelmBlock extends Block {
 	public static int flagsFor(BlockState state, int ly, BlockState belowState) {
 		boolean openPortal = (state.getBlock() instanceof TrapDoorBlock && state.getValue(TrapDoorBlock.OPEN))
 			|| (state.getBlock() instanceof net.minecraft.world.level.block.DoorBlock && state.getValue(net.minecraft.world.level.block.DoorBlock.OPEN));
-		int flags = (state.is(Blocks.REDSTONE_WIRE) || state.getBlock() instanceof BaseTorchBlock || openPortal) ? 0 : FLAG_SOLID;
+		boolean noCollision = state.getCollisionShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty();
+		int flags = (openPortal || noCollision) ? 0 : FLAG_SOLID;
 		if (state.is(ModBlocks.PHYSICS_HELM)) {
 			flags |= FLAG_HELM;
 		}
@@ -279,6 +322,11 @@ public class PhysicsHelmBlock extends Block {
 		}
 		if (state.is(ModBlocks.TRIM_BALLAST)) {
 			flags |= FLAG_TRIM_BALLAST | (4 << 21);
+		} else {
+			flags |= (classifyMaterialTier(state) & 0x3) << 21;
+			if (isBumperBlock(state)) {
+				flags |= FLAG_BUMPER;
+			}
 		}
 		if (state.is(BlockTags.BANNERS) || state.is(BlockTags.WOOL_CARPETS)) {
 			flags |= FLAG_SAIL;
@@ -368,6 +416,8 @@ public class PhysicsHelmBlock extends Block {
 					dial = 15;
 				}
 				srcPower = dial;
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.ObserverBlock && bs.getValue(net.minecraft.world.level.block.ObserverBlock.POWERED)) {
+				srcPower = 15;
 			}
 			if (srcPower > 0) {
 				long key = HullPocketHelper.packPos(v.lx(), v.ly(), v.lz());
@@ -397,6 +447,8 @@ public class PhysicsHelmBlock extends Block {
 			boolean isBalloon = cState.is(ModBlocks.LIFT_BALLOON);
 			boolean isRepeater = cState.getBlock() instanceof RepeaterBlock;
 			boolean isComparator = cState.getBlock() instanceof ComparatorBlock;
+			boolean isObserver = cState.getBlock() instanceof net.minecraft.world.level.block.ObserverBlock
+				&& cState.getValue(net.minecraft.world.level.block.ObserverBlock.POWERED);
 			boolean conducts = (cState.getBlock() instanceof LeverBlock && cState.getValue(LeverBlock.POWERED))
 				|| (cState.getBlock() instanceof ButtonBlock && cState.getValue(ButtonBlock.POWERED))
 				|| (cState.getBlock() instanceof RedstoneTorchBlock && cState.getValue(RedstoneTorchBlock.LIT))
@@ -407,6 +459,7 @@ public class PhysicsHelmBlock extends Block {
 				|| isBalloon
 				|| isRepeater
 				|| isComparator
+				|| isObserver
 				|| (cState.getBlock() instanceof LecternBlock)
 				|| (cState.getBlock() instanceof AbstractFurnaceBlock && cState.getValue(AbstractFurnaceBlock.LIT));
 			if (!conducts) {
@@ -418,8 +471,8 @@ public class PhysicsHelmBlock extends Block {
 				continue;
 			}
 
-			if (isRepeater || isComparator) {
-				Direction outDir = cState.getValue(RepeaterBlock.FACING).getOpposite();
+			if (isRepeater || isComparator || isObserver) {
+				Direction outDir = cState.getValue(net.minecraft.world.level.block.DirectionalBlock.FACING).getOpposite();
 				int nx = cx + outDir.getStepX();
 				int ny = cy + outDir.getStepY();
 				int nz = cz + outDir.getStepZ();
@@ -526,6 +579,21 @@ public class PhysicsHelmBlock extends Block {
 				bs = bs.setValue(ComparatorBlock.POWERED, pwrLevel > 0);
 			} else if (bs.is(Blocks.REDSTONE_LAMP)) {
 				bs = bs.setValue(RedstoneLampBlock.LIT, pwrLevel > 0);
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.DispenserBlock) {
+				boolean wasTrig = bs.getValue(net.minecraft.world.level.block.DispenserBlock.TRIGGERED);
+				if (pwrLevel > 0 && !wasTrig) {
+					bs = bs.setValue(net.minecraft.world.level.block.DispenserBlock.TRIGGERED, true);
+					flags |= FLAG_REDSTONE_TRIGGER;
+				} else if (pwrLevel == 0 && wasTrig) {
+					bs = bs.setValue(net.minecraft.world.level.block.DispenserBlock.TRIGGERED, false);
+				}
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.TntBlock && pwrLevel > 0) {
+				flags |= FLAG_REDSTONE_TRIGGER;
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.piston.PistonBaseBlock) {
+				boolean ext = bs.getValue(net.minecraft.world.level.block.piston.PistonBaseBlock.EXTENDED);
+				if ((pwrLevel > 0 && !ext) || (pwrLevel == 0 && ext)) {
+					flags |= FLAG_REDSTONE_TRIGGER;
+				}
 			} else if (bs.getBlock() instanceof DoorBlock) {
 				if (pwrLevel > 0) {
 					bs = bs.setValue(DoorBlock.OPEN, true);
@@ -551,6 +619,9 @@ public class PhysicsHelmBlock extends Block {
 					flags &= ~(1 << 12);
 				}
 			} else if ((flags & (FLAG_PROP | FLAG_AIR_PROP)) != 0) {
+				if (bs.is(ModBlocks.AERO_ROD) || bs.is(Blocks.END_ROD) || bs.getBlock() instanceof LightningRodBlock) {
+					flags |= FLAG_EXHAUST_OPPOSITE;
+				}
 				if (pwrLevel > 0) {
 					flags = (flags & ~(0xF << 16)) | ((pwrLevel & 0xF) << 16) | FLAG_POWER_ACTIVE;
 				} else {
@@ -650,11 +721,26 @@ public class PhysicsHelmBlock extends Block {
 			|| state.getBlock() instanceof BaseTorchBlock
 			|| state.getBlock() instanceof BasePressurePlateBlock
 			|| state.getBlock() instanceof net.minecraft.world.level.block.DaylightDetectorBlock
-			|| state.is(Blocks.REDSTONE_LAMP);
+			|| state.is(Blocks.REDSTONE_LAMP)
+			|| state.getBlock() instanceof net.minecraft.world.level.block.CropBlock
+			|| state.is(Blocks.SUGAR_CANE);
 	}
 
 	private static boolean isIgnoredForConnectivity(ServerLevel level, BlockPos pos, BlockState state) {
-		if (state.isAir() || !state.getFluidState().isEmpty()) {
+		if (state.isAir()) {
+			return true;
+		}
+		if (!state.getFluidState().isEmpty()) {
+			// Only capture a water source block if it is strictly enclosed on all 4 sides + bottom (farm-barge basin)
+			if (state.is(Blocks.WATER) && state.getFluidState().isSource()) {
+				for (Direction d : new Direction[] { Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST }) {
+					BlockPos nbr = pos.relative(d);
+					if (level.getBlockState(nbr).getCollisionShape(level, nbr).isEmpty()) {
+						return true;
+					}
+				}
+				return false;
+			}
 			return true;
 		}
 		if (isMechanismOrSail(state)) {
@@ -667,6 +753,12 @@ public class PhysicsHelmBlock extends Block {
 	}
 
 	public static float densityFor(BlockState state) {
+		if (state.is(Blocks.WATER)) {
+			return 1.0f;
+		}
+		if (state.getBlock() instanceof net.minecraft.world.level.block.CropBlock || state.is(Blocks.SUGAR_CANE)) {
+			return 0.05f;
+		}
 		if (state.is(ModBlocks.BALLAST_BLOCK) || state.is(ModBlocks.ANCHOR_BLOCK)) {
 			return 4.0f;
 		}

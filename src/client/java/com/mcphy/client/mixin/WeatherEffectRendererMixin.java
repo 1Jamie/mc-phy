@@ -1,9 +1,11 @@
 package com.mcphy.client.mixin;
 
+import com.mcphy.client.render.StormRainRenderer;
 import com.mcphy.client.weather.WeatherClientState;
 import com.mcphy.entity.PhysicsVesselEntity;
 import com.mcphy.network.ModPayloads;
 import com.mcphy.physics.HullPocketHelper;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.WeatherEffectRenderer;
 import net.minecraft.client.renderer.state.level.WeatherRenderState;
@@ -37,11 +39,11 @@ public abstract class WeatherEffectRendererMixin {
 		if (level == null || (state.rainColumns.isEmpty() && state.snowColumns.isEmpty())) {
 			return;
 		}
-		// Replace static vertical vanilla rain columns with StormRainRenderer's wind-sheared swirling sheets
-		if (WeatherClientState.hasData()) {
+		// Prevent double-layering vanilla rain/snow columns on top of StormRainRenderer
+		Minecraft mc = Minecraft.getInstance();
+		if (StormRainRenderer.getEffectivePrecip(level, mc.player) > 0.02f) {
 			state.rainColumns.clear();
-		}
-		if (state.rainColumns.isEmpty() && state.snowColumns.isEmpty()) {
+			state.snowColumns.clear();
 			return;
 		}
 		List<PhysicsVesselEntity> vessels = level.getEntitiesOfClass(

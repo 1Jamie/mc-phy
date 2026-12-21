@@ -1,6 +1,7 @@
 package com.mcphy.client.mixin;
 
 import com.mcphy.client.render.RegionalWaveRenderer;
+import com.mcphy.client.weather.WeatherClientState;
 import com.mcphy.entity.PhysicsVesselEntity;
 import com.mcphy.physics.HullPocketHelper;
 import net.minecraft.client.Camera;
@@ -13,6 +14,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
@@ -25,6 +27,95 @@ import java.util.List;
 public abstract class CameraMixin {
 	@Shadow
 	public abstract Vec3 position();
+
+	@Shadow
+	public abstract float yRot();
+
+	@Shadow
+	public abstract float xRot();
+
+	@Shadow
+	public abstract net.minecraft.world.entity.Entity entity();
+
+	@Shadow
+	protected abstract void setRotation(float yRot, float xRot);
+
+	@Shadow
+	protected abstract void setPosition(double x, double y, double z);
+
+	@Inject(method = "update", at = @At("TAIL"))
+	private void mcphy$windAndFlashCameraSway(
+		net.minecraft.client.DeltaTracker deltaTracker,
+		CallbackInfo ci
+	) {
+		if (this.entity() instanceof net.minecraft.world.entity.LivingEntity le && le.isSleeping()) {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc.level != null && mc.options.getCameraType().isFirstPerson()) {
+				float pt = deltaTracker.getGameTimeDeltaPartialTick(true);
+				List<PhysicsVesselEntity> vessels = mc.level.getEntitiesOfClass(
+					PhysicsVesselEntity.class,
+					le.getBoundingBox().inflate(6.0)
+				);
+				Vector3f tmp = new Vector3f();
+				Quaternionf rot = new Quaternionf();
+				double bestD2 = 16.0;
+				double bestWx = 0.0, bestWy = 0.0, bestWz = 0.0;
+				float bestYaw = this.yRot(), bestPitch = this.xRot();
+				for (PhysicsVesselEntity v : vessels) {
+					if (v.isRemoved() || v.getVoxels().isEmpty()) {
+						continue;
+					}
+					v.getInterpolatedRotation(pt, rot);
+					Vector3f com = v.getComLocal();
+					double vx = v.getInterpolatedX(pt);
+					double vy = v.getInterpolatedY(pt);
+					double vz = v.getInterpolatedZ(pt);
+					for (com.mcphy.network.ModPayloads.VoxelEntry ve : v.getVoxels()) {
+						var bs = net.minecraft.world.level.block.Block.stateById(ve.blockStateId());
+						if (bs.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+							&& bs.getValue(net.minecraft.world.level.block.BedBlock.PART) == net.minecraft.world.level.block.state.properties.BedPart.HEAD) {
+							tmp.set(ve.lx() - com.x, ve.ly() + 0.54f - com.y, ve.lz() - com.z).rotate(rot);
+							double wx = vx + tmp.x;
+							double wy = vy + tmp.y;
+							double wz = vz + tmp.z;
+							double d2 = le.distanceToSqr(wx, wy, wz);
+							if (d2 < bestD2) {
+								bestD2 = d2;
+								bestWx = wx;
+								bestWy = wy;
+								bestWz = wz;
+								var opp = bs.getValue(net.minecraft.world.level.block.BedBlock.FACING).getOpposite();
+								tmp.set(opp.getStepX(), 0.0f, opp.getStepZ()).rotate(rot).normalize();
+								bestYaw = (float) (Math.toDegrees(Math.atan2(-tmp.x, tmp.z)));
+								bestPitch = (float) (-Math.toDegrees(Math.asin(Math.max(-1.0f, Math.min(1.0f, tmp.y)))));
+							}
+						}
+					}
+				}
+				if (bestD2 < 16.0) {
+					this.setPosition(bestWx, bestWy, bestWz);
+					this.setRotation(bestYaw, bestPitch);
+				}
+			}
+			return;
+		}
+		if (!WeatherClientState.hasData() || this.entity() == null) {
+			return;
+		}
+		float windSpeed = WeatherClientState.getWindSpeedHoriz();
+		float flash = WeatherClientState.getSkyFlash();
+		if (windSpeed <= 8.0f && flash <= 0.05f) {
+			return;
+		}
+		double t = (System.currentTimeMillis() % 100000L) * 0.001;
+		float windFactor = Math.max(0.0f, Math.min(1.0f, (windSpeed - 8.0f) / 22.0f));
+		float swayYaw = (float) (Math.sin(t * 1.7) * windFactor * 0.25);
+		float swayPitch = (float) (Math.cos(t * 2.3) * windFactor * 0.15);
+		if (flash > 0.05f) {
+			swayPitch += (float) (Math.sin(t * 37.0) * flash * 0.35);
+		}
+		this.setRotation(this.yRot() + swayYaw, this.xRot() + swayPitch);
+	}
 
 	@Inject(method = "getFluidInCamera", at = @At("RETURN"), cancellable = true)
 	private void mcphy$syncWaveAndCabinFog(CallbackInfoReturnable<FogType> cir) {

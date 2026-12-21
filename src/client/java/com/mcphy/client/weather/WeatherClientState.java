@@ -17,13 +17,30 @@ public final class WeatherClientState {
 	private static float smoothThunder = 0.0f;
 	private static float smoothPressure = 1013.25f;
 	private static float smoothPressureTrend = 0.0f;
+	private static float smoothLocalTemp = 0.7f;
+	private static float smoothFogDensity = 0.0f;
+	private static float smoothAridFactor = 0.0f;
 	private static float skyFlash = 0.0f;
 
 	private WeatherClientState() {
 	}
 
 	public static void update(ModPayloads.WeatherSyncPayload payload) {
+		boolean firstOrJump = (latest == null)
+			|| (Math.abs(payload.pressureHpa() - smoothPressure) > 12.0f
+				&& Math.abs(payload.pressureTrend()) < 0.5f);
 		latest = payload;
+		if (firstOrJump) {
+			smoothWindX = payload.windX();
+			smoothWindY = payload.windY();
+			smoothWindZ = payload.windZ();
+			smoothRain = payload.rain();
+			smoothThunder = payload.thunder();
+			smoothPressure = payload.pressureHpa();
+			smoothPressureTrend = 0.0f;
+			smoothLocalTemp = payload.localTemp();
+			smoothFogDensity = payload.fogDensity();
+		}
 	}
 
 	public static void tick() {
@@ -38,7 +55,14 @@ public final class WeatherClientState {
 		smoothRain += (p.rain() - smoothRain) * alpha;
 		smoothThunder += (p.thunder() - smoothThunder) * alpha;
 		smoothPressure += (p.pressureHpa() - smoothPressure) * alpha;
-		smoothPressureTrend += (p.pressureTrend() - smoothPressureTrend) * alpha;
+		// Low-pass filter and clamp pressureTrend deltas across uninterpolated cell spawns/despawns
+		float clampedTargetTrend = Math.max(
+			smoothPressureTrend - 0.12f,
+			Math.min(smoothPressureTrend + 0.12f, p.pressureTrend())
+		);
+		smoothPressureTrend += (clampedTargetTrend - smoothPressureTrend) * 0.06f;
+		smoothLocalTemp += (p.localTemp() - smoothLocalTemp) * 0.10f;
+		smoothFogDensity += (p.fogDensity() - smoothFogDensity) * 0.10f;
 		skyFlash = Math.max(0.0f, skyFlash - 0.14f);
 	}
 
@@ -74,8 +98,29 @@ public final class WeatherClientState {
 		return Math.max(0.0f, Math.min(1.0f, smoothRain));
 	}
 
+	/**
+	 * Normalized [0.0, 1.0] precipitation intensity across the full sim range [0.04, 1.45],
+	 * so light showers, moderate fronts, cyclones, and super-cyclones map distinctly without clamping at 1.0.
+	 */
+	public static float getNormalizedRain() {
+		if (smoothRain <= 0.04f) {
+			return 0.0f;
+		}
+		return Math.max(0.0f, Math.min(1.0f, (smoothRain - 0.04f) / 1.41f));
+	}
+
 	public static float getLocalThunder() {
 		return Math.max(0.0f, Math.min(1.0f, smoothThunder));
+	}
+
+	/**
+	 * Normalized [0.0, 1.0] thunder intensity across the full sim range [0.15, 1.35].
+	 */
+	public static float getNormalizedThunder() {
+		if (smoothThunder <= 0.15f) {
+			return 0.0f;
+		}
+		return Math.max(0.0f, Math.min(1.0f, (smoothThunder - 0.15f) / 1.20f));
 	}
 
 	public static float getPressureHpa() {
@@ -84,6 +129,43 @@ public final class WeatherClientState {
 
 	public static float getPressureTrend() {
 		return smoothPressureTrend;
+	}
+
+	public static float getLocalTemp() {
+		return smoothLocalTemp;
+	}
+
+	public static float getFogDensity() {
+		return Math.max(0.0f, Math.min(1.0f, smoothFogDensity));
+	}
+
+	/**
+	 * Updates cached 5-tap (+-12 block) arid-biome fraction once per client tick
+	 * so fog, dust particles, and HUD tags crossfade smoothly across coastlines.
+	 */
+	public static void updateAridFactor(net.minecraft.client.multiplayer.ClientLevel level, net.minecraft.core.BlockPos center) {
+		if (level == null || center == null) {
+			return;
+		}
+		final int[] tapOx = { 0, -12, 12, 0, 0 };
+		final int[] tapOz = { 0, 0, 0, -12, 12 };
+		final float[] tapW = { 2.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+		float sum = 0.0f;
+		float wSum = 0.0f;
+		net.minecraft.core.BlockPos.MutableBlockPos cursor = new net.minecraft.core.BlockPos.MutableBlockPos();
+		for (int i = 0; i < 5; i++) {
+			cursor.set(center.getX() + tapOx[i], center.getY(), center.getZ() + tapOz[i]);
+			var b = level.getBiome(cursor);
+			boolean arid = !b.value().hasPrecipitation() && !b.is(net.minecraft.tags.BiomeTags.IS_SAVANNA);
+			sum += (arid ? 1.0f : 0.0f) * tapW[i];
+			wSum += tapW[i];
+		}
+		float target = wSum > 0.0f ? (sum / wSum) : 0.0f;
+		smoothAridFactor += (target - smoothAridFactor) * 0.15f;
+	}
+
+	public static float getAridFactor() {
+		return Math.max(0.0f, Math.min(1.0f, smoothAridFactor));
 	}
 
 	public static List<ModPayloads.StormCellInfo> getCells() {

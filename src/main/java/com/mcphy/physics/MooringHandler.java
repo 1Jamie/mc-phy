@@ -42,7 +42,11 @@ public final class MooringHandler {
 	) {
 	}
 
+	private record PendingPost(float postX, float postY, float postZ) {
+	}
+
 	private static final Map<UUID, PendingAttachment> PENDING = new HashMap<>();
+	private static final Map<UUID, PendingPost> PENDING_POST = new HashMap<>();
 
 	private MooringHandler() {
 	}
@@ -61,7 +65,7 @@ public final class MooringHandler {
 			ItemStack held = player.getItemInHand(hand);
 			if (!(world instanceof ServerLevel serverLevel)) {
 				// Prevent client-side off-hand (e.g. torch placement) from firing when clicking a mooring post with a lead
-				if (held.is(Items.LEAD) || held.isEmpty() || player.isShiftKeyDown()) {
+				if (held.is(Items.LEAD) || held.isEmpty() || held.is(Items.SHEARS) || player.isShiftKeyDown()) {
 					return InteractionResult.SUCCESS;
 				}
 				return InteractionResult.PASS;
@@ -106,9 +110,18 @@ public final class MooringHandler {
 				player.sendOverlayMessage(Component.literal("Moored vessel to dock post"));
 				return InteractionResult.SUCCESS;
 			}
+			if (held.is(Items.LEAD)) {
+				float postX = pos.getX() + 0.5f;
+				float postY = pos.getY() + 0.5f;
+				float postZ = pos.getZ() + 0.5f;
+				PENDING_POST.put(player.getUUID(), new PendingPost(postX, postY, postZ));
+				serverLevel.playSound(null, pos, SoundEvents.LEAD_TIED, SoundSource.BLOCKS, 0.7f, 1.2f);
+				player.sendOverlayMessage(Component.literal("Lead tied to post — click a vessel hull to moor"));
+				return InteractionResult.SUCCESS;
+			}
 
 			// Right-clicking a moored post without a pending Lead unties lines attached to that post
-			if (held.isEmpty() || player.isShiftKeyDown()) {
+			if (held.isEmpty() || held.is(Items.SHEARS) || player.isShiftKeyDown()) {
 				int removed = mgr.removeMooringsNearPost(serverLevel, pos.getX() + 0.5f, pos.getY() + 0.5f, pos.getZ() + 0.5f);
 				if (removed > 0) {
 					serverLevel.playSound(null, pos, SoundEvents.LEAD_UNTIED, SoundSource.BLOCKS, 1.0f, 1.0f);
@@ -136,6 +149,32 @@ public final class MooringHandler {
 		PhysicsWorldManager mgr = PhysicsWorldManager.get(level.getServer());
 		if (mgr == null) {
 			return false;
+		}
+		PendingPost post = PENDING_POST.remove(player.getUUID());
+		if (post != null) {
+			Vector3f hullWorld = new Vector3f(
+				lx - vessel.getComLocal().x,
+				ly - vessel.getComLocal().y,
+				lz - vessel.getComLocal().z
+			).rotate(vessel.getRotation()).add((float) vessel.getX(), (float) vessel.getY(), (float) vessel.getZ());
+			double dist = Math.sqrt(
+				Math.pow(hullWorld.x - post.postX(), 2)
+					+ Math.pow(hullWorld.y - post.postY(), 2)
+					+ Math.pow(hullWorld.z - post.postZ(), 2)
+			);
+			if (dist > MAX_LINE_RANGE) {
+				player.sendOverlayMessage(Component.literal("Vessel too far from mooring post (> 36 blocks)"));
+				return true;
+			}
+			float restLen = (float) Math.max(2.5, dist + 1.2);
+			mgr.addDockMooring(level, vessel, lx, ly, lz, post.postX(), post.postY(), post.postZ(), restLen);
+			if (!player.getAbilities().instabuild) {
+				held.shrink(1);
+			}
+			level.playSound(null, vessel.getX(), vessel.getY(), vessel.getZ(), SoundEvents.LEAD_TIED, SoundSource.PLAYERS, 1.0f, 1.0f);
+			player.sendOverlayMessage(Component.literal("Moored vessel to dock post"));
+			com.mcphy.McPhyMod.awardAdvancement(player, "moor_vessel", "moored_vessel");
+			return true;
 		}
 		PendingAttachment pending = PENDING.get(player.getUUID());
 		if (pending != null && !pending.vesselUuid().equals(vessel.getUUID())) {
@@ -169,6 +208,7 @@ public final class MooringHandler {
 			}
 			level.playSound(null, vessel.getX(), vessel.getY(), vessel.getZ(), SoundEvents.LEAD_TIED, SoundSource.PLAYERS, 1.0f, 1.0f);
 			player.sendOverlayMessage(Component.literal("Tow line connected between vessels"));
+			com.mcphy.McPhyMod.awardAdvancement(player, "moor_vessel", "moored_vessel");
 			return true;
 		}
 
@@ -182,10 +222,11 @@ public final class MooringHandler {
 	}
 
 	public static void clearIfNotHoldingLead(Player player) {
-		if (PENDING.containsKey(player.getUUID())
+		if ((PENDING.containsKey(player.getUUID()) || PENDING_POST.containsKey(player.getUUID()))
 			&& !player.getMainHandItem().is(Items.LEAD)
 			&& !player.getOffhandItem().is(Items.LEAD)) {
 			PENDING.remove(player.getUUID());
+			PENDING_POST.remove(player.getUUID());
 			player.sendOverlayMessage(Component.literal("Mooring cancelled"));
 		}
 	}

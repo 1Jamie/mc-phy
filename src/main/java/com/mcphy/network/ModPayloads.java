@@ -332,6 +332,8 @@ public final class ModPayloads {
 		float thunder,
 		float pressureHpa,
 		float pressureTrend,
+		float localTemp,
+		float fogDensity,
 		List<StormCellInfo> cells
 	) implements CustomPacketPayload {
 		public static final Type<WeatherSyncPayload> TYPE = new Type<>(McPhyMod.id("weather_sync"));
@@ -347,6 +349,8 @@ public final class ModPayloads {
 			buf.writeFloat(p.thunder);
 			buf.writeFloat(p.pressureHpa);
 			buf.writeFloat(p.pressureTrend);
+			buf.writeFloat(p.localTemp);
+			buf.writeFloat(p.fogDensity);
 			buf.writeVarInt(p.cells.size());
 			for (StormCellInfo c : p.cells) {
 				buf.writeVarInt(c.id());
@@ -369,6 +373,8 @@ public final class ModPayloads {
 			float thunder = buf.readFloat();
 			float pressureHpa = buf.readFloat();
 			float pressureTrend = buf.readFloat();
+			float localTemp = buf.readFloat();
+			float fogDensity = buf.readFloat();
 			int count = buf.readVarInt();
 			List<StormCellInfo> cells = new ArrayList<>(Math.min(count, 32));
 			for (int i = 0; i < count; i++) {
@@ -384,7 +390,10 @@ public final class ModPayloads {
 					buf.readFloat()
 				));
 			}
-			return new WeatherSyncPayload(windX, windY, windZ, rain, thunder, pressureHpa, pressureTrend, cells);
+			return new WeatherSyncPayload(
+				windX, windY, windZ, rain, thunder, pressureHpa, pressureTrend,
+				localTemp, fogDensity, cells
+			);
 		}
 
 		@Override
@@ -667,6 +676,40 @@ public final class ModPayloads {
 		}
 	}
 
+	public record MapCenterSyncPayload(int mapId, int centerX, int centerZ) implements CustomPacketPayload {
+		public static final Type<MapCenterSyncPayload> TYPE = new Type<>(McPhyMod.id("map_center_sync"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, MapCenterSyncPayload> CODEC =
+			StreamCodec.of(
+				(buf, p) -> {
+					buf.writeVarInt(p.mapId);
+					buf.writeInt(p.centerX);
+					buf.writeInt(p.centerZ);
+				},
+				buf -> new MapCenterSyncPayload(buf.readVarInt(), buf.readInt(), buf.readInt())
+			);
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
+	public record MapCenterRequestPayload(int mapId) implements CustomPacketPayload {
+		public static final Type<MapCenterRequestPayload> TYPE = new Type<>(McPhyMod.id("map_center_req"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, MapCenterRequestPayload> CODEC =
+			StreamCodec.of(
+				(buf, p) -> buf.writeVarInt(p.mapId),
+				buf -> new MapCenterRequestPayload(buf.readVarInt())
+			);
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
 	public static void initialize() {
 		PayloadTypeRegistry.clientboundPlay().register(VesselSyncPayload.TYPE, VesselSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(RegionalWavePayload.TYPE, RegionalWavePayload.CODEC);
@@ -675,9 +718,29 @@ public final class ModPayloads {
 		PayloadTypeRegistry.clientboundPlay().register(DebrisSyncPayload.TYPE, DebrisSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(VesselSignSyncPayload.TYPE, VesselSignSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(VesselSignOpenPayload.TYPE, VesselSignOpenPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(MapCenterSyncPayload.TYPE, MapCenterSyncPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(VesselControlPayload.TYPE, VesselControlPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(VesselRayPayload.TYPE, VesselRayPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(VesselSignUpdatePayload.TYPE, VesselSignUpdatePayload.CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(MapCenterRequestPayload.TYPE, MapCenterRequestPayload.CODEC);
+
+		ServerPlayNetworking.registerGlobalReceiver(MapCenterRequestPayload.TYPE, (payload, context) -> {
+			context.server().execute(() -> {
+				var mapId = new net.minecraft.world.level.saveddata.maps.MapId(payload.mapId());
+				var data = context.player().level().getMapData(mapId);
+				if (data == null) {
+					for (var lvl : context.server().getAllLevels()) {
+						data = lvl.getMapData(mapId);
+						if (data != null) {
+							break;
+						}
+					}
+				}
+				if (data != null) {
+					ServerPlayNetworking.send(context.player(), new MapCenterSyncPayload(payload.mapId(), data.centerX, data.centerZ));
+				}
+			});
+		});
 
 		ServerPlayNetworking.registerGlobalReceiver(VesselSignUpdatePayload.TYPE, (payload, context) -> {
 			context.server().execute(() -> {

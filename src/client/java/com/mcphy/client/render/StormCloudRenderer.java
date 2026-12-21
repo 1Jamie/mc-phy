@@ -175,15 +175,26 @@ public final class StormCloudRenderer {
 						float clear = 1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.15f, dist);
 						d *= (1.0f - clear * 0.90f);
 					} else if (c.kind() == 3) {
-						// FairCumulus: drifting scattered fair-weather cumulus cells
-						float dist = (float) Math.hypot(wx - cx, wz - cz);
+						// FairCumulus: drifting scattered fair-weather cumulus cells (elongated into cloud streets if halfLength > 1)
+						float dist;
+						if (c.halfLength() > 1.0f) {
+							float dirX = cellDirX[ci], dirZ = cellDirZ[ci];
+							float perpX = cellPerpX[ci], perpZ = cellPerpZ[ci];
+							float relX = wx - cx, relZ = wz - cz;
+							float along = relX * dirX + relZ * dirZ;
+							float across = relX * perpX + relZ * perpZ;
+							float clampedAlong = Math.max(-c.halfLength(), Math.min(c.halfLength(), along));
+							dist = (float) Math.hypot(along - clampedAlong, across);
+						} else {
+							dist = (float) Math.hypot(wx - cx, wz - cz);
+						}
 						if (dist < c.radius()) {
 							float env = 1.0f - smoothstep(c.radius() * 0.40f, c.radius(), dist);
 							float puffs = Math.max(0.0f, n2 - 0.35f) * 1.45f;
 							d = Math.min(0.85f, d + env * puffs * 0.45f);
 						}
 					} else if (c.kind() == 4) {
-						// ColdFront: elongated linear convergence band + trailing stratiform deck
+						// ColdFront: elongated linear convergence band + wider stratiform deck for gentle fronts
 						float dirX = cellDirX[ci], dirZ = cellDirZ[ci];
 						float perpX = cellPerpX[ci], perpZ = cellPerpZ[ci];
 						float relX = wx - cx, relZ = wz - cz;
@@ -191,7 +202,8 @@ public final class StormCloudRenderer {
 						float acrossFront = relX * dirX + relZ * dirZ;
 						float clampedAlong = Math.max(-c.halfLength(), Math.min(c.halfLength(), alongFront));
 						float segDist = (float) Math.hypot(alongFront - clampedAlong, acrossFront);
-						float band = (1.0f - smoothstep(c.radius() * 0.30f, c.radius() * 1.45f, segDist)) * Math.min(1.1f, c.intensity());
+						float deckMult = c.intensity() < 0.85f ? 1.85f : 1.45f;
+						float band = (1.0f - smoothstep(c.radius() * 0.30f, c.radius() * deckMult, segDist)) * Math.min(1.1f, c.intensity());
 						float frontD = Math.min(0.95f, band * (0.78f + 0.22f * n2));
 						if (frontD > d) d = frontD;
 						st = Math.max(st, Math.min(0.75f, band * 0.80f));
@@ -255,7 +267,7 @@ public final class StormCloudRenderer {
 				int idx = vx * vSize + vz;
 				density[idx] = d;
 				storminess[idx] = st;
-				if (d > 0.08f) {
+				if (d > 0.05f) {
 					anyVisible = true;
 				}
 			}
@@ -286,7 +298,7 @@ public final class StormCloudRenderer {
 				int i10 = (gx + 1) * vSize + gz;
 
 				float d00 = density[i00], d01 = density[i01], d11 = density[i11], d10 = density[i10];
-				if (d00 <= 0.08f && d01 <= 0.08f && d11 <= 0.08f && d10 <= 0.08f) {
+				if (d00 <= 0.05f && d01 <= 0.05f && d11 <= 0.05f && d10 <= 0.05f) {
 					continue;
 				}
 				float z0 = (originCellZ + gz) * CELL_SIZE + driftOffZ;
@@ -324,6 +336,22 @@ public final class StormCloudRenderer {
 					emitCloudVertex(vc, mat, pose, x1, y1_11, z1, u1, v1, d11, st11, sunFactor, flash, f11, false, fullLight, 0, 1, 0);
 					emitCloudVertex(vc, mat, pose, x1, y1_10, z0, u1, v0, d10, st10, sunFactor, flash, f10, false, fullLight, 0, 1, 0);
 				}
+
+				// Lower scud / shelf / eyewall formations derived from active storm cell storminess
+				float sc00 = smoothstep(0.26f, 0.72f, st00) * smoothstep(0.16f, 0.55f, d00);
+				float sc01 = smoothstep(0.26f, 0.72f, st01) * smoothstep(0.16f, 0.55f, d01);
+				float sc11 = smoothstep(0.26f, 0.72f, st11) * smoothstep(0.16f, 0.55f, d11);
+				float sc10 = smoothstep(0.26f, 0.72f, st10) * smoothstep(0.16f, 0.55f, d10);
+				if (sc00 > 0.05f || sc01 > 0.05f || sc11 > 0.05f || sc10 > 0.05f) {
+					float sy00 = BASE_CLOUD_Y - 28.0f - st00 * 18.0f;
+					float sy01 = BASE_CLOUD_Y - 28.0f - st01 * 18.0f;
+					float sy11 = BASE_CLOUD_Y - 28.0f - st11 * 18.0f;
+					float sy10 = BASE_CLOUD_Y - 28.0f - st10 * 18.0f;
+					emitCloudVertex(vc, mat, pose, x0, sy00, z0, u0, v0, sc00 * 0.72f, Math.min(1.0f, st00 * 1.15f), sunFactor, flash * 0.75f, f00, true, fullLight, 0, -1, 0);
+					emitCloudVertex(vc, mat, pose, x1, sy10, z0, u1, v0, sc10 * 0.72f, Math.min(1.0f, st10 * 1.15f), sunFactor, flash * 0.75f, f10, true, fullLight, 0, -1, 0);
+					emitCloudVertex(vc, mat, pose, x1, sy11, z1, u1, v1, sc11 * 0.72f, Math.min(1.0f, st11 * 1.15f), sunFactor, flash * 0.75f, f11, true, fullLight, 0, -1, 0);
+					emitCloudVertex(vc, mat, pose, x0, sy01, z1, u0, v1, sc01 * 0.72f, Math.min(1.0f, st01 * 1.15f), sunFactor, flash * 0.75f, f01, true, fullLight, 0, -1, 0);
+				}
 			}
 		}
 		if (profT0 != 0L) {
@@ -350,7 +378,7 @@ public final class StormCloudRenderer {
 			g = (int) (g * (0.86f - st * 0.16f));
 			b = (int) (b * (0.89f - st * 0.14f));
 		}
-		int alpha = (int) Math.max(0, Math.min(242, smoothstep(0.08f, 0.45f, d) * (165 + d * 80) * edgeFade));
+		int alpha = (int) Math.max(0, Math.min(242, smoothstep(0.05f, 0.45f, d) * (165 + d * 80) * edgeFade));
 		vc.addVertex(mat, x, y, z).setColor(r, g, b, alpha).setUv(u, v).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, nx, ny, nz);
 	}
 

@@ -1,0 +1,27 @@
+{
+  "parent": "mc-phy:assemble_vessel",
+  "display": {
+    "icon": {
+      "id": "minecraft:lead"
+    },
+    "title": {
+      "translate": "advancements.mc-phy.moor_vessel.title"
+    },
+    "description": {
+      "translate": "advancements.mc-phy.moor_vessel.description"
+    },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true
+  },
+  "criteria": {
+    "moored_vessel": {
+      "trigger": "minecraft:impossible"
+    }
+  },
+  "requirements": [
+    [
+      "moored_vessel"
+    ]
+  ]
+}

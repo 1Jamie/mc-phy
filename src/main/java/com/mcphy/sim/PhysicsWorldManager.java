@@ -22,7 +22,11 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BiomeTags;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -32,6 +36,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.Half;
 import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.Vec3;
@@ -75,6 +80,8 @@ public final class PhysicsWorldManager {
 	private final MemorySegment boundaryHeightSeg;
 	private final MemorySegment controlInputSeg;
 	private final MemorySegment terrainBlocksSeg;
+	private final MemorySegment terrainTiersSeg;
+	private final MemorySegment collisionBreaksSeg;
 	private final MemorySegment floodFracSeg;
 	private final MemorySegment floodYSeg;
 	private final MemorySegment isWreckSeg;
@@ -129,10 +136,12 @@ public final class PhysicsWorldManager {
 	}
 	private final Map<UUID, SavedVesselRespawn> vesselRespawns = new HashMap<>();
 	private final Map<UUID, Float> playerPressureEma = new HashMap<>();
+	private final Map<UUID, Long> playerNextLightningTick = new HashMap<>();
 	private final Map<UUID, float[]> playerLookCache = new HashMap<>();
 	private Path weatherSavePath;
 	private Path tetherSavePath;
 	private Path respawnSavePath;
+	private Path basinSavePath;
 	private long lastDayTime = Long.MIN_VALUE;
 	private boolean anyPlayerSleeping = false;
 	private int tickCounter;
@@ -206,6 +215,8 @@ public final class PhysicsWorldManager {
 		this.boundaryHeightSeg.set(ValueLayout.JAVA_FLOAT, 0, 62.8889f);
 		this.controlInputSeg = arena.allocate(PhysicsNative.CONTROL_INPUT_LAYOUT);
 		this.terrainBlocksSeg = arena.allocate(ValueLayout.JAVA_INT, MAX_TERRAIN_BLOCKS * 3L);
+		this.terrainTiersSeg = arena.allocate(ValueLayout.JAVA_BYTE, MAX_TERRAIN_BLOCKS);
+		this.collisionBreaksSeg = arena.allocate(PhysicsNative.COLLISION_BREAK_EVENT_LAYOUT.byteSize() * 64L, 8);
 		this.floodFracSeg = arena.allocate(ValueLayout.JAVA_FLOAT);
 		this.floodYSeg = arena.allocate(ValueLayout.JAVA_FLOAT);
 		this.isWreckSeg = arena.allocate(ValueLayout.JAVA_BYTE);
@@ -252,9 +263,11 @@ public final class PhysicsWorldManager {
 			mgr.weatherSavePath = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("mc-phy-weather.properties");
 			mgr.tetherSavePath = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("mc-phy-tethers.properties");
 			mgr.respawnSavePath = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("mc-phy-respawns.properties");
+			mgr.basinSavePath = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("mc-phy-basins.properties");
 			mgr.loadWeather();
 			mgr.loadTethers();
 			mgr.loadRespawns();
+			mgr.loadBasins();
 			INSTANCES.put(server, mgr);
 			DeckCollisionHandler.onServerStarted(server);
 		});
@@ -264,6 +277,7 @@ public final class PhysicsWorldManager {
 				mgr.saveWeather();
 				mgr.saveTethers();
 				mgr.saveRespawns();
+				mgr.saveBasins();
 				DeckCollisionHandler.onServerStopping(server, mgr.vessels.values());
 				mgr.close();
 			}
@@ -312,6 +326,7 @@ public final class PhysicsWorldManager {
 			}
 		});
 		ServerEntityEvents.ENTITY_LOAD.register((entity, world) -> {
+			DeckCollisionHandler.onEntityLoad(entity, world);
 			if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity item)
 				|| item.getAge() != 0 || item.tickCount != 0) {
 				return;
@@ -347,6 +362,7 @@ public final class PhysicsWorldManager {
 				}
 			}
 		});
+		ServerEntityEvents.ENTITY_UNLOAD.register((entity, world) -> DeckCollisionHandler.onEntityUnload(entity));
 		PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, blockEntity) -> {
 			if (world instanceof ServerLevel sl) {
 				PhysicsWorldManager mgr = get(sl.getServer());
@@ -518,6 +534,12 @@ public final class PhysicsWorldManager {
 		return removed;
 	}
 
+	public void syncTethersToPlayer(ServerPlayer player) {
+		if (!activeTethers.isEmpty()) {
+			ServerPlayNetworking.send(player, new ModPayloads.TetherSyncPayload(new ArrayList<>(activeTethers.values())));
+		}
+	}
+
 	private void broadcastTethers(ServerLevel level) {
 		ModPayloads.TetherSyncPayload payload = new ModPayloads.TetherSyncPayload(new ArrayList<>(activeTethers.values()));
 		for (ServerPlayer player : level.players()) {
@@ -614,6 +636,7 @@ public final class PhysicsWorldManager {
 			avSeg.setAtIndex(ValueLayout.JAVA_FLOAT, 2, vessel.getAngVel().z);
 
 			PhysicsNative.simSetBodyState(simWorld, bodyId, posSeg, rotSeg, lvSeg, avSeg);
+			vessel.setBodyId(bodyId);
 			registerVessel(bodyId, vessel);
 			return bodyId;
 		}
@@ -648,11 +671,29 @@ public final class PhysicsWorldManager {
 	}
 
 	public float modifyRegionalWater(double worldX, double worldZ, float deltaVolume) {
-		return PhysicsNative.simModifyRegionalWater(simWorld, (float) worldX, (float) worldZ, deltaVolume);
+		float delta = PhysicsNative.simModifyRegionalWater(simWorld, (float) worldX, (float) worldZ, deltaVolume);
+		if (Math.abs(delta) > 0.01f) {
+			saveBasins();
+		}
+		return delta;
+	}
+
+	public void invalidateRegionalChunk(int chunkX, int chunkZ) {
+		for (int dx = -1; dx <= 1; dx++) {
+			for (int dz = -1; dz <= 1; dz++) {
+				long key = ((long) (chunkX + dx) << 32) | ((chunkZ + dz) & 0xFFFFFFFFL);
+				terrainCache.remove(key);
+			}
+		}
+		pendingBedResync = true;
 	}
 
 	public float sampleWaveHeight(double worldX, double worldZ, float fallback) {
 		return PhysicsNative.simSampleRegionalWaveHeight(simWorld, (float) worldX, (float) worldZ, fallback);
+	}
+
+	public float sampleWetWaveHeight(double worldX, double worldZ, float fallback) {
+		return PhysicsNative.simSampleRegionalWetHeight(simWorld, (float) worldX, (float) worldZ, fallback);
 	}
 
 	public float getSeaLevel() {
@@ -683,8 +724,13 @@ public final class PhysicsWorldManager {
 		float rain = overworld.getRainLevel(1.0f);
 		float thunder = overworld.getThunderLevel(1.0f);
 		long curDayTime = overworld.getOverworldClockTime();
-		long skippedTicks = (lastDayTime != Long.MIN_VALUE) ? (curDayTime - lastDayTime - 1L) : 0L;
+		long prevDayTime = lastDayTime;
+		long skippedTicks = (prevDayTime != Long.MIN_VALUE) ? (curDayTime - prevDayTime - 1L) : 0L;
 		lastDayTime = curDayTime;
+		float curDayTimeNorm = ((curDayTime % 24000L + 24000L) % 24000L) / 24000.0f;
+		float prevDayTimeNorm = (prevDayTime != Long.MIN_VALUE)
+			? (((prevDayTime % 24000L + 24000L) % 24000L) / 24000.0f)
+			: curDayTimeNorm;
 		if (prof) {
 			simNs = System.nanoTime();
 		}
@@ -696,10 +742,17 @@ public final class PhysicsWorldManager {
 			}
 		}
 		if (skippedTicks > 1L && anyPlayerSleeping) {
-			PhysicsNative.simAdvanceWeather(simWorld, Math.min(skippedTicks * 0.05f, 1200.0f), rain, thunder);
+			PhysicsNative.simAdvanceWeather(
+				simWorld,
+				Math.min(skippedTicks * 0.05f, 1200.0f),
+				rain,
+				thunder,
+				prevDayTimeNorm,
+				curDayTimeNorm
+			);
 		}
 		anyPlayerSleeping = sleepingNow;
-		PhysicsNative.simStepWeather(simWorld, 0.05f, boundaryHeightSeg, rain, thunder);
+		PhysicsNative.simStepWeather(simWorld, 0.05f, boundaryHeightSeg, rain, thunder, curDayTimeNorm);
 		stepDebris(overworld);
 		if (prof) {
 			simNs = System.nanoTime() - simNs;
@@ -732,6 +785,7 @@ public final class PhysicsWorldManager {
 			saveWeather();
 			saveTethers();
 			saveRespawns();
+			DeckCollisionHandler.autosaveAnchors(server, vessels.values());
 		}
 
 		if (vessels.isEmpty()) {
@@ -806,6 +860,8 @@ public final class PhysicsWorldManager {
 			);
 			vessel.broadcastSync(false);
 		}
+
+		pollCollisionBreaks(overworld);
 
 		for (ServerLevel level : server.getAllLevels()) {
 			DeckCollisionHandler.tickPlayers(level, vessels.values());
@@ -887,7 +943,7 @@ public final class PhysicsWorldManager {
 		int half = REGIONAL_SIZE / 2;
 		int coarseHalfSpan = (COARSE_SIZE * COARSE_STEP) / 2;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		chunkScanBudget = terrainCache.size() < 64 ? 96 : 4;
 		int panBoostRemaining = 2;
 		boolean wasPendingResync = pendingBedResync;
 		pendingBedResync = false;
@@ -1041,6 +1097,85 @@ public final class PhysicsWorldManager {
 				}
 			}
 
+			// Constrained overhang scan: probe up to 3 blocks under thin bridge/pier decks
+			// strictly adjacent (up to 3 blocks wide) to sky-exposed water at nbrSurf,
+			// so bridges don't split ponds while dry terrain never probes underground caves.
+			for (int pass = 0; pass < 3; pass++) {
+				boolean anyBridgeWater = false;
+				for (int x = 0; x < REGIONAL_SIZE; x++) {
+					int wx = ox + x;
+					for (int z = 0; z < REGIONAL_SIZE; z++) {
+						int idx = x * REGIONAL_SIZE + z;
+						if (fineTag[idx] != 0) {
+							continue;
+						}
+						float nbrSurf = Float.NaN;
+						if (x > 0 && fineTag[(x - 1) * REGIONAL_SIZE + z] >= 1) {
+							nbrSurf = fineSurf[(x - 1) * REGIONAL_SIZE + z];
+						} else if (x + 1 < REGIONAL_SIZE && fineTag[(x + 1) * REGIONAL_SIZE + z] >= 1) {
+							nbrSurf = fineSurf[(x + 1) * REGIONAL_SIZE + z];
+						} else if (z > 0 && fineTag[x * REGIONAL_SIZE + (z - 1)] >= 1) {
+							nbrSurf = fineSurf[x * REGIONAL_SIZE + (z - 1)];
+						} else if (z + 1 < REGIONAL_SIZE && fineTag[x * REGIONAL_SIZE + (z + 1)] >= 1) {
+							nbrSurf = fineSurf[x * REGIONAL_SIZE + (z + 1)];
+						}
+						if (Float.isNaN(nbrSurf)) {
+							continue;
+						}
+						// Gate to 1..3 blocks of bridge deck thickness / overhead clearance above nbrSurf
+						if (fineBed[idx] > nbrSurf + 4.0f || fineBed[idx] < nbrSurf - 0.5f) {
+							continue;
+						}
+						int wz = oz + z;
+						int chunkX = wx >> 4;
+						int chunkZ = wz >> 4;
+						if (!level.hasChunk(chunkX, chunkZ)) {
+							continue;
+						}
+						int bandTop = Math.min(maxY, (int) Math.floor(nbrSurf) + 1);
+						int bandBot = Math.max(deepMinY, (int) Math.floor(nbrSurf));
+						boolean foundUnderWater = false;
+						boolean underIsSource = false;
+						float underSurf = 0.0f;
+						int waterY = bandBot;
+						for (int y = bandTop; y >= bandBot; y--) {
+							cursor.set(wx, y, wz);
+							BlockState bs = level.getBlockState(cursor);
+							FluidState fs = bs.getFluidState();
+							boolean waterlogged = bs.hasProperty(BlockStateProperties.WATERLOGGED)
+								&& bs.getValue(BlockStateProperties.WATERLOGGED);
+							if (fs.is(FluidTags.WATER) || waterlogged) {
+								foundUnderWater = true;
+								underIsSource = fs.isSource() || waterlogged;
+								underSurf = y + (waterlogged ? (8.0f / 9.0f) : fs.getHeight(level, cursor));
+								waterY = y;
+								break;
+							}
+						}
+						if (foundUnderWater) {
+							float underBed = deepMinY;
+							for (int y = waterY - 1; y >= deepMinY; y--) {
+								cursor.set(wx, y, wz);
+								BlockState bs = level.getBlockState(cursor);
+								boolean waterlogged = bs.hasProperty(BlockStateProperties.WATERLOGGED)
+									&& bs.getValue(BlockStateProperties.WATERLOGGED);
+								if (!bs.getCollisionShape(level, cursor).isEmpty() && !waterlogged) {
+									underBed = y + 1.0f;
+									break;
+								}
+							}
+							fineBed[idx] = underBed;
+							fineSurf[idx] = underSurf;
+							fineTag[idx] = (byte) (underIsSource ? 2 : 1);
+							anyBridgeWater = true;
+						}
+					}
+				}
+				if (!anyBridgeWater) {
+					break;
+				}
+			}
+
 			// Mark cells containing active vessels so even small pools with a craft promote cleanly
 			java.util.Arrays.fill(hasVessel, false);
 			for (PhysicsVesselEntity v : vessels.values()) {
@@ -1054,10 +1189,10 @@ public final class PhysicsWorldManager {
 				}
 			}
 
-			// Pure 1x1 4-connected BFS over all scanned wet columns (tag >= 1, |surfaceY step| <= 0.5m).
-			// Zero per-tick heap allocation; admits components with size >= 32, vessel inside, or touching perimeter.
+			// Pure 1x1 4-connected BFS over source/waterlogged columns (tag >= 2, |surfaceY step| <= 0.5m).
+			// Flowing tails (tag == 1) are never merged into role == 2 so irrigation trenches stay 100% vanilla.
 			for (int start = 0; start < REGIONAL_LEN; start++) {
-				if (visited[start] || fineTag[start] < 1) {
+				if (visited[start] || fineTag[start] < 2) {
 					continue;
 				}
 				visited[start] = true;
@@ -1066,12 +1201,17 @@ public final class PhysicsWorldManager {
 				queue[tail++] = start;
 				int deepSeaCells = 0;
 				int seaLevelCells = 0;
+				int sourceCells = 0;
+				int interiorCells = 0;
 				boolean vesselInside = false;
 				boolean touchesPerimeter = false;
 
 				while (head < tail) {
 					int u = queue[head++];
 					float su = fineSurf[u];
+					if (fineTag[u] == 2 || fineTag[u] == 4) {
+						sourceCells++;
+					}
 					if (Math.abs(su - seaLevel) <= 0.6f) {
 						seaLevelCells++;
 						if (fineBed[u] <= seaLevel - 2.5f) {
@@ -1086,42 +1226,123 @@ public final class PhysicsWorldManager {
 					if (ux == 0 || ux == REGIONAL_SIZE - 1 || uz == 0 || uz == REGIONAL_SIZE - 1) {
 						touchesPerimeter = true;
 					}
+					int wetNbrs = 0;
 					if (ux > 0) {
 						int v = (ux - 1) * REGIONAL_SIZE + uz;
-						if (!visited[v] && fineTag[v] >= 1 && Math.abs(fineSurf[v] - su) <= 0.5f) {
-							visited[v] = true;
-							queue[tail++] = v;
+						if (fineTag[v] >= 2 && Math.abs(fineSurf[v] - su) <= 0.5f) {
+							wetNbrs++;
+							if (!visited[v]) {
+								visited[v] = true;
+								queue[tail++] = v;
+							}
 						}
 					}
 					if (ux + 1 < REGIONAL_SIZE) {
 						int v = (ux + 1) * REGIONAL_SIZE + uz;
-						if (!visited[v] && fineTag[v] >= 1 && Math.abs(fineSurf[v] - su) <= 0.5f) {
-							visited[v] = true;
-							queue[tail++] = v;
+						if (fineTag[v] >= 2 && Math.abs(fineSurf[v] - su) <= 0.5f) {
+							wetNbrs++;
+							if (!visited[v]) {
+								visited[v] = true;
+								queue[tail++] = v;
+							}
 						}
 					}
 					if (uz > 0) {
 						int v = ux * REGIONAL_SIZE + (uz - 1);
-						if (!visited[v] && fineTag[v] >= 1 && Math.abs(fineSurf[v] - su) <= 0.5f) {
-							visited[v] = true;
-							queue[tail++] = v;
+						if (fineTag[v] >= 2 && Math.abs(fineSurf[v] - su) <= 0.5f) {
+							wetNbrs++;
+							if (!visited[v]) {
+								visited[v] = true;
+								queue[tail++] = v;
+							}
 						}
 					}
 					if (uz + 1 < REGIONAL_SIZE) {
 						int v = ux * REGIONAL_SIZE + (uz + 1);
-						if (!visited[v] && fineTag[v] >= 1 && Math.abs(fineSurf[v] - su) <= 0.5f) {
-							visited[v] = true;
-							queue[tail++] = v;
+						if (fineTag[v] >= 2 && Math.abs(fineSurf[v] - su) <= 0.5f) {
+							wetNbrs++;
+							if (!visited[v]) {
+								visited[v] = true;
+								queue[tail++] = v;
+							}
 						}
+					}
+					if (wetNbrs == 4) {
+						interiorCells++;
 					}
 				}
 
-				if (tail >= 32 || touchesPerimeter || vesselInside) {
+				boolean meetsStandard = sourceCells >= 32 && interiorCells >= 9;
+				boolean meetsEdgeOrVessel = (vesselInside && sourceCells >= 9 && interiorCells >= 1)
+					|| (touchesPerimeter && sourceCells >= 8 && interiorCells >= 2);
+				if (meetsStandard || meetsEdgeOrVessel) {
 					boolean isOcean = deepSeaCells >= 16
 						|| (touchesPerimeter && deepSeaCells > 0 && seaLevelCells * 2 >= tail);
 					byte role = (byte) (isOcean ? 3 : 2);
 					for (int i = 0; i < tail; i++) {
 						fineRole[queue[i]] = role;
+					}
+				}
+			}
+
+			// Fill dug-out, sky-exposed channels below sea level (bed <= seaLevel - 0.5)
+			// that are 4-connected to open ocean (role == 3) with real water source blocks
+			// (capped at 48 columns per pass for smooth, lag-free filling) so vanilla physics,
+			// swimming, underwater fog, and Iris/BSL shaders work identically to natural sea.
+			int canalHead = 0;
+			int canalTail = 0;
+			for (int i = 0; i < REGIONAL_LEN; i++) {
+				if (fineRole[i] == 3) {
+					queue[canalTail++] = i;
+				}
+			}
+			int canalFilled = 0;
+			final int maxCanalFilledPerPass = 48;
+			final int seaBlockY = (int) Math.floor(seaLevel);
+			final BlockState waterState = net.minecraft.world.level.block.Blocks.WATER.defaultBlockState();
+			while (canalHead < canalTail && canalFilled < maxCanalFilledPerPass) {
+				int u = queue[canalHead++];
+				int ux = u / REGIONAL_SIZE;
+				int uz = u % REGIONAL_SIZE;
+				int[] nbrs = {
+					ux > 0 ? (ux - 1) * REGIONAL_SIZE + uz : -1,
+					ux + 1 < REGIONAL_SIZE ? (ux + 1) * REGIONAL_SIZE + uz : -1,
+					uz > 0 ? ux * REGIONAL_SIZE + (uz - 1) : -1,
+					uz + 1 < REGIONAL_SIZE ? ux * REGIONAL_SIZE + (uz + 1) : -1
+				};
+				for (int v : nbrs) {
+					if (v >= 0 && fineRole[v] == 0 && fineTag[v] <= 1 && fineBed[v] <= seaLevel - 0.5f) {
+						int vx = ox + (v / REGIONAL_SIZE);
+						int vz = oz + (v % REGIONAL_SIZE);
+						int vcx = vx >> 4;
+						int vcz = vz >> 4;
+						if (!level.hasChunk(vcx, vcz)) {
+							continue;
+						}
+						int yStart = Math.max(deepMinY, (int) Math.floor(fineBed[v]));
+						boolean placedAny = false;
+						for (int wy = yStart; wy <= seaBlockY; wy++) {
+							cursor.set(vx, wy, vz);
+							BlockState cur = level.getBlockState(cursor);
+							if (cur.isAir()
+								|| (cur.is(net.minecraft.world.level.block.Blocks.WATER) && !cur.getFluidState().isSource())
+								|| (cur.canBeReplaced(net.minecraft.world.level.material.Fluids.WATER) && !cur.is(net.minecraft.world.level.block.Blocks.WATER))) {
+								level.setBlock(cursor, waterState, 2);
+								placedAny = true;
+							}
+						}
+						if (placedAny) {
+							terrainCache.remove(((long) vcx << 32) | (vcz & 0xFFFFFFFFL));
+							pendingBedResync = true;
+						}
+						fineTag[v] = 2;
+						fineSurf[v] = seaLevel;
+						fineRole[v] = 3;
+						queue[canalTail++] = v;
+						canalFilled++;
+						if (canalFilled >= maxCanalFilledPerPass) {
+							break;
+						}
 					}
 				}
 			}
@@ -1163,11 +1384,49 @@ public final class PhysicsWorldManager {
 				}
 			}
 
+			// Expand basin spout/channel apron (role = 1) up to 4 blocks from role == 2
+			// onto dry cells at or below the water surface (+0.02m), rejecting intact full-block banks
+			// and never overwriting vanilla water (fineTag >= 1).
+			final int basinSpoutRadius = 4;
+			int spoutHead = 0;
+			int spoutTail = 0;
+			for (int i = 0; i < REGIONAL_LEN; i++) {
+				if (fineRole[i] == 2) {
+					queue[spoutTail] = i;
+					shoreDist[i] = 0;
+					spoutTail++;
+				}
+			}
+			while (spoutHead < spoutTail) {
+				int u = queue[spoutHead++];
+				int d = shoreDist[u];
+				if (d >= basinSpoutRadius) {
+					continue;
+				}
+				int ux = u / REGIONAL_SIZE;
+				int uz = u % REGIONAL_SIZE;
+				float base = fineSurf[u];
+				int[] nbrs = {
+					ux > 0 ? (ux - 1) * REGIONAL_SIZE + uz : -1,
+					ux + 1 < REGIONAL_SIZE ? (ux + 1) * REGIONAL_SIZE + uz : -1,
+					uz > 0 ? ux * REGIONAL_SIZE + (uz - 1) : -1,
+					uz + 1 < REGIONAL_SIZE ? ux * REGIONAL_SIZE + (uz + 1) : -1
+				};
+				for (int v : nbrs) {
+					if (v >= 0 && fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 0.02f) {
+						fineRole[v] = 1;
+						fineSurf[v] = base;
+						shoreDist[v] = d + 1;
+						queue[spoutTail++] = v;
+					}
+				}
+			}
+
 			for (int i = 0; i < REGIONAL_LEN; i++) {
 				regionalBedSeg.setAtIndex(ValueLayout.JAVA_FLOAT, i, fineBed[i]);
 				regionalBaseSurfaceSeg.setAtIndex(ValueLayout.JAVA_FLOAT, i, fineSurf[i]);
 				regionalCellRoleSeg.setAtIndex(ValueLayout.JAVA_BYTE, i, fineRole[i]);
-				regionalWaterPresentSeg.setAtIndex(ValueLayout.JAVA_BYTE, i, (byte) (fineTag[i] == 3 ? 2 : (fineTag[i] >= 2 ? 1 : 0)));
+				regionalWaterPresentSeg.setAtIndex(ValueLayout.JAVA_BYTE, i, fineTag[i]);
 			}
 
 			int halfStep = COARSE_STEP / 2;
@@ -1447,6 +1706,7 @@ public final class PhysicsWorldManager {
 				float surf = 0.0f;
 				boolean hasWater = false;
 				boolean isSource = false;
+				boolean isWaterlogged = false;
 				int surfYBlock = maxY;
 				for (int y = maxY; y >= minY; y--) {
 					cursor.set(wx, y, wz);
@@ -1457,6 +1717,7 @@ public final class PhysicsWorldManager {
 					if (!hasWater && (fs.is(FluidTags.WATER) || waterlogged)) {
 						hasWater = true;
 						isSource = fs.isSource() || waterlogged;
+						isWaterlogged = waterlogged;
 						surf = y + (waterlogged ? (8.0f / 9.0f) : fs.getHeight(level, cursor));
 						surfYBlock = y;
 					}
@@ -1510,7 +1771,7 @@ public final class PhysicsWorldManager {
 				}
 				byte tag = 0;
 				if (hasWater) {
-					tag = (byte) (isSource ? 2 : 1);
+					tag = (byte) (isWaterlogged ? 4 : (isSource ? 2 : 1));
 				}
 				int localIdx = (lx << 4) | lz;
 				cached.bedY[localIdx] = bed;
@@ -1665,6 +1926,12 @@ public final class PhysicsWorldManager {
 		}
 
 		float seaLevel = boundaryHeightSeg.get(ValueLayout.JAVA_FLOAT, 0);
+		long curClock = overworld.getOverworldClockTime();
+		float dayTimeNorm = ((curClock % 24000L + 24000L) % 24000L) / 24000.0f;
+		// Dawn/late-night window: peaks around sunrise (0.0 / 1.0)
+		float dawnCos = (float) Math.cos(dayTimeNorm * Math.PI * 2.0);
+		float dawnFactor = Math.max(0.0f, dawnCos);
+
 		for (ServerPlayer player : overworld.players()) {
 			PhysicsNative.simSampleWeather(
 				simWorld,
@@ -1681,15 +1948,129 @@ public final class PhysicsWorldManager {
 			float thunder = weatherSampleSeg.get(ValueLayout.JAVA_FLOAT, 16);
 			float pressure = weatherSampleSeg.get(ValueLayout.JAVA_FLOAT, 20);
 
+			float altAboveSea = Math.max(0.0f, (float) player.getY() - seaLevel);
+			float localTemp = 0.7f - altAboveSea * 0.0045f;
+			float fogDensity = 0.0f;
+
+			int px = Mth.floor(player.getX());
+			int pz = Mth.floor(player.getZ());
+			int pcx = px >> 4;
+			int pcz = pz >> 4;
+			if (overworld.hasChunk(pcx, pcz)) {
+				// 5-tap +-12 block biome blend so ocean <-> desert/cold coastlines transition smoothly
+				final int[] tapOx = { 0, -12, 12, 0, 0 };
+				final int[] tapOz = { 0, 0, 0, -12, 12 };
+				final float[] tapW = { 2.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+				float sumTemp = 0.0f;
+				float sumArid = 0.0f;
+				float sumW = 0.0f;
+				BlockPos.MutableBlockPos bPos = new BlockPos.MutableBlockPos();
+				int py = player.blockPosition().getY();
+				for (int t = 0; t < 5; t++) {
+					int tx = px + tapOx[t];
+					int tz = pz + tapOz[t];
+					if (!overworld.hasChunk(tx >> 4, tz >> 4)) {
+						continue;
+					}
+					bPos.set(tx, py, tz);
+					var bHolder = overworld.getBiome(bPos);
+					var bVal = bHolder.value();
+					float bTemp = bVal.getBaseTemperature();
+					boolean sav = bHolder.is(BiomeTags.IS_SAVANNA);
+					boolean arid = (!bVal.hasPrecipitation() || bTemp >= 1.5f) && !sav;
+					float w = tapW[t];
+					sumTemp += bTemp * w;
+					sumArid += (arid ? 1.0f : 0.0f) * w;
+					sumW += w;
+				}
+				float baseTemp = sumW > 0.0f ? (sumTemp / sumW) : overworld.getBiome(player.blockPosition()).value().getBaseTemperature();
+				float aridFactor = sumW > 0.0f ? (sumArid / sumW) : 0.0f;
+				localTemp = baseTemp - altAboveSea * 0.0045f;
+
+				// Orographic windward lift / leeward rain shadow (strictly chunk-guarded)
+				float windHoriz = (float) Math.hypot(wx, wz);
+				if (windHoriz > 1.5f) {
+					int upX = Mth.floor(player.getX() - (wx / windHoriz) * 24.0f);
+					int upZ = Mth.floor(player.getZ() - (wz / windHoriz) * 24.0f);
+					if (overworld.hasChunk(upX >> 4, upZ >> 4)) {
+						int curSurf = overworld.getHeight(Heightmap.Types.MOTION_BLOCKING, px, pz);
+						int upSurf = overworld.getHeight(Heightmap.Types.MOTION_BLOCKING, upX, upZ);
+						float slope = (curSurf - upSurf) / 24.0f;
+						if (slope > 0.10f) {
+							rain = Math.min(1.5f, rain * (1.0f + Math.min(0.45f, slope * 0.40f)));
+						} else if (slope < -0.10f) {
+							rain *= Math.max(0.55f, 1.0f + slope * 0.35f);
+						}
+					}
+				}
+
+				// Smoothly suppress light showers across arid coastlines while preserving major cyclone storm rain
+				if (aridFactor > 0.01f) {
+					float aridMult = rain >= 0.45f ? 0.55f : 0.15f;
+					rain *= (1.0f - aridFactor) + aridFactor * aridMult;
+				}
+				if (aridFactor < 0.75f && dawnFactor > 0.15f && windHoriz < 5.0f && altAboveSea < 35.0f) {
+					float calm = 1.0f - Math.min(1.0f, windHoriz / 5.0f);
+					fogDensity = Math.min(0.85f, dawnFactor * calm * (0.45f + rain * 0.40f) * (1.0f - aridFactor));
+				}
+			}
+
 			float prevEma = playerPressureEma.getOrDefault(player.getUUID(), pressure);
 			float trend = pressure - prevEma;
 			float nextEma = prevEma + (pressure - prevEma) * 0.05f;
 			playerPressureEma.put(player.getUUID(), nextEma);
 
+			if (thunder > 0.72f) {
+				maybeTriggerStormLightning(overworld, player);
+			}
+
 			ServerPlayNetworking.send(
 				player,
-				new ModPayloads.WeatherSyncPayload(wx, wy, wz, rain, thunder, pressure, trend, cells)
+				new ModPayloads.WeatherSyncPayload(wx, wy, wz, rain, thunder, pressure, trend, localTemp, fogDensity, cells)
 			);
+		}
+	}
+
+	private void maybeTriggerStormLightning(ServerLevel overworld, ServerPlayer player) {
+		long gameTime = overworld.getGameTime();
+		long nextAllowed = playerNextLightningTick.getOrDefault(player.getUUID(), 0L);
+		if (gameTime < nextAllowed) {
+			return;
+		}
+		var rng = overworld.getRandom();
+		double angle = rng.nextDouble() * Math.PI * 2.0;
+		double dist = 14.0 + rng.nextDouble() * 34.0;
+		int tx = Mth.floor(player.getX() + Math.cos(angle) * dist);
+		int tz = Mth.floor(player.getZ() + Math.sin(angle) * dist);
+		if (!overworld.hasChunk(tx >> 4, tz >> 4)) {
+			return;
+		}
+		int ty = overworld.getHeight(Heightmap.Types.MOTION_BLOCKING, tx, tz);
+		BlockPos strikePos = new BlockPos(tx, ty, tz);
+
+		boolean nearVesselOrFlammable = !overworld.getEntitiesOfClass(
+			PhysicsVesselEntity.class,
+			new net.minecraft.world.phys.AABB(strikePos).inflate(3.5)
+		).isEmpty();
+		if (!nearVesselOrFlammable) {
+			for (BlockPos probe : BlockPos.betweenClosed(tx - 3, ty - 2, tz - 3, tx + 3, ty + 2, tz + 3)) {
+				if (!overworld.hasChunk(probe.getX() >> 4, probe.getZ() >> 4)) {
+					continue;
+				}
+				BlockState st = overworld.getBlockState(probe);
+				if (st.is(BlockTags.LOGS) || st.is(BlockTags.PLANKS) || st.is(BlockTags.LEAVES) || st.is(BlockTags.WOOL)) {
+					nearVesselOrFlammable = true;
+					break;
+				}
+			}
+		}
+
+		LightningBolt bolt = EntityTypes.LIGHTNING_BOLT.create(overworld, EntitySpawnReason.EVENT);
+		if (bolt != null) {
+			bolt.setPos(tx + 0.5, ty, tz + 0.5);
+			bolt.setVisualOnly(nearVesselOrFlammable);
+			overworld.addFreshEntity(bolt);
+			playerNextLightningTick.put(player.getUUID(), gameTime + 260L + rng.nextInt(100));
 		}
 	}
 
@@ -1711,13 +2092,61 @@ public final class PhysicsWorldManager {
 		return id;
 	}
 
+	private static void clearVanillaWeather(ServerLevel overworld) {
+		var wd = overworld.getWeatherData();
+		wd.setClearWeatherTime(6000);
+		wd.setRainTime(0);
+		wd.setThunderTime(0);
+		wd.setRaining(false);
+		wd.setThundering(false);
+		overworld.setRainLevel(0.0f);
+		overworld.setThunderLevel(0.0f);
+	}
+
 	public void clearWeatherCells(ServerLevel overworld) {
 		PhysicsNative.simClearWeatherCells(simWorld);
+		clearVanillaWeather(overworld);
 		broadcastWeather(overworld);
 	}
 
 	public void setBaseWind(ServerLevel overworld, float angleRad, float breeze) {
 		PhysicsNative.simSetBaseWind(simWorld, angleRad, breeze);
+		broadcastWeather(overworld);
+	}
+
+	public boolean removeWeatherCell(ServerLevel overworld, int id) {
+		boolean removed = PhysicsNative.simRemoveWeatherCell(simWorld, id);
+		if (removed) {
+			broadcastWeather(overworld);
+		}
+		return removed;
+	}
+
+	public boolean editWeatherCell(
+		ServerLevel overworld,
+		int id,
+		float centerX,
+		float centerZ,
+		float velX,
+		float velZ,
+		float radius,
+		float halfLength,
+		float intensity
+	) {
+		boolean updated = PhysicsNative.simEditWeatherCell(
+			simWorld, id, centerX, centerZ, velX, velZ, radius, halfLength, intensity
+		);
+		if (updated) {
+			broadcastWeather(overworld);
+		}
+		return updated;
+	}
+
+	public void resetWeather(ServerLevel overworld) {
+		playerPressureEma.clear();
+		playerNextLightningTick.clear();
+		PhysicsNative.simResetWeather(simWorld);
+		clearVanillaWeather(overworld);
 		broadcastWeather(overworld);
 	}
 
@@ -1744,6 +2173,8 @@ public final class PhysicsWorldManager {
 			byte kind = weatherCellsSeg.get(ValueLayout.JAVA_BYTE, base + 4);
 			float cx = weatherCellsSeg.get(ValueLayout.JAVA_FLOAT, base + 8);
 			float cz = weatherCellsSeg.get(ValueLayout.JAVA_FLOAT, base + 12);
+			float vx = weatherCellsSeg.get(ValueLayout.JAVA_FLOAT, base + 16);
+			float vz = weatherCellsSeg.get(ValueLayout.JAVA_FLOAT, base + 20);
 			float r = weatherCellsSeg.get(ValueLayout.JAVA_FLOAT, base + 24);
 			float hl = weatherCellsSeg.get(ValueLayout.JAVA_FLOAT, base + 28);
 			float inten = weatherCellsSeg.get(ValueLayout.JAVA_FLOAT, base + 32);
@@ -1759,10 +2190,77 @@ public final class PhysicsWorldManager {
 			};
 			double dist = Math.hypot(cx - x, cz - z);
 			sb.append(String.format(java.util.Locale.ROOT,
-				"\n  #%d %s @ (%.0f, %.0f) dist=%.0fm r=%.0f%s int=%.2f",
-				id, kindName, cx, cz, dist, r, hl > 1.0f ? String.format(java.util.Locale.ROOT, " hl=%.0f", hl) : "", inten));
+				"\n  #%d %s @ (%.0f, %.0f) vel=(%.1f, %.1f) dist=%.0fm r=%.0f%s int=%.2f",
+				id, kindName, cx, cz, vx, vz, dist, r, hl > 1.0f ? String.format(java.util.Locale.ROOT, " hl=%.0f", hl) : "", inten));
 		}
 		return sb.toString();
+	}
+
+	private void saveBasins() {
+		if (basinSavePath == null) {
+			return;
+		}
+		try {
+			int maxBasins = 1024;
+			MemorySegment xzSeg = arena.allocate(ValueLayout.JAVA_INT, maxBasins * 2L);
+			MemorySegment dSeg = arena.allocate(ValueLayout.JAVA_FLOAT, maxBasins);
+			int count = PhysicsNative.simReadBasinDeltas(simWorld, xzSeg, dSeg, maxBasins);
+			Properties props = new Properties();
+			for (int i = 0; i < count; i++) {
+				float d = dSeg.getAtIndex(ValueLayout.JAVA_FLOAT, i);
+				if (Math.abs(d) < 1e-3f) {
+					continue;
+				}
+				int ax = xzSeg.getAtIndex(ValueLayout.JAVA_INT, i * 2L);
+				int az = xzSeg.getAtIndex(ValueLayout.JAVA_INT, i * 2L + 1);
+				props.setProperty("basin." + ax + "_" + az, Float.toString(d));
+			}
+			Files.createDirectories(basinSavePath.getParent());
+			try (OutputStream out = Files.newOutputStream(basinSavePath)) {
+				props.store(out, "MC-Phy persistent basin volume deltas (world anchor X_Z)");
+			}
+		} catch (Exception ignored) {
+		}
+	}
+
+	private void loadBasins() {
+		if (basinSavePath == null || !Files.exists(basinSavePath)) {
+			return;
+		}
+		try (InputStream in = Files.newInputStream(basinSavePath)) {
+			Properties props = new Properties();
+			props.load(in);
+			int maxBasins = props.size();
+			if (maxBasins <= 0) {
+				return;
+			}
+			MemorySegment xzSeg = arena.allocate(ValueLayout.JAVA_INT, maxBasins * 2L);
+			MemorySegment dSeg = arena.allocate(ValueLayout.JAVA_FLOAT, maxBasins);
+			int loaded = 0;
+			for (String key : props.stringPropertyNames()) {
+				if (!key.startsWith("basin.")) {
+					continue;
+				}
+				String[] coords = key.substring("basin.".length()).split("_");
+				if (coords.length != 2) {
+					continue;
+				}
+				int ax = Integer.parseInt(coords[0]);
+				int az = Integer.parseInt(coords[1]);
+				float d = Float.parseFloat(props.getProperty(key, "0"));
+				if (Math.abs(d) < 1e-3f) {
+					continue;
+				}
+				xzSeg.setAtIndex(ValueLayout.JAVA_INT, loaded * 2L, ax);
+				xzSeg.setAtIndex(ValueLayout.JAVA_INT, loaded * 2L + 1, az);
+				dSeg.setAtIndex(ValueLayout.JAVA_FLOAT, loaded, d);
+				loaded++;
+			}
+			if (loaded > 0) {
+				PhysicsNative.simLoadBasinDeltas(simWorld, xzSeg, dSeg, loaded);
+			}
+		} catch (Exception ignored) {
+		}
 	}
 
 	private void saveWeather() {
@@ -1953,11 +2451,18 @@ public final class PhysicsWorldManager {
 		}
 	}
 
-	public void setVesselRespawn(UUID playerUuid, PhysicsVesselEntity vessel, short bx, short by, short bz) {
+	public boolean setVesselRespawn(UUID playerUuid, PhysicsVesselEntity vessel, short bx, short by, short bz) {
+		SavedVesselRespawn prev = vesselRespawns.get(playerUuid);
+		boolean changed = prev == null
+			|| !prev.vesselUuid.equals(vessel.getUUID())
+			|| prev.bx != bx || prev.by != by || prev.bz != bz;
 		vesselRespawns.put(playerUuid, new SavedVesselRespawn(
 			vessel.getUUID(), bx, by, bz, vessel.getX(), vessel.getY(), vessel.getZ()
 		));
-		saveRespawns();
+		if (changed) {
+			saveRespawns();
+		}
+		return changed;
 	}
 
 	private void handlePlayerRespawn(ServerPlayer player) {
@@ -2089,7 +2594,7 @@ public final class PhysicsWorldManager {
 		double sumY = 0.0;
 		int samples = 0;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		chunkScanBudget = terrainCache.size() < 64 ? 96 : 4;
 		int panBoostRemaining = 2;
 		boolean wasPendingResync = pendingBedResync;
 		pendingBedResync = false;
@@ -2131,7 +2636,7 @@ public final class PhysicsWorldManager {
 	private void syncTerrainColliders() {
 		int count = 0;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-		chunkScanBudget = terrainCache.isEmpty() ? 6 : 2;
+		chunkScanBudget = terrainCache.size() < 64 ? 96 : 4;
 		int panBoostRemaining = 2;
 		boolean wasPendingResync = pendingBedResync;
 		pendingBedResync = false;
@@ -2166,6 +2671,7 @@ public final class PhysicsWorldManager {
 							terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, idx, x);
 							terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, idx + 1, y);
 							terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, idx + 2, z);
+							terrainTiersSeg.setAtIndex(ValueLayout.JAVA_BYTE, count, PhysicsHelmBlock.classifyMaterialTier(state));
 							count++;
 						}
 					}
@@ -2173,7 +2679,30 @@ public final class PhysicsWorldManager {
 			}
 		}
 
-		PhysicsNative.simUpdateTerrain(simWorld, terrainBlocksSeg, count);
+		PhysicsNative.simUpdateTerrainWithTiers(simWorld, terrainBlocksSeg, terrainTiersSeg, count);
+	}
+
+	private void pollCollisionBreaks(ServerLevel level) {
+		int n = PhysicsNative.simReadCollisionBreaks(simWorld, collisionBreaksSeg, 64);
+		if (n <= 0) {
+			return;
+		}
+		long stride = PhysicsNative.COLLISION_BREAK_EVENT_LAYOUT.byteSize();
+		Map<Long, List<int[]>> byBody = new HashMap<>();
+		for (int i = 0; i < n; i++) {
+			long base = i * stride;
+			long bodyId = collisionBreaksSeg.get(ValueLayout.JAVA_LONG, base);
+			int lx = collisionBreaksSeg.get(ValueLayout.JAVA_SHORT, base + 8);
+			int ly = collisionBreaksSeg.get(ValueLayout.JAVA_SHORT, base + 10);
+			int lz = collisionBreaksSeg.get(ValueLayout.JAVA_SHORT, base + 12);
+			byBody.computeIfAbsent(bodyId, k -> new ArrayList<>()).add(new int[] { lx, ly, lz });
+		}
+		for (var entry : byBody.entrySet()) {
+			PhysicsVesselEntity vessel = vessels.get(entry.getKey());
+			if (vessel != null && !vessel.isRemoved() && vessel.level() instanceof ServerLevel vLevel) {
+				vessel.applyCollisionBreaks(vLevel, entry.getValue());
+			}
+		}
 	}
 
 	private void stepDebris(ServerLevel level) {

@@ -47,6 +47,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 	private final Vector3f scratchWorldUpLocal = new Vector3f();
 	private final Quaternionf scratchAlignGravity = new Quaternionf();
 	private final Vector3f scratchAppWindLocal = new Vector3f();
+	private final int[] scratchAimedPos = new int[3];
 
 	private static final Quaternionf SCRATCH_MASK_INV_ROT = new Quaternionf();
 	private static final Vector3f SCRATCH_MASK_UP_LOCAL = new Vector3f();
@@ -68,6 +69,11 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 	}
 
 	@Override
+	protected boolean affectedByCulling(PhysicsVesselEntity entity) {
+		return false;
+	}
+
+	@Override
 	public VesselRenderState createRenderState() {
 		return new VesselRenderState();
 	}
@@ -75,6 +81,28 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 	@Override
 	public void extractRenderState(PhysicsVesselEntity entity, VesselRenderState state, float partialTick) {
 		super.extractRenderState(entity, state, partialTick);
+		state.outlineColor = EntityRenderState.NO_OUTLINE;
+		state.hasAimedVoxel = false;
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.hitResult instanceof net.minecraft.world.phys.EntityHitResult ehr
+			&& ehr.getEntity() == entity
+			&& mc.player != null
+			&& !mc.gui.hud.isHidden()
+			&& !mc.player.isSpectator()) {
+			double reach = mc.player.blockInteractionRange();
+			if (entity.raycastClientVoxel(
+				mc.player.getEyePosition(partialTick),
+				mc.player.getViewVector(partialTick),
+				reach,
+				partialTick,
+				scratchAimedPos
+			) >= 0.0f) {
+				state.hasAimedVoxel = true;
+				state.aimedLx = scratchAimedPos[0];
+				state.aimedLy = scratchAimedPos[1];
+				state.aimedLz = scratchAimedPos[2];
+			}
+		}
 		entity.getInterpolatedRotation(partialTick, state.rotation);
 		state.comLocal.set(entity.getComLocal());
 		state.entityRef = entity;
@@ -104,7 +132,11 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		Level level = entity.level();
 		int blockLight = level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, state.basePos);
 		int skyLight = level.getBrightness(net.minecraft.world.level.LightLayer.SKY, state.basePos);
+		state.baseBlockLight = blockLight;
+		state.baseSkyLight = skyLight;
 		state.lightCoords = (skyLight << 20) | (blockLight << 4);
+		state.localBlockLights = entity.getLocalBlockLights();
+		state.localSkyLights = entity.getLocalSkyLights();
 		state.dryColumns = entity.getDryPockets().dryColumns();
 		state.floodFraction = entity.getFloodFraction();
 		state.interiorWaterY = entity.getInteriorWaterY();
@@ -150,11 +182,33 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		}
 
 		LongOpenHashSet solidSet = state.solidSet;
+		it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localBlockLights = state.localBlockLights != null
+			? state.localBlockLights
+			: new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+		it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localSkyLights = state.localSkyLights != null
+			? state.localSkyLights
+			: new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+		boolean hasLocalLights = !localBlockLights.isEmpty();
+		boolean hasLocalSky = !localSkyLights.isEmpty();
+		it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<BlockState> voxelStateMap =
+			new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(state.voxels.size() * 2);
+		for (ModPayloads.VoxelEntry ve : state.voxels) {
+			BlockState vbs = Block.stateById(ve.blockStateId());
+			if (!vbs.isAir()) {
+				voxelStateMap.put(HullPocketHelper.packPos(ve.lx(), ve.ly(), ve.lz()), vbs);
+			}
+		}
+		net.minecraft.world.level.lighting.LevelLightEngine vesselLightEngine =
+			new VesselLightEngine(level, state.baseBlockLight, state.baseSkyLight, localBlockLights, localSkyLights);
 
+		BlockState aimedBlockState = null;
 		for (ModPayloads.VoxelEntry v : state.voxels) {
 			BlockState blockState = Block.stateById(v.blockStateId());
 			if (blockState.isAir()) {
 				continue;
+			}
+			if (state.hasAimedVoxel && v.lx() == state.aimedLx && v.ly() == state.aimedLy && v.lz() == state.aimedLz) {
+				aimedBlockState = blockState;
 			}
 			Block blk = blockState.getBlock();
 			if (blk instanceof AbstractBannerBlock bannerBlk) {
@@ -198,28 +252,128 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 				poseStack.rotateAround(plumbRot, 0.5f, 1.0f, 0.5f);
 			}
 
-			MovingBlockRenderState mbs = new MovingBlockRenderState();
+			MovingBlockRenderState mbs = new VesselBlockRenderState(
+				state.baseBlockLight, state.baseSkyLight, localBlockLights, localSkyLights, voxelStateMap
+			);
 			mbs.randomSeedPos = state.basePos;
-			mbs.blockPos = state.basePos;
+			mbs.blockPos = new BlockPos(v.lx(), v.ly(), v.lz());
 			mbs.blockState = blockState;
 			mbs.biome = level.getBiome(state.basePos);
-			mbs.lightEngine = level.getLightEngine();
+			if (level instanceof net.minecraft.client.multiplayer.ClientLevel cl) {
+				mbs.cardinalLighting = cl.cardinalLighting();
+			}
+			mbs.lightEngine = vesselLightEngine;
 
-			collector.submitMovingBlock(poseStack, mbs, state.lightCoords);
+			long vKey = HullPocketHelper.packPos(v.lx(), v.ly(), v.lz());
+			int localBlk = hasLocalLights ? localBlockLights.getOrDefault(vKey, 0) : 0;
+			int localSky = hasLocalSky ? localSkyLights.getOrDefault(vKey, 15) : 15;
+			int effBlockLight = Math.max(state.baseBlockLight, localBlk);
+			int effSkyLight = Math.min(state.baseSkyLight, localSky);
+			int voxelLightCoords = (effSkyLight << 20) | (effBlockLight << 4);
+
+			if (blk instanceof net.minecraft.world.level.block.ChestBlock
+				|| blk instanceof net.minecraft.world.level.block.EnderChestBlock) {
+				var crs = new net.minecraft.client.renderer.blockentity.state.ChestRenderState();
+				crs.blockPos = mbs.blockPos;
+				crs.lightCoords = voxelLightCoords;
+				crs.open = 0.0f;
+				if (blk instanceof net.minecraft.world.level.block.EnderChestBlock) {
+					crs.blockEntityType = net.minecraft.world.level.block.entity.BlockEntityTypes.ENDER_CHEST;
+					crs.type = net.minecraft.world.level.block.state.properties.ChestType.SINGLE;
+					crs.facing = blockState.hasProperty(net.minecraft.world.level.block.EnderChestBlock.FACING)
+						? blockState.getValue(net.minecraft.world.level.block.EnderChestBlock.FACING)
+						: net.minecraft.core.Direction.NORTH;
+					crs.material = net.minecraft.client.renderer.blockentity.state.ChestRenderState.ChestMaterialType.ENDER_CHEST;
+				} else {
+					crs.blockEntityType = ((net.minecraft.world.level.block.ChestBlock) blk).blockEntityType();
+					crs.type = blockState.hasProperty(net.minecraft.world.level.block.ChestBlock.TYPE)
+						? blockState.getValue(net.minecraft.world.level.block.ChestBlock.TYPE)
+						: net.minecraft.world.level.block.state.properties.ChestType.SINGLE;
+					crs.facing = blockState.hasProperty(net.minecraft.world.level.block.ChestBlock.FACING)
+						? blockState.getValue(net.minecraft.world.level.block.ChestBlock.FACING)
+						: net.minecraft.core.Direction.NORTH;
+					if (blk instanceof net.minecraft.world.level.block.TrappedChestBlock) {
+						crs.material = net.minecraft.client.renderer.blockentity.state.ChestRenderState.ChestMaterialType.TRAPPED;
+					} else if (net.minecraft.client.renderer.blockentity.ChestRenderer.xmasTextures()) {
+						crs.material = net.minecraft.client.renderer.blockentity.state.ChestRenderState.ChestMaterialType.CHRISTMAS;
+					} else {
+						crs.material = net.minecraft.client.renderer.blockentity.state.ChestRenderState.ChestMaterialType.REGULAR;
+					}
+				}
+				Minecraft.getInstance().getBlockEntityRenderDispatcher().submit(crs, poseStack, collector, cameraRenderState);
+			} else if (blk instanceof net.minecraft.world.level.block.ShulkerBoxBlock shulker) {
+				var srs = new net.minecraft.client.renderer.blockentity.state.ShulkerBoxRenderState();
+				srs.blockPos = mbs.blockPos;
+				srs.blockEntityType = net.minecraft.world.level.block.entity.BlockEntityTypes.SHULKER_BOX;
+				srs.lightCoords = voxelLightCoords;
+				srs.direction = blockState.hasProperty(net.minecraft.world.level.block.ShulkerBoxBlock.FACING)
+					? blockState.getValue(net.minecraft.world.level.block.ShulkerBoxBlock.FACING)
+					: net.minecraft.core.Direction.UP;
+				srs.color = shulker.getColor();
+				srs.progress = 0.0f;
+				Minecraft.getInstance().getBlockEntityRenderDispatcher().submit(srs, poseStack, collector, cameraRenderState);
+			} else if (blk == net.minecraft.world.level.block.Blocks.WATER) {
+				int waterRgb = level.getBiome(state.basePos).value().getWaterColor();
+				int wr = (waterRgb >> 16) & 0xFF;
+				int wg = (waterRgb >> 8) & 0xFF;
+				int wb = waterRgb & 0xFF;
+				var sprite = Minecraft.getInstance().getAtlasManager()
+					.getAtlasOrThrow(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS)
+					.getSprite(net.minecraft.resources.Identifier.withDefaultNamespace("block/water_still"));
+				float u0 = sprite.getU0(), u1 = sprite.getU1();
+				float v0 = sprite.getV0(), v1 = sprite.getV1();
+				collector.submitCustomGeometry(
+					poseStack,
+					net.minecraft.client.renderer.rendertype.RenderTypes.entityTranslucent(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS),
+					(pose, vc) -> {
+						var mat = pose.pose();
+						float yTop = 0.3889f;
+						vc.addVertex(mat, -0.5f, yTop, -0.5f).setColor(wr, wg, wb, 200).setUv(u0, v0).setOverlay(net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY).setLight(voxelLightCoords).setNormal(pose, 0, 1, 0);
+						vc.addVertex(mat, -0.5f, yTop, 0.5f).setColor(wr, wg, wb, 200).setUv(u0, v1).setOverlay(net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY).setLight(voxelLightCoords).setNormal(pose, 0, 1, 0);
+						vc.addVertex(mat, 0.5f, yTop, 0.5f).setColor(wr, wg, wb, 200).setUv(u1, v1).setOverlay(net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY).setLight(voxelLightCoords).setNormal(pose, 0, 1, 0);
+						vc.addVertex(mat, 0.5f, yTop, -0.5f).setColor(wr, wg, wb, 200).setUv(u1, v0).setOverlay(net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY).setLight(voxelLightCoords).setNormal(pose, 0, 1, 0);
+					}
+				);
+			} else {
+				collector.submitMovingBlock(poseStack, mbs, PerfProfiler.isDebugOutlineEnabled() ? 0xFFFF2828 : EntityRenderState.NO_OUTLINE);
+			}
 			if (blk instanceof net.minecraft.world.level.block.SignBlock && state.entityRef != null) {
 				String[] lines = state.entityRef.getSignText(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()));
 				if (lines != null) {
-					renderSignText(poseStack, collector, blockState, lines, state.lightCoords);
+					renderSignText(poseStack, collector, blockState, lines, voxelLightCoords);
 				}
 			}
 			if (state.breakStage >= 0 && state.breakStage < ModelBakery.DESTROY_TYPES.size()
 				&& HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()) == state.breakPosKey) {
+				net.minecraft.world.phys.shapes.VoxelShape breakShape = blockState.getShape(level, state.basePos);
+				if (breakShape.isEmpty()) {
+					breakShape = net.minecraft.world.phys.shapes.Shapes.block();
+				}
+				final net.minecraft.world.phys.shapes.VoxelShape finalBreakShape = breakShape;
 				collector.submitCustomGeometry(
 					poseStack,
 					ModelBakery.DESTROY_TYPES.get(state.breakStage),
-					(pose, vc) -> emitBreakCube(pose, vc, state.lightCoords)
+					(pose, vc) -> emitBreakShape(pose, vc, voxelLightCoords, finalBreakShape)
 				);
 			}
+			poseStack.popPose();
+		}
+
+		if (state.hasAimedVoxel) {
+			net.minecraft.world.phys.shapes.VoxelShape aimedShape = aimedBlockState != null
+				? aimedBlockState.getShape(level, state.basePos)
+				: net.minecraft.world.phys.shapes.Shapes.block();
+			if (aimedShape.isEmpty()) {
+				aimedShape = net.minecraft.world.phys.shapes.Shapes.block();
+			}
+			final net.minecraft.world.phys.shapes.VoxelShape finalAimedShape = aimedShape;
+			poseStack.pushPose();
+			poseStack.translate(state.aimedLx, state.aimedLy, state.aimedLz);
+			collector.order(1).submitCustomGeometry(
+				poseStack,
+				RenderTypes.lines(),
+				(pose, vc) -> emitAimedWireframe(pose, vc, finalAimedShape)
+			);
 			poseStack.popPose();
 		}
 
@@ -741,41 +895,67 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		poseStack.popPose();
 	}
 
-	private static void emitBreakCube(PoseStack.Pose pose, VertexConsumer vc, int light) {
+	private static void emitBreakShape(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		int light,
+		net.minecraft.world.phys.shapes.VoxelShape shape
+	) {
+		for (net.minecraft.world.phys.AABB box : shape.toAabbs()) {
+			emitBreakBox(pose, vc, light, box);
+		}
+	}
+
+	private static void emitBreakBox(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		int light,
+		net.minecraft.world.phys.AABB box
+	) {
 		Matrix4f mat = pose.pose();
-		float e0 = -0.002f;
-		float e1 = 1.002f;
+		float x0 = (float) box.minX - 0.002f;
+		float y0 = (float) box.minY - 0.002f;
+		float z0 = (float) box.minZ - 0.002f;
+		float x1 = (float) box.maxX + 0.002f;
+		float y1 = (float) box.maxY + 0.002f;
+		float z1 = (float) box.maxZ + 0.002f;
+		float uX0 = (float) box.minX;
+		float uX1 = (float) box.maxX;
+		float uZ0 = (float) box.minZ;
+		float uZ1 = (float) box.maxZ;
+		float vY0 = 1.0f - (float) box.maxY;
+		float vY1 = 1.0f - (float) box.minY;
 		int ov = OverlayTexture.NO_OVERLAY;
 		// Top (+Y)
-		vc.addVertex(mat, e0, e1, e0).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, e0, e1, e1).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, e1, e1, e1).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
-		vc.addVertex(mat, e1, e1, e0).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x0, y1, z0).setColor(255, 255, 255, 255).setUv(uX0, uZ0).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x0, y1, z1).setColor(255, 255, 255, 255).setUv(uX0, uZ1).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x1, y1, z1).setColor(255, 255, 255, 255).setUv(uX1, uZ1).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
+		vc.addVertex(mat, x1, y1, z0).setColor(255, 255, 255, 255).setUv(uX1, uZ0).setOverlay(ov).setLight(light).setNormal(pose, 0, 1, 0);
 		// Bottom (-Y)
-		vc.addVertex(mat, e0, e0, e1).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
-		vc.addVertex(mat, e0, e0, e0).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
-		vc.addVertex(mat, e1, e0, e0).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
-		vc.addVertex(mat, e1, e0, e1).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, x0, y0, z1).setColor(255, 255, 255, 255).setUv(uX0, uZ1).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, x0, y0, z0).setColor(255, 255, 255, 255).setUv(uX0, uZ0).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, x1, y0, z0).setColor(255, 255, 255, 255).setUv(uX1, uZ0).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
+		vc.addVertex(mat, x1, y0, z1).setColor(255, 255, 255, 255).setUv(uX1, uZ1).setOverlay(ov).setLight(light).setNormal(pose, 0, -1, 0);
 		// North (-Z)
-		vc.addVertex(mat, e1, e1, e0).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
-		vc.addVertex(mat, e1, e0, e0).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
-		vc.addVertex(mat, e0, e0, e0).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
-		vc.addVertex(mat, e0, e1, e0).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, x1, y1, z0).setColor(255, 255, 255, 255).setUv(uX0, vY0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, x1, y0, z0).setColor(255, 255, 255, 255).setUv(uX0, vY1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, x0, y0, z0).setColor(255, 255, 255, 255).setUv(uX1, vY1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
+		vc.addVertex(mat, x0, y1, z0).setColor(255, 255, 255, 255).setUv(uX1, vY0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, -1);
 		// South (+Z)
-		vc.addVertex(mat, e0, e1, e1).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
-		vc.addVertex(mat, e0, e0, e1).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
-		vc.addVertex(mat, e1, e0, e1).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
-		vc.addVertex(mat, e1, e1, e1).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, x0, y1, z1).setColor(255, 255, 255, 255).setUv(uX0, vY0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, x0, y0, z1).setColor(255, 255, 255, 255).setUv(uX0, vY1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, x1, y0, z1).setColor(255, 255, 255, 255).setUv(uX1, vY1).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
+		vc.addVertex(mat, x1, y1, z1).setColor(255, 255, 255, 255).setUv(uX1, vY0).setOverlay(ov).setLight(light).setNormal(pose, 0, 0, 1);
 		// West (-X)
-		vc.addVertex(mat, e0, e1, e0).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
-		vc.addVertex(mat, e0, e0, e0).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
-		vc.addVertex(mat, e0, e0, e1).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
-		vc.addVertex(mat, e0, e1, e1).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, x0, y1, z0).setColor(255, 255, 255, 255).setUv(uZ0, vY0).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, x0, y0, z0).setColor(255, 255, 255, 255).setUv(uZ0, vY1).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, x0, y0, z1).setColor(255, 255, 255, 255).setUv(uZ1, vY1).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
+		vc.addVertex(mat, x0, y1, z1).setColor(255, 255, 255, 255).setUv(uZ1, vY0).setOverlay(ov).setLight(light).setNormal(pose, -1, 0, 0);
 		// East (+X)
-		vc.addVertex(mat, e1, e1, e1).setColor(255, 255, 255, 255).setUv(0, 0).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
-		vc.addVertex(mat, e1, e0, e1).setColor(255, 255, 255, 255).setUv(0, 1).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
-		vc.addVertex(mat, e1, e0, e0).setColor(255, 255, 255, 255).setUv(1, 1).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
-		vc.addVertex(mat, e1, e1, e0).setColor(255, 255, 255, 255).setUv(1, 0).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, x1, y1, z1).setColor(255, 255, 255, 255).setUv(uZ0, vY0).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, x1, y0, z1).setColor(255, 255, 255, 255).setUv(uZ0, vY1).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, x1, y0, z0).setColor(255, 255, 255, 255).setUv(uZ1, vY1).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
+		vc.addVertex(mat, x1, y1, z0).setColor(255, 255, 255, 255).setUv(uZ1, vY0).setOverlay(ov).setLight(light).setNormal(pose, 1, 0, 0);
 	}
 
 	public static class VesselRenderState extends EntityRenderState {
@@ -795,6 +975,10 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		public double entityY;
 		public double entityZ;
 		public BlockPos basePos = BlockPos.ZERO;
+		public int baseBlockLight;
+		public int baseSkyLight;
+		public it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localBlockLights;
+		public it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localSkyLights;
 		public List<HullPocketHelper.DryColumn> dryColumns = List.of();
 		public float floodFraction;
 		public float interiorWaterY;
@@ -803,5 +987,211 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		public final Vector3f linVel = new Vector3f();
 		public final Vector3f angVel = new Vector3f();
 		public float gameTime;
+		public boolean hasAimedVoxel;
+		public int aimedLx;
+		public int aimedLy;
+		public int aimedLz;
+	}
+
+	private static void emitAimedWireframe(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		net.minecraft.world.phys.shapes.VoxelShape shape
+	) {
+		var bounds = shape.bounds();
+		float cx = (float) ((bounds.minX + bounds.maxX) * 0.5);
+		float cy = (float) ((bounds.minY + bounds.maxY) * 0.5);
+		float cz = (float) ((bounds.minZ + bounds.maxZ) * 0.5);
+		shape.forAllEdges((x0, y0, z0, x1, y1, z1) -> {
+			float dx = (float) (x1 - x0);
+			float dy = (float) (y1 - y0);
+			float dz = (float) (z1 - z0);
+			float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+			float nx = len > 1e-5f ? dx / len : 0.0f;
+			float ny = len > 1e-5f ? dy / len : 1.0f;
+			float nz = len > 1e-5f ? dz / len : 0.0f;
+			emitWireEdge(
+				pose, vc,
+				(float) x0 + Math.signum((float) x0 - cx) * 0.002f,
+				(float) y0 + Math.signum((float) y0 - cy) * 0.002f,
+				(float) z0 + Math.signum((float) z0 - cz) * 0.002f,
+				(float) x1 + Math.signum((float) x1 - cx) * 0.002f,
+				(float) y1 + Math.signum((float) y1 - cy) * 0.002f,
+				(float) z1 + Math.signum((float) z1 - cz) * 0.002f,
+				nx, ny, nz
+			);
+		});
+	}
+
+	private static void emitWireEdge(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		float nx, float ny, float nz
+	) {
+		vc.addVertex(pose, x0, y0, z0).setColor(0, 0, 0, 102).setNormal(pose, nx, ny, nz).setLineWidth(2.0f);
+		vc.addVertex(pose, x1, y1, z1).setColor(0, 0, 0, 102).setNormal(pose, nx, ny, nz).setLineWidth(2.0f);
+	}
+
+	private static final class VesselBlockRenderState extends MovingBlockRenderState {
+		private final int baseBlockLight;
+		private final int baseSkyLight;
+		private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localBlockLights;
+		private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localSkyLights;
+		private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<BlockState> voxelStateMap;
+
+		VesselBlockRenderState(
+			int baseBlockLight,
+			int baseSkyLight,
+			it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localBlockLights,
+			it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localSkyLights,
+			it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<BlockState> voxelStateMap
+		) {
+			this.baseBlockLight = baseBlockLight;
+			this.baseSkyLight = baseSkyLight;
+			this.localBlockLights = localBlockLights;
+			this.localSkyLights = localSkyLights;
+			this.voxelStateMap = voxelStateMap;
+		}
+
+		@Override
+		public BlockState getBlockState(BlockPos pos) {
+			return voxelStateMap.getOrDefault(
+				HullPocketHelper.packPos(pos.getX(), pos.getY(), pos.getZ()),
+				net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
+			);
+		}
+
+		@Override
+		public int getMinY() {
+			return -64;
+		}
+
+		@Override
+		public int getHeight() {
+			return 320;
+		}
+
+		@Override
+		public int getBrightness(net.minecraft.world.level.LightLayer layer, BlockPos pos) {
+			long key = HullPocketHelper.packPos(pos.getX(), pos.getY(), pos.getZ());
+			if (layer == net.minecraft.world.level.LightLayer.BLOCK) {
+				int local = localBlockLights.getOrDefault(key, 0);
+				return Math.max(baseBlockLight, local);
+			}
+			int localSky = localSkyLights.isEmpty() ? 15 : localSkyLights.getOrDefault(key, 15);
+			return Math.min(baseSkyLight, localSky);
+		}
+
+		@Override
+		public int getRawBrightness(BlockPos pos, int amount) {
+			int sky = Math.max(0, getBrightness(net.minecraft.world.level.LightLayer.SKY, pos) - amount);
+			int blk = getBrightness(net.minecraft.world.level.LightLayer.BLOCK, pos);
+			return Math.max(sky, blk);
+		}
+	}
+
+	private static final class VesselLightEngine extends net.minecraft.world.level.lighting.LevelLightEngine {
+		private final int baseSkyLight;
+		private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localSkyLights;
+		private final net.minecraft.world.level.lighting.LayerLightEventListener blockListener;
+		private final net.minecraft.world.level.lighting.LayerLightEventListener skyListener;
+
+		VesselLightEngine(
+			Level level,
+			int baseBlockLight,
+			int baseSkyLight,
+			it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localBlockLights,
+			it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localSkyLights
+		) {
+			super(new net.minecraft.world.level.chunk.LightChunkGetter() {
+				@Override
+				public net.minecraft.world.level.chunk.LightChunk getChunkForLighting(int x, int z) {
+					return null;
+				}
+
+				@Override
+				public net.minecraft.world.level.BlockGetter getLevel() {
+					return level;
+				}
+			}, false, false);
+			this.baseSkyLight = baseSkyLight;
+			this.localSkyLights = localSkyLights;
+			this.blockListener = new VesselLayerListener(true, baseBlockLight, baseSkyLight, localBlockLights, localSkyLights);
+			this.skyListener = new VesselLayerListener(false, baseBlockLight, baseSkyLight, localBlockLights, localSkyLights);
+		}
+
+		@Override
+		public net.minecraft.world.level.lighting.LayerLightEventListener getLayerListener(net.minecraft.world.level.LightLayer layer) {
+			return layer == net.minecraft.world.level.LightLayer.BLOCK ? blockListener : skyListener;
+		}
+
+		@Override
+		public int getRawBrightness(BlockPos pos, int amount) {
+			int sky = Math.max(0, skyListener.getLightValue(pos) - amount);
+			int blk = blockListener.getLightValue(pos);
+			return Math.max(sky, blk);
+		}
+	}
+
+	private static final class VesselLayerListener implements net.minecraft.world.level.lighting.LayerLightEventListener {
+		private final boolean isBlock;
+		private final int baseBlockLight;
+		private final int baseSkyLight;
+		private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localBlockLights;
+		private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localSkyLights;
+
+		VesselLayerListener(
+			boolean isBlock,
+			int baseBlockLight,
+			int baseSkyLight,
+			it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localBlockLights,
+			it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap localSkyLights
+		) {
+			this.isBlock = isBlock;
+			this.baseBlockLight = baseBlockLight;
+			this.baseSkyLight = baseSkyLight;
+			this.localBlockLights = localBlockLights;
+			this.localSkyLights = localSkyLights;
+		}
+
+		@Override
+		public int getLightValue(BlockPos pos) {
+			long key = HullPocketHelper.packPos(pos.getX(), pos.getY(), pos.getZ());
+			if (!isBlock) {
+				int localSky = localSkyLights.isEmpty() ? 15 : localSkyLights.getOrDefault(key, 15);
+				return Math.min(baseSkyLight, localSky);
+			}
+			int local = localBlockLights.getOrDefault(key, 0);
+			return Math.max(baseBlockLight, local);
+		}
+
+		@Override
+		public net.minecraft.world.level.chunk.DataLayer getDataLayerData(net.minecraft.core.SectionPos pos) {
+			return null;
+		}
+
+		@Override
+		public void checkBlock(BlockPos pos) {}
+
+		@Override
+		public boolean hasLightWork() {
+			return false;
+		}
+
+		@Override
+		public int runLightUpdates() {
+			return 0;
+		}
+
+		@Override
+		public void updateSectionStatus(net.minecraft.core.SectionPos pos, boolean isEmpty) {}
+
+		@Override
+		public void setLightEnabled(net.minecraft.world.level.ChunkPos pos, boolean enabled) {}
+
+		@Override
+		public void propagateLightSources(net.minecraft.world.level.ChunkPos pos) {}
 	}
 }

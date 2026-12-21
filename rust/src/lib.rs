@@ -105,11 +105,26 @@ pub struct ControlInput {
     pub vertical_lift: f32, // For airship / ballast trim testing
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CollisionBreakEvent {
+    pub body_id: u64,
+    pub local_x: i16,
+    pub local_y: i16,
+    pub local_z: i16,
+    pub _pad: u16,
+}
+
 pub struct AssemblyBody {
     pub id: u64,
     pub rb_handle: RigidBodyHandle,
+    pub collider_handle: ColliderHandle,
     pub com_local: Vec3,
+    pub mass: f32,
     pub voxels: Vec<VoxelInput>,
+    pub solid_voxels: Vec<(i16, i16, i16, u8, bool, bool)>,
+    pub voxel_stress: HashMap<(i16, i16, i16), f32>,
+    pub damage_cooldown: f32,
     pub hull: HullGrid,
     pub fluid: LocalFluid,
     pub control: ControlInput,
@@ -142,8 +157,10 @@ pub struct SimWorld {
     pub multibody_joint_set: MultibodyJointSet,
     pub ccd_solver: CCDSolver,
     pub terrain_collider: Option<ColliderHandle>,
+    pub terrain_tiers: Vec<u8>,
     pub regional_water: RegionalWaterManager,
     pub bodies: HashMap<u64, AssemblyBody>,
+    pub pending_breaks: Vec<CollisionBreakEvent>,
     pub weather: WeatherSystem,
     pub debris: DebrisPool,
     pub last_anchors: Vec<(i32, i32)>,
@@ -171,8 +188,10 @@ impl SimWorld {
             multibody_joint_set: MultibodyJointSet::new(),
             ccd_solver: CCDSolver::new(),
             terrain_collider: None,
+            terrain_tiers: Vec::new(),
             regional_water: RegionalWaterManager::new(),
             bodies: HashMap::new(),
+            pending_breaks: Vec::new(),
             weather: WeatherSystem::new(seed),
             debris: DebrisPool::new(seed),
             last_anchors: Vec::new(),
@@ -244,7 +263,7 @@ pub unsafe extern "C" fn sim_assemble_body(
         .build();
     let rb_handle = world.rigid_body_set.insert(rb);
 
-    world
+    let collider_handle = world
         .collider_set
         .insert_with_parent(validated.collider, rb_handle, &mut world.rigid_body_set);
 
@@ -256,8 +275,13 @@ pub unsafe extern "C" fn sim_assemble_body(
         AssemblyBody {
             id: body_id,
             rb_handle,
+            collider_handle,
             com_local: validated.com_local,
+            mass: validated.total_mass.max(0.1),
             voxels: voxel_slice.to_vec(),
+            solid_voxels: validated.solid_voxels,
+            voxel_stress: HashMap::new(),
+            damage_cooldown: 0.05,
             hull,
             fluid,
             control: ControlInput {
@@ -336,7 +360,7 @@ pub unsafe extern "C" fn sim_update_voxels(
             true,
         );
     }
-    world
+    let new_ch = world
         .collider_set
         .insert_with_parent(validated.collider, rb_handle, &mut world.rigid_body_set);
 
@@ -354,8 +378,11 @@ pub unsafe extern "C" fn sim_update_voxels(
     if let Some(body) = world.bodies.get_mut(&body_id) {
         let prev_floods = std::mem::take(&mut body.fluid.compartment_floods);
         let prev_total: f32 = prev_floods.iter().sum();
+        body.collider_handle = new_ch;
         body.com_local = validated.com_local;
+        body.mass = validated.total_mass.max(0.1);
         body.voxels = voxel_slice.to_vec();
+        body.solid_voxels = validated.solid_voxels;
         body.hull = HullGrid::classify(validated.min_bounds, validated.max_bounds, voxel_slice);
         body.fluid = LocalFluid::new(origin_now, validated.min_bounds, validated.max_bounds);
         if !body.hull.compartments.is_empty() && prev_total > 0.0 {
@@ -521,6 +548,18 @@ pub unsafe extern "C" fn sim_update_terrain(
     blocks: *const [i32; 3],
     count: u32,
 ) {
+    sim_update_terrain_with_tiers(world, blocks, std::ptr::null(), count);
+}
+
+/// # Safety
+/// `world`, `blocks`, and (if non-null) `tiers` must be valid pointers for `count` elements.
+#[no_mangle]
+pub unsafe extern "C" fn sim_update_terrain_with_tiers(
+    world: *mut SimWorld,
+    blocks: *const [i32; 3],
+    tiers: *const u8,
+    count: u32,
+) {
     if world.is_null() {
         return;
     }
@@ -534,12 +573,22 @@ pub unsafe extern "C" fn sim_update_terrain(
             true,
         );
     }
+    world.terrain_tiers.clear();
 
     if blocks.is_null() || count == 0 {
         return;
     }
 
     let block_slice = slice::from_raw_parts(blocks, count as usize);
+    if !tiers.is_null() {
+        world
+            .terrain_tiers
+            .extend_from_slice(slice::from_raw_parts(tiers, count as usize));
+    } else {
+        world
+            .terrain_tiers
+            .resize(block_slice.len(), validator::TIER_MASONRY);
+    }
     let mut shapes = Vec::with_capacity(block_slice.len());
     for b in block_slice {
         shapes.push((
@@ -557,19 +606,46 @@ pub unsafe extern "C" fn sim_update_terrain(
 }
 
 /// # Safety
+/// `world` and `out_events` must be valid pointers. Drains up to `max_count` collision break events.
+#[no_mangle]
+pub unsafe extern "C" fn sim_read_collision_breaks(
+    world: *mut SimWorld,
+    out_events: *mut CollisionBreakEvent,
+    max_count: u32,
+) -> u32 {
+    if world.is_null() || out_events.is_null() || max_count == 0 {
+        return 0;
+    }
+    let world = &mut *world;
+    let n = world.pending_breaks.len().min(max_count as usize);
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(world.pending_breaks.as_ptr(), out_events, n);
+        world.pending_breaks.drain(..n);
+    }
+    n as u32
+}
+
+/// # Safety
 /// `world` must be a valid pointer; `boundary_heights` may be null (defaults to 63.0).
 #[no_mangle]
 pub unsafe extern "C" fn sim_step(world: *mut SimWorld, dt: f32, boundary_heights: *const f32) {
     sim_step_weather(world, dt, boundary_heights, 0.0, 0.0);
 }
 
-fn step_weather_only(world: &mut SimWorld, dt: f32, rain_level: f32, thunder_level: f32) {
+fn step_weather_only(
+    world: &mut SimWorld,
+    dt: f32,
+    rain_level: f32,
+    thunder_level: f32,
+    day_time_norm: f32,
+) {
     let regional_ref = &world.regional_water;
     world.weather.step(
         dt,
         &world.last_anchors,
         rain_level,
         thunder_level,
+        day_time_norm,
         |x, z, core_r| {
             let r = core_r.max(16.0);
             let d = r * 0.7071;
@@ -598,15 +674,38 @@ pub unsafe extern "C" fn sim_advance_weather(
     rain_level: f32,
     thunder_level: f32,
 ) {
+    sim_advance_weather_with_time(world, total_dt, rain_level, thunder_level, 0.25, 0.25);
+}
+
+/// # Safety
+/// `world` must be a valid pointer; advances only the weather system while interpolating
+/// `day_time_norm` across the skipped interval (handling midnight wrap-around).
+#[no_mangle]
+pub unsafe extern "C" fn sim_advance_weather_with_time(
+    world: *mut SimWorld,
+    total_dt: f32,
+    rain_level: f32,
+    thunder_level: f32,
+    start_day_time_norm: f32,
+    end_day_time_norm: f32,
+) {
     if world.is_null() {
         return;
     }
     let world = &mut *world;
-    let mut rem = total_dt.clamp(0.0, 1200.0);
+    let total = total_dt.clamp(0.0, 1200.0);
+    let start_t = start_day_time_norm.rem_euclid(1.0);
+    let end_t = end_day_time_norm.rem_euclid(1.0);
+    let delta_t = (end_t - start_t).rem_euclid(1.0);
+    let mut elapsed = 0.0f32;
+    let mut rem = total;
     while rem > 0.0 {
         let step_dt = rem.min(2.0);
         world.sim_time += step_dt;
-        step_weather_only(world, step_dt, rain_level, thunder_level);
+        elapsed += step_dt;
+        let frac = if total > 1e-4 { (elapsed / total).clamp(0.0, 1.0) } else { 1.0 };
+        let cur_day_t = (start_t + delta_t * frac).rem_euclid(1.0);
+        step_weather_only(world, step_dt, rain_level, thunder_level, cur_day_t);
         rem -= step_dt;
     }
 }
@@ -620,6 +719,20 @@ pub unsafe extern "C" fn sim_step_weather(
     boundary_heights: *const f32,
     rain_level: f32,
     thunder_level: f32,
+) {
+    sim_step_weather_with_time(world, dt, boundary_heights, rain_level, thunder_level, 0.25);
+}
+
+/// # Safety
+/// `world` must be a valid pointer; `boundary_heights` may be null (defaults to 63.0).
+#[no_mangle]
+pub unsafe extern "C" fn sim_step_weather_with_time(
+    world: *mut SimWorld,
+    dt: f32,
+    boundary_heights: *const f32,
+    rain_level: f32,
+    thunder_level: f32,
+    day_time_norm: f32,
 ) {
     if world.is_null() {
         return;
@@ -636,7 +749,7 @@ pub unsafe extern "C" fn sim_step_weather(
         *boundary_heights
     };
 
-    step_weather_only(world, dt, rain_level, thunder_level);
+    step_weather_only(world, dt, rain_level, thunder_level, day_time_norm);
 
     for _ in 0..substeps {
         world.sim_time += sub_dt;
@@ -762,15 +875,34 @@ pub unsafe extern "C" fn sim_step_weather(
                 }
                 if dist > t.rest_len && dist > 1e-4 {
                     let dir = delta / dist;
-                    let stretch = ((dist - t.rest_len) / t.rest_len.max(2.0)).clamp(0.0, 2.0);
-                    let m_eff = if handle_b.is_some() {
+                    let is_tow = handle_b.is_some();
+                    // Vessel-to-vessel tow lines use meter-based stiffness with strong separation
+                    // damping so multi-link daisy chains (e.g. tug + 2 barges) stay taut without
+                    // rubber-band lag while still propagating mass and drag back to the tug.
+                    // Static dock moorings stay softer so moored boats bob naturally on waves.
+                    let m_eff = if is_tow {
                         (mass_a * mass_b) / (mass_a + mass_b)
                     } else {
                         mass_a
                     };
                     let v_along = (v_a - v_b).dot(dir);
-                    let damp = if v_along < 0.0 { -v_along * m_eff * 5.5 } else { -v_along * m_eff * 1.2 };
-                    let mag = (stretch * m_eff * 14.0 + damp).max(0.0);
+                    let mag = if is_tow {
+                        let excess = (dist - t.rest_len).min(4.0);
+                        let damp = if v_along < 0.0 {
+                            -v_along * m_eff * 12.0
+                        } else {
+                            -v_along * m_eff * 3.0
+                        };
+                        (excess * m_eff * 45.0 + damp).max(0.0)
+                    } else {
+                        let stretch = ((dist - t.rest_len) / t.rest_len.max(2.0)).clamp(0.0, 2.0);
+                        let damp = if v_along < 0.0 {
+                            -v_along * m_eff * 5.5
+                        } else {
+                            -v_along * m_eff * 1.2
+                        };
+                        (stretch * m_eff * 14.0 + damp).max(0.0)
+                    };
                     let f_a = dir * mag;
                     let lever_a = Vec3::new(r_a.x, r_a.y * 0.35, r_a.z);
                     tether_impulses.push((body_a.rb_handle, f_a, lever_a.cross(f_a)));
@@ -793,6 +925,17 @@ pub unsafe extern "C" fn sim_step_weather(
             }
         }
 
+        let stress_decay = (-sub_dt / 12.0).exp();
+        for body in world.bodies.values_mut() {
+            body.damage_cooldown = (body.damage_cooldown - sub_dt).max(0.0);
+            if !body.voxel_stress.is_empty() {
+                body.voxel_stress.retain(|_, s| {
+                    *s *= stress_decay;
+                    *s >= 0.01
+                });
+            }
+        }
+
         world.physics_pipeline.step(
             &world.gravity,
             &world.integration_params,
@@ -808,6 +951,188 @@ pub unsafe extern "C" fn sim_step_weather(
             &(),
             &(),
         );
+
+        // Evaluate solver normal impulses for material-aware collision damage
+        if !world.bodies.is_empty() {
+            #[derive(Clone, Copy)]
+            enum ContactSide {
+                Body(u64),
+                Terrain,
+            }
+            let classify_collider = |ch: ColliderHandle| -> Option<ContactSide> {
+                if world.terrain_collider == Some(ch) {
+                    return Some(ContactSide::Terrain);
+                }
+                for (&bid, b) in &world.bodies {
+                    if b.collider_handle == ch {
+                        return Some(ContactSide::Body(bid));
+                    }
+                }
+                None
+            };
+
+            struct RawHit {
+                body_id: u64,
+                sub_idx: usize,
+                other_tier: u8,
+                other_bumper: bool,
+                j_n: f32,
+            }
+            let mut hits: Vec<RawHit> = Vec::new();
+            for pair in world.narrow_phase.contact_pairs() {
+                if !pair.has_any_active_contact {
+                    continue;
+                }
+                let Some(s1) = classify_collider(pair.collider1) else {
+                    continue;
+                };
+                let Some(s2) = classify_collider(pair.collider2) else {
+                    continue;
+                };
+                if matches!((s1, s2), (ContactSide::Terrain, ContactSide::Terrain)) {
+                    continue;
+                }
+                for manifold in &pair.manifolds {
+                    let j_n: f32 = manifold
+                        .points
+                        .iter()
+                        .map(|cp| cp.data.impulse.max(0.0))
+                        .sum();
+                    if j_n <= 0.0 || !j_n.is_finite() {
+                        continue;
+                    }
+                    let sub1 = manifold.subshape1 as usize;
+                    let sub2 = manifold.subshape2 as usize;
+
+                    if let ContactSide::Body(bid1) = s1 {
+                        let (t2, b2) = match s2 {
+                            ContactSide::Terrain => (
+                                world
+                                    .terrain_tiers
+                                    .get(sub2)
+                                    .copied()
+                                    .unwrap_or(validator::TIER_MASONRY),
+                                false,
+                            ),
+                            ContactSide::Body(bid2) => world
+                                .bodies
+                                .get(&bid2)
+                                .and_then(|b| b.solid_voxels.get(sub2))
+                                .map(|v| (v.3, v.5))
+                                .unwrap_or((validator::TIER_TIMBER, false)),
+                        };
+                        hits.push(RawHit {
+                            body_id: bid1,
+                            sub_idx: sub1,
+                            other_tier: t2,
+                            other_bumper: b2,
+                            j_n,
+                        });
+                    }
+                    if let ContactSide::Body(bid2) = s2 {
+                        let (t1, b1) = match s1 {
+                            ContactSide::Terrain => (
+                                world
+                                    .terrain_tiers
+                                    .get(sub1)
+                                    .copied()
+                                    .unwrap_or(validator::TIER_MASONRY),
+                                false,
+                            ),
+                            ContactSide::Body(bid1) => world
+                                .bodies
+                                .get(&bid1)
+                                .and_then(|b| b.solid_voxels.get(sub1))
+                                .map(|v| (v.3, v.5))
+                                .unwrap_or((validator::TIER_TIMBER, false)),
+                        };
+                        hits.push(RawHit {
+                            body_id: bid2,
+                            sub_idx: sub2,
+                            other_tier: t1,
+                            other_bumper: b1,
+                            j_n,
+                        });
+                    }
+                }
+            }
+
+            let mut breaks_per_body: HashMap<u64, u32> = HashMap::new();
+            for h in hits {
+                let Some(body) = world.bodies.get_mut(&h.body_id) else {
+                    continue;
+                };
+                let dv = h.j_n / body.mass.max(0.1);
+                if dv <= 4.5 {
+                    continue;
+                }
+                let Some(&(lx, ly, lz, self_tier, is_helm, self_bumper)) =
+                    body.solid_voxels.get(h.sub_idx)
+                else {
+                    continue;
+                };
+                if is_helm {
+                    continue;
+                }
+                // Explicit sandbar immunity: Soft terrain/blocks maroon hulls without breaking timber/masonry/armor
+                if h.other_tier == validator::TIER_SOFT && self_tier != validator::TIER_SOFT {
+                    continue;
+                }
+                let self_rank = validator::tier_hardness_rank(self_tier);
+                let other_rank = validator::tier_hardness_rank(h.other_tier);
+                let tier_mult = if other_rank > self_rank {
+                    1.35f32
+                } else if other_rank == self_rank {
+                    1.0f32
+                } else {
+                    0.35f32
+                };
+                let bumper_mult = if self_bumper || h.other_bumper {
+                    0.20f32
+                } else {
+                    1.0f32
+                };
+                let add_stress = (dv - 4.5) * tier_mult * bumper_mult;
+                let threshold = match self_rank {
+                    0 => 1.5f32,  // Soft
+                    1 => 3.5f32,  // Timber (~7.1-8.0 m/s single-hit crack on rock)
+                    2 => 9.0f32,  // Masonry
+                    _ => 18.0f32, // Armor
+                };
+                let entry = body.voxel_stress.entry((lx, ly, lz)).or_insert(0.0);
+                *entry += add_stress;
+                if *entry >= threshold && body.damage_cooldown <= 0.0 {
+                    let count = breaks_per_body.entry(h.body_id).or_insert(0);
+                    if *count < 3 {
+                        *count += 1;
+                        body.voxel_stress.remove(&(lx, ly, lz));
+                        world.pending_breaks.push(CollisionBreakEvent {
+                            body_id: h.body_id,
+                            local_x: lx,
+                            local_y: ly,
+                            local_z: lz,
+                            _pad: 0,
+                        });
+                    }
+                }
+            }
+
+            for (bid, broken_count) in breaks_per_body {
+                if broken_count == 0 {
+                    continue;
+                }
+                if let Some(body) = world.bodies.get_mut(&bid) {
+                    body.damage_cooldown = 0.5;
+                    if let Some(rb) = world.rigid_body_set.get_mut(body.rb_handle) {
+                        let lv = *rb.linvel();
+                        let scale = (1.0 - 0.18 * (broken_count as f32)).max(0.25);
+                        if lv.x.is_finite() && lv.y.is_finite() && lv.z.is_finite() {
+                            rb.set_linvel(vector![lv.x * scale, lv.y * scale, lv.z * scale], true);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1058,6 +1383,78 @@ pub unsafe extern "C" fn sim_set_base_wind(world: *mut SimWorld, angle_rad: f32,
 /// # Safety
 /// `world` must be a valid pointer.
 #[no_mangle]
+pub unsafe extern "C" fn sim_remove_weather_cell(world: *mut SimWorld, cell_id: u32) -> u8 {
+    if world.is_null() {
+        return 0;
+    }
+    let world = &mut *world;
+    let before = world.weather.cells.len();
+    world.weather.cells.retain(|c| c.id != cell_id);
+    if world.weather.cells.len() < before { 1 } else { 0 }
+}
+
+/// # Safety
+/// `world` must be a valid pointer. Any NaN parameter leaves that field unchanged.
+#[no_mangle]
+pub unsafe extern "C" fn sim_edit_weather_cell(
+    world: *mut SimWorld,
+    cell_id: u32,
+    center_x: f32,
+    center_z: f32,
+    vel_x: f32,
+    vel_z: f32,
+    radius: f32,
+    half_length: f32,
+    intensity: f32,
+) -> u8 {
+    if world.is_null() {
+        return 0;
+    }
+    let world = &mut *world;
+    let Some(cell) = world.weather.cells.iter_mut().find(|c| c.id == cell_id) else {
+        return 0;
+    };
+    if center_x.is_finite() {
+        cell.center.x = center_x;
+    }
+    if center_z.is_finite() {
+        cell.center.y = center_z;
+    }
+    if vel_x.is_finite() {
+        cell.velocity.x = vel_x;
+    }
+    if vel_z.is_finite() {
+        cell.velocity.y = vel_z;
+    }
+    if radius.is_finite() {
+        cell.radius = radius.max(20.0);
+    }
+    if half_length.is_finite() {
+        cell.half_length = half_length.max(0.0);
+    }
+    if intensity.is_finite() {
+        cell.intensity = intensity.clamp(0.1, 2.2);
+    }
+    1
+}
+
+/// # Safety
+/// `world` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_reset_weather(world: *mut SimWorld) {
+    if world.is_null() {
+        return;
+    }
+    let world = &mut *world;
+    let seed = world.weather.seed;
+    let day_time = world.weather.day_time_norm;
+    world.weather = weather::WeatherSystem::new(seed);
+    world.weather.day_time_norm = day_time;
+}
+
+/// # Safety
+/// `world` must be a valid pointer.
+#[no_mangle]
 pub unsafe extern "C" fn sim_add_tether(
     world: *mut SimWorld,
     body_a: u64,
@@ -1134,6 +1531,22 @@ pub unsafe extern "C" fn sim_get_tethers(
 /// # Safety
 /// `world` must be a valid pointer.
 #[no_mangle]
+pub unsafe extern "C" fn sim_sample_regional_wet_height(
+    world: *const SimWorld,
+    world_x: f32,
+    world_z: f32,
+    fallback: f32,
+) -> f32 {
+    if world.is_null() {
+        return fallback;
+    }
+    let world = &*world;
+    world
+        .regional_water
+        .sample_wet_height(world_x, world_z, fallback)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn sim_modify_regional_water(
     world: *mut SimWorld,
     world_x: f32,
@@ -1147,6 +1560,54 @@ pub unsafe extern "C" fn sim_modify_regional_water(
     world
         .regional_water
         .modify_water(world_x, world_z, delta_volume)
+}
+
+/// # Safety
+/// `world`, `out_xz`, and `out_delta` must be valid pointers with capacity `max_count`.
+#[no_mangle]
+pub unsafe extern "C" fn sim_read_basin_deltas(
+    world: *mut SimWorld,
+    out_xz: *mut i32,
+    out_delta: *mut f32,
+    max_count: u32,
+) -> u32 {
+    if world.is_null() || out_xz.is_null() || out_delta.is_null() || max_count == 0 {
+        return 0;
+    }
+    let world = &*world;
+    let entries = world.regional_water.get_basin_deltas();
+    let count = entries.len().min(max_count as usize);
+    let xz_slice = slice::from_raw_parts_mut(out_xz, count * 2);
+    let d_slice = slice::from_raw_parts_mut(out_delta, count);
+    for (i, &(x, z, d)) in entries.iter().take(count).enumerate() {
+        xz_slice[i * 2] = x;
+        xz_slice[i * 2 + 1] = z;
+        d_slice[i] = d;
+    }
+    count as u32
+}
+
+/// # Safety
+/// `world`, `in_xz`, and `in_delta` must be valid pointers with `count` entries.
+#[no_mangle]
+pub unsafe extern "C" fn sim_load_basin_deltas(
+    world: *mut SimWorld,
+    in_xz: *const i32,
+    in_delta: *const f32,
+    count: u32,
+) {
+    if world.is_null() || in_xz.is_null() || in_delta.is_null() || count == 0 {
+        return;
+    }
+    let world = &mut *world;
+    let n = count as usize;
+    let xz_slice = slice::from_raw_parts(in_xz, n * 2);
+    let d_slice = slice::from_raw_parts(in_delta, n);
+    let mut entries = Vec::with_capacity(n);
+    for i in 0..n {
+        entries.push((xz_slice[i * 2], xz_slice[i * 2 + 1], d_slice[i]));
+    }
+    world.regional_water.set_basin_deltas(&entries);
 }
 
 /// # Safety
@@ -3272,6 +3733,86 @@ mod tests {
     }
 
     #[test]
+    fn daisy_chain_tow_pulls_both_barges_and_slows_tug() {
+        unsafe {
+            let sea = 62.8889f32;
+            let make_raft = |w: *mut SimWorld, oz: i32, density: f32| -> u64 {
+                let voxels = vec![
+                    VoxelInput {
+                        local_x: 0,
+                        local_y: 0,
+                        local_z: 0,
+                        block_state_id: 1,
+                        density,
+                        flags: validator::FLAG_SOLID | validator::FLAG_HELM,
+                    },
+                    VoxelInput {
+                        local_x: 0,
+                        local_y: 0,
+                        local_z: 1,
+                        block_state_id: 1,
+                        density,
+                        flags: validator::FLAG_SOLID,
+                    },
+                ];
+                let origin = [0, 63, oz];
+                let mut id = 0u64;
+                let mut abort = [0i32; 3];
+                assert_eq!(
+                    sim_assemble_body(w, &origin, voxels.as_ptr(), voxels.len() as u32, &mut id, &mut abort),
+                    0
+                );
+                id
+            };
+
+            // Solo tug baseline
+            let w_solo = sim_create(34);
+            let solo_tug = make_raft(w_solo, 14, 0.6);
+            for _ in 0..100 {
+                sim_apply_control(w_solo, &ControlInput { body_id: solo_tug, throttle: 1.0, rudder: 0.0, vertical_lift: 0.0 });
+                sim_step_weather(w_solo, 0.05, &sea, 0.0, 0.0);
+            }
+            let mut solo_out = [std::mem::zeroed::<BodyTransformOut>(); 1];
+            let mut hf = vec![0.0f32; 2048];
+            assert_eq!(sim_read_outputs(w_solo, solo_out.as_mut_ptr(), 1, hf.as_mut_ptr()), 1);
+            let solo_dz = solo_out[0].pos[2] - 14.0;
+            sim_destroy(w_solo);
+
+            // Tug pulling two daisy-chained heavier barges
+            let w = sim_create(34);
+            let tug = make_raft(w, 14, 0.6);
+            let barge1 = make_raft(w, 7, 1.2);
+            let barge2 = make_raft(w, 0, 1.2);
+            let t1 = sim_add_tether(w, tug, 0, 0, 0, barge1, 0, 0, 1, 0.0, 0.0, 0.0, 6.5);
+            let t2 = sim_add_tether(w, barge1, 0, 0, 0, barge2, 0, 0, 1, 0.0, 0.0, 0.0, 6.5);
+            assert_ne!(t1, 0);
+            assert_ne!(t2, 0);
+
+            for _ in 0..100 {
+                sim_apply_control(w, &ControlInput { body_id: tug, throttle: 1.0, rudder: 0.0, vertical_lift: 0.0 });
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+
+            let mut outs = [std::mem::zeroed::<BodyTransformOut>(); 3];
+            let mut hf2 = vec![0.0f32; 3072];
+            assert_eq!(sim_read_outputs(w, outs.as_mut_ptr(), 3, hf2.as_mut_ptr()), 3);
+            let tug_dz = outs.iter().find(|o| o.body_id == tug).unwrap().pos[2] - 14.0;
+            let b1_dz = outs.iter().find(|o| o.body_id == barge1).unwrap().pos[2] - 7.0;
+            let b2_dz = outs.iter().find(|o| o.body_id == barge2).unwrap().pos[2];
+            let gap_1 = outs.iter().find(|o| o.body_id == tug).unwrap().pos[2]
+                - outs.iter().find(|o| o.body_id == barge1).unwrap().pos[2];
+            let gap_2 = outs.iter().find(|o| o.body_id == barge1).unwrap().pos[2]
+                - outs.iter().find(|o| o.body_id == barge2).unwrap().pos[2];
+            sim_destroy(w);
+
+            assert!(b1_dz > 3.0, "middle barge did not follow tug: b1_dz={b1_dz}");
+            assert!(b2_dz > 2.0, "trailing barge did not follow daisy chain: b2_dz={b2_dz}");
+            assert!(tug_dz < solo_dz * 0.85, "two heavy barges should slow tug: tug_dz={tug_dz}, solo_dz={solo_dz}");
+            assert!(gap_1 < 10.5 && gap_2 < 10.5, "daisy-chain tow lines stretched too far: gap_1={gap_1}, gap_2={gap_2}");
+        }
+    }
+
+    #[test]
     fn vessel_to_vessel_collision_exchanges_momentum_and_rebounds() {
         unsafe {
             let sea = 62.8889f32;
@@ -3784,5 +4325,747 @@ mod tests {
                 foil_out.pos
             );
         }
+    }
+
+    #[test]
+    fn role2_basin_tracks_volume_spill_and_pier_fill() {
+        unsafe {
+            let w = sim_create(42);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![66.0f32; len];
+            let mut surf = vec![64.0f32; len];
+            let mut role = vec![0u8; len];
+            let mut water = vec![0u8; len];
+
+            // Create a 4x4 pond (16 cells) with bed=62.0, rim=64.0, initial slanted scan 62.9..62.5
+            for x in 40..44 {
+                for z in 40..44 {
+                    let idx = x * n + z;
+                    bed[idx] = 62.0;
+                    surf[idx] = 62.5 + 0.1 * ((x - 40) as f32);
+                    role[idx] = 2;
+                    water[idx] = 1;
+                }
+            }
+            // Surround with a 64.0 rim
+            for x in 39..45 {
+                for z in 39..45 {
+                    if !(40..44).contains(&x) || !(40..44).contains(&z) {
+                        bed[x * n + z] = 64.0;
+                    }
+                }
+            }
+
+            let grid = (&mut *w).regional_water.primary_mut();
+            grid.update_basin_fields(
+                0,
+                0,
+                &bed,
+                Some(&surf),
+                Some(&role),
+                Some(&water),
+                None,
+                None,
+                63.0,
+            );
+
+            // Initial slanted scan should level out via damped 2D shallow-water PDE
+            let sea = 63.0f32;
+            for _ in 0..80 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let h0 = (&*w).regional_water.sample_height(40.5, 40.5, 0.0);
+            let h1 = (&*w).regional_water.sample_height(43.5, 43.5, 0.0);
+            assert!((h0 - h1).abs() < 0.05, "expected PDE to level slanted basin: h0={h0}, h1={h1}");
+
+            // Pour 1.0 m^3 at (40.5, 40.5) -> raises water and spreads across pond without erasing
+            let before_avg = (h0 + h1) * 0.5;
+            let added = sim_modify_regional_water(w, 40.5, 40.5, 1.0);
+            assert!((added - 1.0).abs() < 0.01, "expected full 1.0 pour: added={added}");
+            for _ in 0..80 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let after_h = (&*w).regional_water.sample_height(42.5, 42.5, 0.0);
+            assert!(after_h > before_avg + 0.02, "poured water must persist and spread: before={before_avg}, after={after_h}");
+
+            // Pouring past adjacent dry rim (64.0) caps and then refuses (returns 0.0)
+            let _cap = sim_modify_regional_water(w, 40.5, 40.5, 25.0);
+            let refused = sim_modify_regional_water(w, 40.5, 40.5, 1.0);
+            assert_eq!(refused, 0.0, "pouring into full cell at rim 64.0 must return 0.0");
+
+            // Bailing -1.0 removes from connected wet cells
+            let bailed = sim_modify_regional_water(w, 41.5, 41.5, -1.0);
+            assert!((bailed + 1.0).abs() < 0.01, "expected -1.0 bail: bailed={bailed}");
+
+            // Digging deeper at (41, 41) preserves column depth so water rushes in naturally
+            let pre_dig_h = (&*w).regional_water.sample_height(41.5, 41.5, 0.0);
+            let pre_dig_d = pre_dig_h - 62.0;
+            bed[41 * n + 41] = 61.0;
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0,
+                0,
+                &bed,
+                Some(&surf),
+                Some(&role),
+                Some(&water),
+                None,
+                None,
+                63.0,
+            );
+            let post_dig_h = (&*w).regional_water.sample_height(41.5, 41.5, 0.0);
+            assert!(
+                (post_dig_h - (61.0 + pre_dig_d)).abs() < 0.05,
+                "digging deeper should preserve column depth: post_dig_h={post_dig_h}, expected={}",
+                61.0 + pre_dig_d
+            );
+
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn two_basins_connected_by_role1_channel_equalize() {
+        unsafe {
+            let w = sim_create(43);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![66.0f32; len];
+            let mut surf = vec![63.0f32; len];
+            let mut role = vec![0u8; len];
+            let mut water = vec![0u8; len];
+
+            // Basin A (x=30..34, z=40..44) at h=63.5, bed=62.0
+            for x in 30..34 {
+                for z in 40..44 {
+                    let i = x * n + z;
+                    bed[i] = 62.0;
+                    surf[i] = 63.5;
+                    role[i] = 2;
+                    water[i] = 2;
+                }
+            }
+            // Basin B (x=38..42, z=40..44) at h=62.5, bed=62.0
+            for x in 38..42 {
+                for z in 40..44 {
+                    let i = x * n + z;
+                    bed[i] = 62.0;
+                    surf[i] = 62.5;
+                    role[i] = 2;
+                    water[i] = 2;
+                }
+            }
+            // Mixed-width role=1 channel: narrow 1-block throat (x=34..36, z=41) + wider 3-block section (x=36..38, z=40..43)
+            for x in 34..36 {
+                let i = x * n + 41;
+                bed[i] = 62.0;
+                role[i] = 1;
+            }
+            for x in 36..38 {
+                for z in 40..43 {
+                    let i = x * n + z;
+                    bed[i] = 62.0;
+                    role[i] = 1;
+                }
+            }
+
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+
+            let v_init: f32 = {
+                let g = &(&*w).regional_water.clusters[0];
+                (0..len).filter(|&i| g.cell_role[i] >= 1).map(|i| (g.h[i] - g.bed_y[i]).max(0.0)).sum()
+            };
+
+            let sea = 63.0f32;
+            for _ in 0..320 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+
+            let g = &(&*w).regional_water.clusters[0];
+            let ha = g.sample_height(31.5, 41.5, 0.0);
+            let hb = g.sample_height(39.5, 41.5, 0.0);
+            let v_r2: f32 = (0..len).filter(|&i| g.cell_role[i] == 2).map(|i| (g.h[i] - g.bed_y[i]).max(0.0)).sum();
+            let v_r1: f32 = (0..len).filter(|&i| g.cell_role[i] == 1).map(|i| (g.h[i] - g.bed_y[i]).max(0.0)).sum();
+            let v_final: f32 = (0..len).filter(|&i| g.cell_role[i] >= 1).map(|i| (g.h[i] - g.bed_y[i]).max(0.0)).sum();
+
+            assert!(hb > 62.65 && ha < 63.35, "water must flow across mixed-width channel: ha={ha}, hb={hb}");
+            assert!((v_final - v_init).abs() < 0.25, "total volume must be conserved: init={v_init}, final={v_final}, v_r2={v_r2}, v_r1={v_r1}, in={}, out={}", g.external_inflow_vol, g.external_outflow_vol);
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn role1_channel_blocked_mid_flow_preserves_volume() {
+        unsafe {
+            let w = sim_create(44);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![66.0f32; len];
+            let mut surf = vec![63.0f32; len];
+            let mut role = vec![0u8; len];
+            let mut water = vec![0u8; len];
+
+            for x in 30..34 {
+                for z in 40..44 {
+                    let i = x * n + z;
+                    bed[i] = 62.0; surf[i] = 63.5; role[i] = 2; water[i] = 2;
+                }
+            }
+            for x in 37..41 {
+                for z in 40..44 {
+                    let i = x * n + z;
+                    bed[i] = 62.0; surf[i] = 62.5; role[i] = 2; water[i] = 2;
+                }
+            }
+            for x in 34..37 {
+                let i = x * n + 41;
+                bed[i] = 62.0; role[i] = 1;
+            }
+
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            let sea = 63.0f32;
+            for _ in 0..30 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+
+            // Block middle cell (35, 41) with a solid wall
+            let block_idx = 35 * n + 41;
+            let blocked_vol = ((&*w).regional_water.clusters[0].h[block_idx] - 62.0).max(0.0);
+            bed[block_idx] = 66.0;
+            role[block_idx] = 0;
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+
+            let v_after_block: f32 = {
+                let g = &(&*w).regional_water.clusters[0];
+                (0..len).filter(|&i| g.cell_role[i] >= 1).map(|i| (g.h[i] - g.bed_y[i]).max(0.0)).sum()
+            };
+            let b_before = (&*w).regional_water.sample_height(38.5, 41.5, 0.0);
+
+            for _ in 0..80 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let v_settled: f32 = {
+                let g = &(&*w).regional_water.clusters[0];
+                (0..len).filter(|&i| g.cell_role[i] >= 1).map(|i| (g.h[i] - g.bed_y[i]).max(0.0)).sum()
+            };
+            let b_after = (&*w).regional_water.sample_height(38.5, 41.5, 0.0);
+            assert!((v_settled - v_after_block).abs() < 0.25, "volume lost after blocking channel: {v_after_block} -> {v_settled} (displaced={blocked_vol})");
+            assert!((b_after - b_before).abs() < 0.15, "basin B should hold its water once blocked: {b_before} -> {b_after}");
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn basin_stops_at_sealed_rim_and_spills_through_dip() {
+        unsafe {
+            let w = sim_create(45);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![64.0f32; len];
+            let mut surf = vec![63.8f32; len];
+            let mut role = vec![0u8; len];
+            let mut water = vec![0u8; len];
+
+            for x in 40..44 {
+                for z in 40..44 {
+                    let i = x * n + z;
+                    bed[i] = 62.0; surf[i] = 63.998; role[i] = 2; water[i] = 2;
+                }
+            }
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            assert_eq!(sim_modify_regional_water(w, 41.5, 41.5, 1.0), 0.0, "sealed rim at 64.0 must refuse pour");
+
+            // Carve a 1-block dip/spout at (44, 41) -> role=1, bed=62.5, with lower dry ground beyond (45, 41) bed=62.0
+            bed[44 * n + 41] = 62.5;
+            role[44 * n + 41] = 1;
+            bed[45 * n + 41] = 62.0;
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            let sea = 63.0f32;
+            for _ in 0..60 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let g = &(&*w).regional_water.clusters[0];
+            assert!(g.has_open_spout[41 * n + 41], "carved dip should mark basin as having open spout");
+            assert!(g.external_outflow_vol > 0.1, "water should spill out through spout: outflow={}", g.external_outflow_vol);
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn vanilla_stream_feeds_basin_and_stops_when_full() {
+        unsafe {
+            let w = sim_create(46);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![64.0f32; len];
+            let mut surf = vec![62.5f32; len];
+            let mut role = vec![0u8; len];
+            let mut water = vec![0u8; len];
+
+            for x in 40..44 {
+                for z in 40..44 {
+                    let i = x * n + z;
+                    bed[i] = 62.0; surf[i] = 62.5; role[i] = 2; water[i] = 2;
+                }
+            }
+            // Flowing vanilla stream (water_present=1) at (39, 41) perched at 64.5
+            bed[39 * n + 41] = 64.0;
+            surf[39 * n + 41] = 64.5;
+            role[39 * n + 41] = 0;
+            water[39 * n + 41] = 1;
+
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            let sea = 63.0f32;
+            for _ in 0..1200 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let h_full = (&*w).regional_water.sample_height(41.5, 41.5, 0.0);
+            assert!(h_full > 63.5 && h_full <= 64.05, "stream should fill sealed basin up to H_spill (64.0) and stop: h={h_full}");
+
+            // Also verify source block (water_present=2) and spouted outflow accounting
+            water[39 * n + 41] = 2;
+            bed[44 * n + 41] = 62.5;
+            role[44 * n + 41] = 1;
+            bed[45 * n + 41] = 62.0;
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            let g0 = &mut (&mut *w).regional_water.clusters[0];
+            g0.external_inflow_vol = 0.0;
+            g0.external_outflow_vol = 0.0;
+            let v0: f32 = (0..len).filter(|&i| g0.cell_role[i] >= 1).map(|i| (g0.h[i] - g0.bed_y[i]).max(0.0)).sum();
+            for _ in 0..100 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let g1 = &(&*w).regional_water.clusters[0];
+            let v1: f32 = (0..len).filter(|&i| g1.cell_role[i] >= 1).map(|i| (g1.h[i] - g1.bed_y[i]).max(0.0)).sum();
+            assert!(
+                ((v0 + g1.external_inflow_vol) - (v1 + g1.external_outflow_vol)).abs() < 0.25,
+                "volume accounting mismatch: v0+in={} vs v1+out={}",
+                v0 + g1.external_inflow_vol,
+                v1 + g1.external_outflow_vol
+            );
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn vanilla_cobble_generator_remains_unchanged_with_adjacent_basin() {
+        unsafe {
+            let w = sim_create(47);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![64.0f32; len];
+            let mut surf = vec![62.88f32; len];
+            let mut role = vec![0u8; len];
+            let mut water = vec![0u8; len];
+
+            for x in 40..44 {
+                for z in 40..44 {
+                    let i = x * n + z;
+                    bed[i] = 62.0; surf[i] = 62.88; role[i] = 2; water[i] = 2;
+                }
+            }
+            // Cobble generator strip (role=0) directly beside basin at x=38, z=40..44
+            for z in 40..44 {
+                let i = 38 * n + z;
+                bed[i] = 62.0; surf[i] = 62.88 - 0.11 * ((z - 40) as f32); role[i] = 0; water[i] = if z == 40 { 2 } else { 1 };
+            }
+
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            let sea = 63.0f32;
+            for _ in 0..40 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let g = &(&*w).regional_water.clusters[0];
+            for z in 40..44 {
+                assert_eq!(g.cell_role[38 * n + z], 0, "cobble gen cell must remain role=0");
+            }
+            assert!((g.basin_spill_y[41 * n + 41] - 64.0).abs() < 0.01, "adjacent role=0 wet strip must not lower basin_spill_y");
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn basin_spill_height_stable_during_grid_scroll() {
+        unsafe {
+            let w = sim_create(48);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![64.0f32; len];
+            let mut surf = vec![62.8f32; len];
+            let mut role = vec![0u8; len];
+            let mut water = vec![0u8; len];
+
+            for x in 10..14 {
+                for z in 10..14 {
+                    let i = x * n + z;
+                    bed[i] = 62.0; surf[i] = 62.8; role[i] = 2; water[i] = 2;
+                }
+            }
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            let spill_before = (&*w).regional_water.clusters[0].basin_spill_y[11 * n + 11];
+
+            // Scroll origin by (-4, -4) shifting world coords of basin in grid
+            let mut bed2 = vec![64.0f32; len];
+            let mut surf2 = vec![62.8f32; len];
+            let mut role2 = vec![0u8; len];
+            let mut water2 = vec![0u8; len];
+            for x in 14..18 {
+                for z in 14..18 {
+                    let i = x * n + z;
+                    bed2[i] = 62.0; surf2[i] = 62.8; role2[i] = 2; water2[i] = 2;
+                }
+            }
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                -4, -4, &bed2, Some(&surf2), Some(&role2), Some(&water2), None, None, 63.0,
+            );
+            let spill_after = (&*w).regional_water.clusters[0].basin_spill_y[15 * n + 15];
+            assert!((spill_before - spill_after).abs() < 0.01, "spill height must be scroll-invariant: {spill_before} vs {spill_after}");
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn basin_spill_height_recomputed_after_rim_modification() {
+        unsafe {
+            let w = sim_create(49);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let mut bed = vec![64.0f32; len];
+            let mut surf = vec![63.5f32; len];
+            let mut role = vec![0u8; len];
+            let mut water = vec![0u8; len];
+
+            for x in 40..44 {
+                for z in 40..44 {
+                    let i = x * n + z;
+                    bed[i] = 62.0; surf[i] = 63.5; role[i] = 2; water[i] = 2;
+                }
+            }
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            assert!(((&*w).regional_water.clusters[0].basin_spill_y[41 * n + 41] - 64.0).abs() < 0.01);
+
+            // Lower rim at (44, 41) to 62.5 (spout) -> spill_y updates and water exits
+            bed[44 * n + 41] = 62.5;
+            role[44 * n + 41] = 1;
+            bed[45 * n + 41] = 62.0;
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            assert!(((&*w).regional_water.clusters[0].basin_spill_y[41 * n + 41] - 62.5).abs() < 0.01);
+            let sea = 63.0f32;
+            for _ in 0..40 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let out1 = (&*w).regional_water.clusters[0].external_outflow_vol;
+            assert!(out1 > 0.05, "water should exit lowered rim: out1={out1}");
+
+            // Restore rim at (44, 41) to 64.0 -> spill_y returns to 64.0, no further escape, remaining water stays
+            bed[44 * n + 41] = 64.0;
+            role[44 * n + 41] = 0;
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, 63.0,
+            );
+            assert!(((&*w).regional_water.clusters[0].basin_spill_y[41 * n + 41] - 64.0).abs() < 0.01);
+            let out_before = (&*w).regional_water.clusters[0].external_outflow_vol;
+            let h_before = (&*w).regional_water.sample_height(41.5, 41.5, 0.0);
+            for _ in 0..40 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+            let out_after = (&*w).regional_water.clusters[0].external_outflow_vol;
+            let h_after = (&*w).regional_water.sample_height(41.5, 41.5, 0.0);
+            assert!((out_after - out_before).abs() < 1e-4, "restored rim must stop outflow");
+            assert!(h_after > 62.4 && (h_after - h_before).abs() < 0.1, "remaining water must stay in basin");
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn dug_dry_apron_snaps_down_instead_of_flooding_sealed_island_pit() {
+        unsafe {
+            let w = sim_create(77);
+            let n = regional_water::REGIONAL_SIZE;
+            let len = n * n;
+            let sea = 63.0f32;
+            let mut bed = vec![56.0f32; len];
+            let surf = vec![sea; len];
+            let mut role = vec![3u8; len];
+            let mut water = vec![2u8; len];
+
+            // 7x10 island (x in 40..47, z in 40..50) with rim at 64.0 (role=1 coastal apron)
+            for x in 40..47 {
+                for z in 40..50 {
+                    let idx = x * n + z;
+                    bed[idx] = 64.0;
+                    role[idx] = 1;
+                    water[idx] = 0;
+                }
+            }
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, sea,
+            );
+            for _ in 0..10 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+
+            // Dig the center cell (43, 45) down to y=61.0 (below sea level) while rim stays sealed at 64.0
+            let pit_idx = 43 * n + 45;
+            bed[pit_idx] = 61.0;
+            (&mut *w).regional_water.primary_mut().update_basin_fields(
+                0, 0, &bed, Some(&surf), Some(&role), Some(&water), None, None, sea,
+            );
+            for _ in 0..20 {
+                sim_step_weather(w, 0.05, &sea, 0.0, 0.0);
+            }
+
+            let pit_h = (&*w).regional_water.clusters[0].h[pit_idx];
+            assert!(
+                pit_h <= 61.02,
+                "sealed island pit should stay dry below bed, got h={pit_h}"
+            );
+            sim_destroy(w);
+        }
+    }
+
+    unsafe fn build_test_boat(w: *mut SimWorld, origin: [i32; 3], len_x: i16, extra_flags: u32) -> u64 {
+        let mut voxels = Vec::new();
+        for x in 0..len_x {
+            let is_helm = x == 0;
+            let flags = validator::FLAG_SOLID
+                | if is_helm { validator::FLAG_HELM } else { extra_flags };
+            voxels.push(VoxelInput {
+                local_x: x,
+                local_y: 0,
+                local_z: 0,
+                block_state_id: 1,
+                density: 0.65,
+                flags,
+            });
+        }
+        let mut id = 0u64;
+        let mut abort = [0i32; 3];
+        let rc = sim_assemble_body(w, &origin, voxels.as_ptr(), voxels.len() as u32, &mut id, &mut abort);
+        assert_eq!(rc, 0);
+        id
+    }
+
+    #[test]
+    fn gentle_docking_below_threshold_causes_zero_breaks() {
+        unsafe {
+            let w = sim_create(101);
+            let id = build_test_boat(w, [0, 64, 0], 4, 0);
+            let wall = [[5, 64, 0], [5, 65, 0]];
+            let tiers = [validator::TIER_MASONRY, validator::TIER_MASONRY];
+            sim_update_terrain_with_tiers(w, wall.as_ptr(), tiers.as_ptr(), 2);
+
+            let body = (&mut *w).bodies.get(&id).unwrap();
+            let rb = (&mut *w).rigid_body_set.get_mut(body.rb_handle).unwrap();
+            rb.set_linvel(vector![3.0, 0.0, 0.0], true);
+
+            let sea = 62.8889f32;
+            for _ in 0..20 {
+                sim_step(w, 0.05, &sea);
+            }
+            let mut out = [CollisionBreakEvent { body_id: 0, local_x: 0, local_y: 0, local_z: 0, _pad: 0 }; 16];
+            let n = sim_read_collision_breaks(w, out.as_mut_ptr(), 16);
+            assert_eq!(n, 0, "gentle 3.0 m/s docking must not break blocks");
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn wood_keel_on_sandbar_maroons_without_breaking() {
+        unsafe {
+            let w = sim_create(102);
+            let id = build_test_boat(w, [0, 64, 0], 4, 0);
+            let sand = [[5, 64, 0], [5, 65, 0]];
+            let tiers = [validator::TIER_SOFT, validator::TIER_SOFT];
+            sim_update_terrain_with_tiers(w, sand.as_ptr(), tiers.as_ptr(), 2);
+
+            let body = (&mut *w).bodies.get(&id).unwrap();
+            let rb = (&mut *w).rigid_body_set.get_mut(body.rb_handle).unwrap();
+            rb.set_linvel(vector![8.5, 0.0, 0.0], true);
+
+            let sea = 62.8889f32;
+            for _ in 0..20 {
+                sim_step(w, 0.05, &sea);
+            }
+            let mut out = [CollisionBreakEvent { body_id: 0, local_x: 0, local_y: 0, local_z: 0, _pad: 0 }; 16];
+            let n = sim_read_collision_breaks(w, out.as_mut_ptr(), 16);
+            assert_eq!(n, 0, "sandbar must maroon wood without breaking hull");
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn wood_hull_slamming_rock_breaks_bounded_blocks_and_bleeds_energy() {
+        unsafe {
+            let w = sim_create(103);
+            let id = build_test_boat(w, [0, 64, 0], 4, 0);
+            let rock = [[5, 64, 0], [5, 65, 0], [5, 63, 0]];
+            let tiers = [validator::TIER_MASONRY; 3];
+            sim_update_terrain_with_tiers(w, rock.as_ptr(), tiers.as_ptr(), 3);
+
+            let body = (&mut *w).bodies.get(&id).unwrap();
+            let rb = (&mut *w).rigid_body_set.get_mut(body.rb_handle).unwrap();
+            rb.set_linvel(vector![10.5, 0.0, 0.0], true);
+
+            let sea = 62.8889f32;
+            for _ in 0..15 {
+                sim_step(w, 0.05, &sea);
+            }
+            let mut out = [CollisionBreakEvent { body_id: 0, local_x: 0, local_y: 0, local_z: 0, _pad: 0 }; 16];
+            let n = sim_read_collision_breaks(w, out.as_mut_ptr(), 16);
+            assert!((1..=3).contains(&n), "expected 1..=3 breaks on rock slam, got {n}");
+            for ev in &out[..n as usize] {
+                assert_ne!(ev.local_x, 0, "Physics Helm must never break from collision damage");
+            }
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn collision_stress_decays_over_time() {
+        unsafe {
+            let w = sim_create(104);
+            let id = build_test_boat(w, [0, 64, 0], 3, 0);
+            {
+                let body = (&mut *w).bodies.get_mut(&id).unwrap();
+                body.voxel_stress.insert((1, 0, 0), 3.0);
+            }
+            let sea = 62.8889f32;
+            for _ in 0..300 {
+                sim_step(w, 0.05, &sea);
+            }
+            let rem = (&*w).bodies.get(&id).unwrap().voxel_stress.get(&(1, 0, 0)).copied().unwrap_or(0.0);
+            assert!(rem < 1.0, "expected stress to decay over 15s, got {rem}");
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn dinghy_vs_galleon_mass_asymmetry_and_bumper_fender() {
+        unsafe {
+            let w = sim_create(105);
+            // Small dinghy (3 blocks) vs heavy galleon (40 blocks)
+            let dinghy = build_test_boat(w, [0, 64, 0], 3, 0);
+            let mut galleon_voxels = Vec::new();
+            for x in 0..10i16 {
+                for z in -1..=2i16 {
+                    let is_helm = x == 5 && z == 0;
+                    galleon_voxels.push(VoxelInput {
+                        local_x: x,
+                        local_y: 0,
+                        local_z: z,
+                        block_state_id: 1,
+                        density: 2.5,
+                        flags: validator::FLAG_SOLID | if is_helm { validator::FLAG_HELM } else { 0 },
+                    });
+                }
+            }
+            let mut galleon = 0u64;
+            let mut abort = [0i32; 3];
+            assert_eq!(
+                sim_assemble_body(w, &[6, 64, 0], galleon_voxels.as_ptr(), galleon_voxels.len() as u32, &mut galleon, &mut abort),
+                0
+            );
+
+            {
+                let rb = (&mut *w).rigid_body_set.get_mut((&*w).bodies[&dinghy].rb_handle).unwrap();
+                rb.set_linvel(vector![10.5, 0.0, 0.0], true);
+            }
+            let sea = 62.8889f32;
+            for _ in 0..15 {
+                sim_step(w, 0.05, &sea);
+            }
+            let mut out = [CollisionBreakEvent { body_id: 0, local_x: 0, local_y: 0, local_z: 0, _pad: 0 }; 16];
+            let n = sim_read_collision_breaks(w, out.as_mut_ptr(), 16);
+            assert!(n >= 1, "dinghy should take structural break when slamming galleon");
+            for ev in &out[..n as usize] {
+                assert_eq!(ev.body_id, dinghy, "heavy galleon should not break from tiny dinghy");
+            }
+
+            // Now test tugboat with FLAG_BUMPER hitting rock at 10.5 m/s -> absorbs 80% shock, 0 breaks
+            let tug = build_test_boat(w, [100, 64, 0], 4, validator::FLAG_BUMPER);
+            let rock = [[105, 64, 0], [105, 65, 0]];
+            let tiers = [validator::TIER_MASONRY; 2];
+            sim_update_terrain_with_tiers(w, rock.as_ptr(), tiers.as_ptr(), 2);
+            {
+                let rb = (&mut *w).rigid_body_set.get_mut((&*w).bodies[&tug].rb_handle).unwrap();
+                rb.set_linvel(vector![10.5, 0.0, 0.0], true);
+            }
+            for _ in 0..15 {
+                sim_step(w, 0.05, &sea);
+            }
+            let n_tug = sim_read_collision_breaks(w, out.as_mut_ptr(), 16);
+            assert_eq!(n_tug, 0, "bumper-equipped tugboat should cushion 10.5 m/s impact");
+            sim_destroy(w);
+        }
+    }
+
+    #[test]
+    fn diving_bell_with_bottom_hole_traps_air_pocket() {
+        // 3x3x3 cube with solid roof (y=1), 4 solid walls, and open bottom (y=-1)
+        let mut voxels = Vec::new();
+        for x in -1..=1i16 {
+            for y in -1..=1i16 {
+                for z in -1..=1i16 {
+                    let is_center = x == 0 && z == 0;
+                    let is_roof = y == 1;
+                    let is_wall = x.abs() == 1 || z.abs() == 1;
+                    if is_roof || (is_wall && !is_center) {
+                        voxels.push(make_voxel(x, y, z, 1.0, validator::FLAG_SOLID));
+                    }
+                }
+            }
+        }
+        let hull = HullGrid::classify([-1, -1, -1], [1, 1, 1], &voxels);
+        assert!(
+            !hull.compartments.is_empty(),
+            "diving bell with sealed roof/walls and open bottom must trap air"
+        );
+        assert!(hull.compartments[0].has_bottom_opening);
+        assert!(hull.compartments[0].breach_cells.is_empty());
+        let total_cells: usize = hull.compartments.iter().map(|c| c.cells.len()).sum();
+        assert_eq!(total_cells, 2, "expected y=0 and y=-1 center cells trapped in bell");
+    }
+
+    #[test]
+    fn open_air_around_boat_with_open_deck_trapdoor_is_not_bell_pocket() {
+        // Boat hull with solid floor (y=0), 4 walls (y=1), roof (y=2) with open center hatch (0,2,0)
+        // Must only classify the single interior cell (0,1,0) and NEVER exterior air.
+        let mut voxels = Vec::new();
+        for x in -1..=1i16 {
+            for z in -1..=1i16 {
+                voxels.push(make_voxel(x, 0, z, 1.0, validator::FLAG_SOLID));
+                if x.abs() == 1 || z.abs() == 1 {
+                    voxels.push(make_voxel(x, 1, z, 1.0, validator::FLAG_SOLID));
+                    voxels.push(make_voxel(x, 2, z, 1.0, validator::FLAG_SOLID));
+                }
+            }
+        }
+        let hull = HullGrid::classify([-1, 0, -1], [1, 2, 1], &voxels);
+        assert_eq!(hull.compartments.len(), 1);
+        assert_eq!(hull.compartments[0].cells, vec![[0, 1, 0], [0, 2, 0]]);
+        assert!(!hull.compartments[0].has_bottom_opening);
     }
 }

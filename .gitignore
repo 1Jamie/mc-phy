@@ -24,6 +24,9 @@ bin/
 .classpath
 .project
 
+# hands
+.hb-trackers
+
 # macos
 
 *.DS_Store

@@ -1,18 +1,22 @@
-# MC-Phy
+# Displaced Atmosphere and Fluids (DAF)
 
-MC-Phy is a Fabric mod for Minecraft `26.3` powered by a native Rust physics core (`rapier3d`, multi-tier shallow-water waves, and spatial weather cells) bridged via Java's Foreign Function & Memory (FFM) API. It lets you build navigable boats, submarines, hydrofoils, and airships out of regular blocks with internal redstone circuits, flooding compartments, moving storm systems, and ship-local deck physics.
+Build ships, airships, and floating bases from ordinary Minecraft blocks. Sail using redstone-powered propulsion, ride simulated waves, survive storms, manage flooding, and explore a world where water and atmosphere behave dynamically.
+
+Under the hood, **Displaced Atmosphere and Fluids (DAF)** (`mc-phy`) is a Fabric mod for Minecraft `26.3` powered by a native Rust physics core (`rapier3d`, multi-tier shallow-water waves, and spatial weather cells) bridged via Java's Foreign Function & Memory (FFM) API.
 
 For full technical details, formulas, and block tables, see [WIKI.md](WIKI.md).
 
 ## Key Features
 
-- **Voxel Vessels (`Physics Helm`):** Assemble up to `4,096` blocks (`±24` radius) into a rigid-body ship, submarine, or airship. Edit blocks live while sailing/flying, or dismantle cleanly into a barrel platform (`Shift + Right-click` the helm twice with an Axe or Pickaxe).
-- **Coupled Multi-Tier Ocean & Wakes:** 3-tier nested shallow-water simulation (`1024×1024` Macro swells, `256×256` Coarse, `96×96` Fine shorelines) with `C1`-smooth Stokes wave peaking, curvature-gated storm whitecaps across all LOD tiers, persistent beach swash foam, bow/wake whitewater with velocity-inherited bow spray, bilinear biome color blending, and dry-hull interior masking.
-- **Spatial Moving Weather & Storms:** Independent `Cyclone`, `SquallLine`, and `Doldrums` systems that drift, intensify over open ocean, decay over land, drive forerunner swells, and render local sky darkening, horizon storm walls, roof-clamped rain curtains, ship-frame hull rain splats, cabin/hatch-muffled weather audio, physical wind telltales (wind-sock banners, swinging lanterns/chains/bells, wind-bent campfire smoke), and a compass/vessel weather HUD.
-- **Buoyancy, Flooding & Hull Hydrodynamics:** Exposed-surface Archimedes buoyancy, 3D interior dry compartments, breach flooding and bucket bailing, voxel bow bluntness & keel $L/B$ tracking, and forward-gated hydroplaning/hydrofoiling.
-- **Propulsion, Redstone & Control:** Internal vessel redstone circuits (including wall- and ceiling-mounted redstone dust), `Grindstone` / `Lightning Rod` water props, `Aero-Lightning Rod` / `End Rod` air props with realistic slip ceilings, `Fence Gate` rudders, `Lift Balloons`, `Trim Ballast`, and `Wool` / `Carpet` / `Banner` sails.
-- **Anchors, Mooring & Tow Lines:** Independent multi-point `Ship's Anchor` tethers (`Anchor Block` + master helm redstone control) and `Lead`-based dock mooring & ship-to-ship towing with `rapier3d` vessel-to-vessel collisions.
-- **Ship-Local Deck Physics:** Swept-AABB walking (`2×1` corridors, `1×1` gaps, `0.60m` step-up), Coulomb deck friction ($\mu_s = 0.72$), hull ladders with non-blocking interaction raycasts, sneak-edge protection, ship-yaw camera carry, smooth `1.25`-block boarding/disembarking, and deck-riding mobs & dropped items.
+- **Voxel Vessels (`Physics Helm`):** Turn any connected build up to `4,096` blocks (`±24` radius) into a working ship, submarine, or airship. Place or break blocks live while moving, or pack the whole vessel into a barrel platform (`Shift + Right-click` the helm twice with an Axe or Pickaxe).
+- **Dynamic Oceans & Canals:** Multi-tier shallow-water waves with realistic bow wakes, shore surf, storm swells, whitecaps, dry-hull water masking (including bottom-open diving bells), and sea-connected canal filling.
+- **Moving Weather & Storms:** Multi-day weather patterns and daily heating/cooling cycles spawn moving cyclones, squalls, cold fronts, supercells, and calm doldrums. Experience local storm skies, snow, hail, desert dust storms, smooth coastline transitions, roof-sheltered rain, muffled cabin audio, wind-bent campfire smoke, swaying lanterns/banners, and a compass weather HUD. Sleeping through the night advances the weather.
+- **Buoyancy, Flooding & Collision Damage:** Real Archimedes buoyancy with 3D dry compartments and diving-bell air pockets. Forgiving, material-aware collision damage lets wood hulls maroon safely on sandbars while high-speed rock or ship strikes crack blocks, drop items, and flood breached compartments—unless cushioned by **Dried Kelp**, **Hay Bale**, **Slime**, or **Honey** tugboat bumpers.
+- **Vanilla Blocks & Farm Barges Aboard:** Use Double Chests, Barrels, Shulker Boxes, Ender Chests, Furnaces, Blast Furnaces, Smokers, Brewing Stands, Beds (including vessel respawn), Workstations, Signs, Jukeboxes, Campfires, Note Blocks, Cauldrons, Bells, Composters, Cake, Candles, TNT, and shipboard **Farmland/Crops** (hydrated by 1×1 sealed basins or open moon pools)—with recipe book unlocks and advancements. (**Experimental:** Hoppers, Dispensers, Droppers, and vessel Pistons are actively evolving.)
+- **Redstone, Propulsion & Controls:** Wire up internal vessel circuits (even on walls and ceilings) using Repeaters, Comparators, Observers, Daylight Detectors, Pressure Plates, Lamps, Doors, and Trapdoors to drive water props, air props, rudders, lift balloons, and trim ballast.
+- **Anchors & Mooring:** Drop individual `Ship's Anchors` (within `22` blocks of ground/water) with visible seabed chains that show slack and tension as you drift or moor with multiple anchors, or tie off to docks and other ships with a `Lead` (click either the dock post or the vessel first).
+- **In-World Guidebooks:** Find **The Mariner's Handbook** (shipwrecks, buried treasure, Fisherman/Cartographer trades) and **The Skywright's Field Manual** (pillager outposts, cartographer/dungeon chests, Cartographer/Librarian trades).
+- **Ship-Local Deck Physics & Maps:** Walk, jump, climb ladders, sleep, and fight smoothly on moving, rolling decks with ship-frame mobs, dropped items, live ship markers on maps, and safe reconnect/load-in anchoring.
 
 ## Mod Blocks (`Functional Blocks` Tab)
 
@@ -31,37 +35,43 @@ For full technical details, formulas, and block tables, see [WIKI.md](WIKI.md).
 1. **Build a hull or airframe:** Place a **Physics Helm** (`mc-phy:physics_helm`) on your connected structure (up to `4,096` blocks within `±24` blocks).
 2. **Add propulsion & steering:**
    - **Watercraft:** Mount submerged `Grindstone` or `Lightning Rod` propellers and a `Fence Gate` rudder, wired to a `Lever`, `Button`, `Lectern`, or lit `Furnace` via Redstone Dust (wall/ceiling mounting supported on vessels).
-   - **Airships:** Add `Lift Balloons` (`mc-phy:lift_balloon`) and `Aero-Lightning Rods` (`mc-phy:aero_rod`) or `End Rods`.
+   - **Airships:** Add `Lift Balloons` (`mc-phy:lift_balloon`) and `Aero-Lightning Rods` (`mc-phy:aero_rod`).
    - **Sailing & Mooring:** Add `Wool`/`Carpet`/`Banner` sails, `Ship's Anchors` (`mc-phy:anchor_block`), and tie off to dock fences or other ships with a `Lead` (`Shift + Right-click` with an empty hand or `Shears` to untie).
 3. **Assemble & sail:** Right-click the `Physics Helm` to assemble. Hold a **Compass** (or stand aboard) to view the wind, barometer, and vessel HUD.
 4. **Dismantle:** `Shift + Right-click` the `Physics Helm` twice within 3s using an Axe or Pickaxe to return it to a barrel platform.
 
 ## Client, Server & Platform Support
 
-- **Single Universal JAR:** Works on both singleplayer/multiplayer clients and dedicated servers (`environment: *`). Pure multiplayer clients do not require a local native binary when connecting to a remote server.
-- **Native Libraries:** Bundles Rust FFM native libraries under `natives/<os>-<arch>/` for Linux (`x86_64`, `aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`).
+- **Single Universal JAR:** Works on both clients and dedicated servers (`environment: *`).
+- **How Native Physics Loading Works:** The Rust physics, wave, and weather core (`PhysicsNative`) is only loaded on the server side (`PhysicsWorldManager` / `PhysicsHelmBlock`). If you connect to a remote server, your client never loads the native binary—it only renders synced state from the server. Singleplayer and LAN hosts run an integrated server locally, so they do use the bundled native library.
+- **Bundled Native Libraries:** The release JAR includes prebuilt Rust natives under `natives/<os>-<arch>/` for Linux (`x86_64`, `aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`).
 - **World Preset:** Includes the **Maritime Continents** (`mc-phy:maritime`) worldgen preset for large oceans and archipelagos.
 
-## Weather Commands
+## Commands
+
+Primary root is `/daf` (`/mcphy` is registered as an alias):
 
 ```text
-/mcphy weather status
-/mcphy weather clear
-/mcphy weather wind <angleDeg> [breeze]
-/mcphy weather spawn cyclone [radius] [intensity]
-/mcphy weather spawn squall [radius] [intensity]
-/mcphy weather spawn doldrums [radius] [intensity]
+/daf weather status
+/daf weather clear
+/daf weather reset
+/daf weather wind <angleDeg> <breeze>
+/daf weather spawn <high_pressure|doldrums|squall|cyclone|fair_cumulus|cold_front|supercell|super_cyclone> [distance] [intensity] [radius] [halfLength] [speed]
+/daf weather place <high_pressure|doldrums|squall|cyclone|fair_cumulus|cold_front|supercell|super_cyclone> <x> <z> [intensity] [radius] [halfLength] [vx] [vz]
+/daf weather edit <id> <pos <x> <z> | vel <vx> <vz> | radius <r> | length <halfLength> | intensity <val>>
+/daf weather remove <id>
+/daf perf <on|off|status>
+/daf outline <on|off|status>
 ```
 
 ## Building & Testing
 
 - **Requirements:** Java 25, Rust toolchain (`cargo`), Gradle.
-- **Build mod (compiles Rust native library + Fabric jar):**
+- **Dev CLI:**
   ```bash
-  ./gradlew build
+  ./dev build     # Build Rust cdylib + Fabric mod JAR
+  ./dev test      # Run Rust + Java tests
+  ./dev client    # Launch Fabric dev client
   ```
-- **Run Rust physics unit tests:**
-  ```bash
-  cargo test --manifest-path rust/Cargo.toml
-  ```
+- **Manual commands:** `./gradlew build` and `cargo test --manifest-path rust/Cargo.toml`.
 - **Target Versions (`gradle.properties`):** Minecraft `26.3`, Fabric Loader `0.20.1`, Fabric API `0.169.0+26.3`.

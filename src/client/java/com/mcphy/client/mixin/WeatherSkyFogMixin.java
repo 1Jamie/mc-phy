@@ -43,17 +43,38 @@ public abstract class WeatherSkyFogMixin {
 
 		Vec3 pos = camera.position();
 		Vec3 look = mc.player.getLookAngle();
-		float rain = WeatherClientState.getLocalRain();
-		float thunder = WeatherClientState.getLocalThunder();
+		float rain = WeatherClientState.getNormalizedRain();
+		float thunder = WeatherClientState.getNormalizedThunder();
 		float horizonStorm = WeatherClientState.getHorizonStormFactor(
 			(float) pos.x, (float) pos.z, (float) look.x, (float) look.z
 		);
 		float doldrums = WeatherClientState.getDoldrumsFactor((float) pos.x, (float) pos.z);
 		float eye = WeatherClientState.getCycloneEyeFactor((float) pos.x, (float) pos.z);
 		int domKind = WeatherClientState.getDominantCellKind((float) pos.x, (float) pos.z);
+		float fogDensity = WeatherClientState.getFogDensity();
+		float localTemp = WeatherClientState.getLocalTemp();
+		float windSpeed = WeatherClientState.getWindSpeedHoriz();
+
+		// Desert / arid high-wind dust haze blended smoothly across coastlines via aridFactor
+		float aridFactor = WeatherClientState.getAridFactor();
+		if (aridFactor > 0.02f && localTemp > 1.20f && windSpeed > 7.5f && rain < 0.35f) {
+			float dust = Math.min(0.65f, (windSpeed - 7.5f) * 0.08f) * aridFactor;
+			float dustScale = Math.max(0.38f, 1.0f - dust * 0.45f);
+			fog.environmentalStart *= dustScale;
+			fog.environmentalEnd *= dustScale;
+			fog.color.set(
+				Math.min(1.0f, fog.color.x * (1.0f - 0.15f * aridFactor) + dust * 0.42f),
+				Math.min(1.0f, fog.color.y * (1.0f - 0.22f * aridFactor) + dust * 0.30f),
+				Math.min(1.0f, fog.color.z * (1.0f - 0.35f * aridFactor) + dust * 0.14f),
+				fog.color.w
+			);
+			if (aridFactor > 0.90f) {
+				return;
+			}
+		}
 
 		// Doldrums: warm, pale humid haze even with zero rain
-		if (doldrums > 0.05f && rain < 0.2f) {
+		if (doldrums > 0.05f && rain < 0.2f && fogDensity < 0.15f) {
 			float haze = doldrums * 0.32f;
 			fog.environmentalStart *= (1.0f - haze * 0.35f);
 			fog.environmentalEnd *= (1.0f - haze * 0.25f);
@@ -66,18 +87,19 @@ public abstract class WeatherSkyFogMixin {
 			return;
 		}
 
-		float density = Math.min(1.0f, rain * 0.65f + thunder * 0.35f + horizonStorm * 0.45f + eye * 0.30f);
+		float density = Math.min(1.0f, rain * 0.65f + thunder * 0.35f + horizonStorm * 0.45f + eye * 0.30f + fogDensity * 0.55f);
 		if (density <= 0.02f) {
 			return;
 		}
 
-		float distScale = 1.0f - 0.58f * Math.min(1.0f, rain * 0.75f + thunder * 0.35f);
+		float distScale = 1.0f - 0.58f * Math.min(1.0f, rain * 0.75f + thunder * 0.35f + fogDensity * 0.60f);
 		// In a Cyclone eye, push fog slightly outward while keeping the surrounding eyewall dark
 		if (eye > 0.1f) {
 			distScale = Math.max(distScale, 0.72f);
 		}
-		fog.environmentalStart *= distScale;
-		fog.environmentalEnd *= Math.max(0.32f, distScale);
+		float effectiveScale = Math.max(0.32f, distScale);
+		fog.environmentalStart *= effectiveScale;
+		fog.environmentalEnd *= effectiveScale;
 
 		float dark = 1.0f - (0.38f * rain + 0.25f * thunder + 0.32f * horizonStorm + 0.22f * eye);
 		dark = Math.max(0.26f, dark);

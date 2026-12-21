@@ -43,10 +43,104 @@ public final class DeckCollisionHandler {
 	private static final Map<UUID, AnchorState> SERVER_ANCHORS = new HashMap<>();
 	private static final Map<UUID, AnchorState> CLIENT_ANCHORS = new HashMap<>();
 	private static final Map<UUID, AnchorState> ENTITY_ANCHORS = new HashMap<>();
+	private static final Map<UUID, AnchorState> CLIENT_ENTITY_ANCHORS = new HashMap<>();
 	private static final Map<UUID, SavedAnchor> SAVED_ANCHORS = new HashMap<>();
 	private static final Map<UUID, SavedAnchor> PENDING_REATTACH = new HashMap<>();
+	private static final Map<UUID, SavedAnchor> SAVED_ENTITY_ANCHORS = new HashMap<>();
+	private static final Map<UUID, SavedAnchor> PENDING_ENTITY_REATTACH = new HashMap<>();
 	private static final Map<UUID, double[]> VESSEL_POSITIONS = new HashMap<>();
+	private static final Map<UUID, VesselSleepState> SLEEPING_ON_VESSEL = new java.util.concurrent.ConcurrentHashMap<>();
 	private static Path anchorSavePath;
+
+	private static final class VesselSleepState {
+		final UUID vesselUuid;
+		final short headLx;
+		final short headLy;
+		final short headLz;
+		final Direction localFacing;
+
+		VesselSleepState(UUID vesselUuid, short headLx, short headLy, short headLz, Direction localFacing) {
+			this.vesselUuid = vesselUuid;
+			this.headLx = headLx;
+			this.headLy = headLy;
+			this.headLz = headLz;
+			this.localFacing = localFacing;
+		}
+	}
+
+	public static Vec3 startVesselSleep(
+		ServerPlayer player,
+		PhysicsVesselEntity vessel,
+		short headLx,
+		short headLy,
+		short headLz,
+		Direction localFacing
+	) {
+		SLEEPING_ON_VESSEL.put(player.getUUID(), new VesselSleepState(vessel.getUUID(), headLx, headLy, headLz, localFacing));
+		bindPlayerToVessel(player, vessel);
+		Vector3f com = vessel.getComLocal();
+		Vector3f off = new Vector3f(headLx - com.x, headLy + 0.1875f - com.y, headLz - com.z)
+			.rotate(vessel.getRotation());
+		Vec3 headWorld = new Vec3(vessel.getX() + off.x, vessel.getY() + off.y, vessel.getZ() + off.z);
+		player.setPos(headWorld.x, headWorld.y, headWorld.z);
+		return headWorld;
+	}
+
+	public static void stopVesselSleep(Entity entity) {
+		if (entity != null) {
+			SLEEPING_ON_VESSEL.remove(entity.getUUID());
+		}
+	}
+
+	public static boolean isSleepingOnVessel(Entity entity) {
+		return entity != null && SLEEPING_ON_VESSEL.containsKey(entity.getUUID());
+	}
+
+	public static Direction getSleepingBedOrientation(Entity entity) {
+		if (entity == null) {
+			return null;
+		}
+		VesselSleepState state = SLEEPING_ON_VESSEL.get(entity.getUUID());
+		if (state != null && entity.level() instanceof ServerLevel sl) {
+			for (PhysicsVesselEntity v : sl.getEntitiesOfClass(PhysicsVesselEntity.class, entity.getBoundingBox().inflate(8.0))) {
+				if (v.getUUID().equals(state.vesselUuid)) {
+					Vector3f localDir = new Vector3f(state.localFacing.getStepX(), 0.0f, state.localFacing.getStepZ());
+					localDir.rotate(v.getRotation());
+					return Direction.getApproximateNearest(localDir.x, 0.0, localDir.z);
+				}
+			}
+		}
+		if (entity.level().isClientSide() && entity instanceof Player pl && pl.isSleeping()) {
+			for (PhysicsVesselEntity v : entity.level().getEntitiesOfClass(PhysicsVesselEntity.class, entity.getBoundingBox().inflate(4.0))) {
+				Vector3f com = v.getComLocal();
+				Quaternionf rot = v.getRotation();
+				double bestD2 = 9.0;
+				Direction bestDir = null;
+				Vector3f tmp = new Vector3f();
+				for (com.mcphy.network.ModPayloads.VoxelEntry ve : v.getVoxels()) {
+					var bs = net.minecraft.world.level.block.Block.stateById(ve.blockStateId());
+					if (bs.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+						&& bs.getValue(net.minecraft.world.level.block.BedBlock.PART) == net.minecraft.world.level.block.state.properties.BedPart.HEAD) {
+						tmp.set(ve.lx() - com.x, ve.ly() - com.y, ve.lz() - com.z).rotate(rot);
+						double dx = (v.getX() + tmp.x) - entity.getX();
+						double dy = (v.getY() + tmp.y) - entity.getY();
+						double dz = (v.getZ() + tmp.z) - entity.getZ();
+						double d2 = dx * dx + dy * dy + dz * dz;
+						if (d2 < bestD2) {
+							bestD2 = d2;
+							Direction f = bs.getValue(net.minecraft.world.level.block.BedBlock.FACING);
+							tmp.set(f.getStepX(), 0.0f, f.getStepZ()).rotate(rot);
+							bestDir = Direction.getApproximateNearest(tmp.x, 0.0, tmp.z);
+						}
+					}
+				}
+				if (bestDir != null) {
+					return bestDir;
+				}
+			}
+		}
+		return null;
+	}
 
 	private static final class AnchorState {
 		long bodyId;
@@ -54,6 +148,9 @@ public final class DeckCollisionHandler {
 		int ticksAnchored;
 		int missedTicks;
 		int groundedGraceTicks;
+		int postReattachHoldTicks;
+		boolean originalNoGravity;
+		final Vector3f savedLocal = new Vector3f();
 		final Vector3f lastVesselPos = new Vector3f();
 		final Quaternionf lastVesselRot = new Quaternionf();
 		final Vector3f lastPlayerPos = new Vector3f();
@@ -91,6 +188,8 @@ public final class DeckCollisionHandler {
 		ENTITY_ANCHORS.clear();
 		SAVED_ANCHORS.clear();
 		PENDING_REATTACH.clear();
+		SAVED_ENTITY_ANCHORS.clear();
+		PENDING_ENTITY_REATTACH.clear();
 		VESSEL_POSITIONS.clear();
 		anchorSavePath = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("mc-phy-player-anchors.properties");
 		loadAnchorsFromDisk();
@@ -103,18 +202,39 @@ public final class DeckCollisionHandler {
 		for (ServerPlayer player : server.getPlayerList().getPlayers()) {
 			snapshotPlayerAnchor(player, vessels);
 		}
+		snapshotAllEntityAnchors(server, vessels);
 		saveAnchorsToDisk();
 		SERVER_ANCHORS.clear();
 		ENTITY_ANCHORS.clear();
 		PENDING_REATTACH.clear();
+		PENDING_ENTITY_REATTACH.clear();
+	}
+
+	public static void autosaveAnchors(MinecraftServer server, Collection<PhysicsVesselEntity> vessels) {
+		for (PhysicsVesselEntity v : vessels) {
+			VESSEL_POSITIONS.put(v.getUUID(), new double[]{v.getX(), v.getY(), v.getZ()});
+		}
+		for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+			if (!PENDING_REATTACH.containsKey(player.getUUID())) {
+				snapshotPlayerAnchor(player, vessels);
+			}
+		}
+		snapshotAllEntityAnchors(server, vessels);
+		saveAnchorsToDisk();
 	}
 
 	public static void onPlayerDisconnect(ServerPlayer player, Collection<PhysicsVesselEntity> vessels) {
 		SavedAnchor pending = PENDING_REATTACH.remove(player.getUUID());
 		if (pending != null) {
 			player.setNoGravity(pending.originalNoGravity);
-		} else if (!snapshotPlayerAnchor(player, vessels)) {
-			SAVED_ANCHORS.remove(player.getUUID());
+		} else {
+			AnchorState active = SERVER_ANCHORS.get(player.getUUID());
+			if (active != null && active.postReattachHoldTicks > 0) {
+				player.setNoGravity(active.originalNoGravity);
+			}
+			if (!snapshotPlayerAnchor(player, vessels)) {
+				SAVED_ANCHORS.remove(player.getUUID());
+			}
 		}
 		SERVER_ANCHORS.remove(player.getUUID());
 		saveAnchorsToDisk();
@@ -125,7 +245,7 @@ public final class DeckCollisionHandler {
 		if (saved == null) {
 			return;
 		}
-		saved.ticksRemaining = 60;
+		saved.ticksRemaining = 200;
 		saved.originalNoGravity = player.isNoGravity();
 		PENDING_REATTACH.put(player.getUUID(), saved);
 		if (!tryReattachPlayer(player, saved, vessels, player.level())) {
@@ -133,16 +253,201 @@ public final class DeckCollisionHandler {
 		}
 	}
 
+	public static void onEntityLoad(Entity entity, ServerLevel level) {
+		if (entity == null || entity instanceof Player || entity instanceof PhysicsVesselEntity) {
+			return;
+		}
+		SavedAnchor saved = SAVED_ENTITY_ANCHORS.get(entity.getUUID());
+		if (saved == null) {
+			return;
+		}
+		saved.ticksRemaining = 200;
+		saved.originalNoGravity = entity.isNoGravity();
+		PENDING_ENTITY_REATTACH.put(entity.getUUID(), saved);
+		entity.setNoGravity(true);
+		entity.setDeltaMovement(Vec3.ZERO);
+		entity.setOnGround(true);
+		entity.fallDistance = 0.0f;
+		entity.setPos(
+			saved.lastVesselX + saved.localX,
+			saved.lastVesselY + saved.localY + 0.05,
+			saved.lastVesselZ + saved.localZ
+		);
+	}
+
+	public static void onEntityUnload(Entity entity) {
+		if (entity == null || entity instanceof Player || entity instanceof PhysicsVesselEntity) {
+			return;
+		}
+		AnchorState state = ENTITY_ANCHORS.remove(entity.getUUID());
+		if (state == null || state.vesselUuid == null) {
+			return;
+		}
+		if (state.postReattachHoldTicks > 0) {
+			entity.setNoGravity(state.originalNoGravity);
+		}
+		Quaternionf invRot = new Quaternionf(state.lastVesselRot).invert();
+		Vector3f local = new Vector3f(
+			(float) (entity.getX() - state.lastVesselPos.x),
+			(float) (entity.getY() - state.lastVesselPos.y),
+			(float) (entity.getZ() - state.lastVesselPos.z)
+		).rotate(invRot);
+		SAVED_ENTITY_ANCHORS.put(
+			entity.getUUID(),
+			new SavedAnchor(state.vesselUuid, local.x, local.y, local.z,
+				state.lastVesselPos.x, state.lastVesselPos.y, state.lastVesselPos.z)
+		);
+	}
+
+	private static void snapshotAllEntityAnchors(MinecraftServer server, Collection<PhysicsVesselEntity> vessels) {
+		for (var entry : ENTITY_ANCHORS.entrySet()) {
+			UUID eid = entry.getKey();
+			AnchorState state = entry.getValue();
+			if (state == null || state.vesselUuid == null) {
+				continue;
+			}
+			Entity e = null;
+			for (ServerLevel lvl : server.getAllLevels()) {
+				e = lvl.getEntity(eid);
+				if (e != null) {
+					break;
+				}
+			}
+			if (e == null || !e.isAlive()) {
+				continue;
+			}
+			PhysicsVesselEntity vMatch = null;
+			for (PhysicsVesselEntity v : vessels) {
+				if (v.getUUID().equals(state.vesselUuid)) {
+					vMatch = v;
+					break;
+				}
+			}
+			Vector3f vPos = vMatch != null
+				? new Vector3f((float) vMatch.getX(), (float) vMatch.getY(), (float) vMatch.getZ())
+				: state.lastVesselPos;
+			Quaternionf invRot = new Quaternionf(vMatch != null ? vMatch.getRotation() : state.lastVesselRot).invert();
+			Vector3f local = new Vector3f(
+				(float) (e.getX() - vPos.x),
+				(float) (e.getY() - vPos.y),
+				(float) (e.getZ() - vPos.z)
+			).rotate(invRot);
+			SAVED_ENTITY_ANCHORS.put(
+				eid,
+				new SavedAnchor(state.vesselUuid, local.x, local.y, local.z, vPos.x, vPos.y, vPos.z)
+			);
+			VESSEL_POSITIONS.put(state.vesselUuid, new double[]{vPos.x, vPos.y, vPos.z});
+		}
+	}
+
 	public static void tickPendingReattachStart(ServerLevel level, Collection<PhysicsVesselEntity> vessels) {
-		if (PENDING_REATTACH.isEmpty()) {
+		if (!PENDING_ENTITY_REATTACH.isEmpty()) {
+			var it = PENDING_ENTITY_REATTACH.entrySet().iterator();
+			while (it.hasNext()) {
+				var entry = it.next();
+				UUID eid = entry.getKey();
+				SavedAnchor pending = entry.getValue();
+				Entity e = level.getEntity(eid);
+				if (e == null || !e.isAlive()) {
+					pending.ticksRemaining--;
+					if (pending.ticksRemaining <= 0) {
+						it.remove();
+					}
+					continue;
+				}
+				PhysicsVesselEntity target = null;
+				for (PhysicsVesselEntity v : vessels) {
+					if (!v.isRemoved() && v.getUUID().equals(pending.vesselUuid) && !v.getVoxels().isEmpty()) {
+						target = v;
+						break;
+					}
+				}
+				if (target == null) {
+					e.setNoGravity(true);
+					e.setDeltaMovement(Vec3.ZERO);
+					e.setOnGround(true);
+					e.fallDistance = 0.0f;
+					e.setPos(
+						pending.lastVesselX + pending.localX,
+						pending.lastVesselY + pending.localY + 0.05,
+						pending.lastVesselZ + pending.localZ
+					);
+					pending.ticksRemaining--;
+					if (pending.ticksRemaining <= 0) {
+						e.setNoGravity(pending.originalNoGravity);
+						it.remove();
+						SAVED_ENTITY_ANCHORS.remove(eid);
+					}
+					continue;
+				}
+				Vector3f worldOffset = new Vector3f(pending.localX, pending.localY, pending.localZ).rotate(target.getRotation());
+				double wx = target.getX() + worldOffset.x;
+				double wy = target.getY() + worldOffset.y + 0.05;
+				double wz = target.getZ() + worldOffset.z;
+				e.setNoGravity(true);
+				e.setDeltaMovement(Vec3.ZERO);
+				e.setOnGround(true);
+				e.fallDistance = 0.0f;
+				e.setPos(wx, wy, wz);
+				AnchorState state = new AnchorState();
+				state.bodyId = target.getBodyId();
+				state.vesselUuid = target.getUUID();
+				state.ticksAnchored = 3;
+				state.postReattachHoldTicks = 8;
+				state.originalNoGravity = pending.originalNoGravity;
+				state.savedLocal.set(pending.localX, pending.localY, pending.localZ);
+				state.lastVesselPos.set((float) target.getX(), (float) target.getY(), (float) target.getZ());
+				state.lastVesselRot.set(target.getRotation());
+				state.lastPlayerPos.set((float) wx, (float) wy, (float) wz);
+				ENTITY_ANCHORS.put(eid, state);
+				it.remove();
+				SAVED_ENTITY_ANCHORS.remove(eid);
+			}
+		}
+		if (PENDING_REATTACH.isEmpty() && SERVER_ANCHORS.isEmpty()) {
 			return;
 		}
 		for (ServerPlayer player : level.players()) {
 			SavedAnchor pending = PENDING_REATTACH.get(player.getUUID());
-			if (pending != null && !tryReattachPlayer(player, pending, vessels, level)) {
-				holdPendingPlayer(player, pending);
+			if (pending != null) {
+				if (!tryReattachPlayer(player, pending, vessels, level)) {
+					holdPendingPlayer(player, pending);
+				}
+				continue;
+			}
+			AnchorState anchor = SERVER_ANCHORS.get(player.getUUID());
+			if (anchor != null && anchor.postReattachHoldTicks > 0) {
+				holdPostReattachPlayer(player, anchor, vessels);
 			}
 		}
+	}
+
+	private static void holdPostReattachPlayer(ServerPlayer player, AnchorState anchor, Collection<PhysicsVesselEntity> vessels) {
+		PhysicsVesselEntity vessel = findVesselByUuid(vessels, anchor.vesselUuid);
+		if (vessel == null) {
+			return;
+		}
+		Vector3f worldOffset = new Vector3f(anchor.savedLocal).rotate(vessel.getRotation());
+		double wx = vessel.getX() + worldOffset.x;
+		double wy = vessel.getY() + worldOffset.y + 0.05;
+		double wz = vessel.getZ() + worldOffset.z;
+		player.setNoGravity(true);
+		player.setOnGround(true);
+		player.fallDistance = 0.0f;
+		var lv = vessel.getLinVel();
+		player.setDeltaMovement(lv.x * 0.05, Math.max(0.0, lv.y * 0.05), lv.z * 0.05);
+		if (anchor.postReattachHoldTicks == 7) {
+			vessel.syncToPlayer(player);
+		}
+		if (player.distanceToSqr(wx, wy, wz) > 1e-4) {
+			player.setPos(wx, wy, wz);
+			player.connection.teleport(wx, wy, wz, player.getYRot(), player.getXRot());
+			vessel.syncToPlayer(player);
+		}
+		anchor.lastVesselPos.set((float) vessel.getX(), (float) vessel.getY(), (float) vessel.getZ());
+		anchor.lastVesselRot.set(vessel.getRotation());
+		anchor.lastPlayerPos.set((float) player.getX(), (float) player.getY(), (float) player.getZ());
+		player.connection.send(new ClientboundSetEntityMotionPacket(player));
 	}
 
 	private static void holdPendingPlayer(ServerPlayer player, SavedAnchor pending) {
@@ -212,6 +517,23 @@ public final class DeckCollisionHandler {
 					}
 				} catch (Exception ignored) {
 				}
+			} else if (key.startsWith("e.")) {
+				try {
+					UUID entityId = UUID.fromString(key.substring(2));
+					String[] parts = props.getProperty(key).split(",");
+					if (parts.length == 7) {
+						SAVED_ENTITY_ANCHORS.put(entityId, new SavedAnchor(
+							UUID.fromString(parts[0]),
+							Float.parseFloat(parts[1]),
+							Float.parseFloat(parts[2]),
+							Float.parseFloat(parts[3]),
+							Double.parseDouble(parts[4]),
+							Double.parseDouble(parts[5]),
+							Double.parseDouble(parts[6])
+						));
+					}
+				} catch (Exception ignored) {
+				}
 			} else if (key.startsWith("v.")) {
 				try {
 					UUID vesselId = UUID.fromString(key.substring(2));
@@ -238,6 +560,14 @@ public final class DeckCollisionHandler {
 			SavedAnchor sa = e.getValue();
 			props.setProperty(
 				"p." + e.getKey(),
+				sa.vesselUuid + "," + sa.localX + "," + sa.localY + "," + sa.localZ
+					+ "," + sa.lastVesselX + "," + sa.lastVesselY + "," + sa.lastVesselZ
+			);
+		}
+		for (var e : SAVED_ENTITY_ANCHORS.entrySet()) {
+			SavedAnchor sa = e.getValue();
+			props.setProperty(
+				"e." + e.getKey(),
 				sa.vesselUuid + "," + sa.localX + "," + sa.localY + "," + sa.localZ
 					+ "," + sa.lastVesselX + "," + sa.lastVesselY + "," + sa.lastVesselZ
 			);
@@ -289,7 +619,6 @@ public final class DeckCollisionHandler {
 			}
 		}
 
-		player.setNoGravity(saved.originalNoGravity);
 		vessel.syncToPlayer(player);
 
 		Vector3f worldOffset = new Vector3f(saved.localX, saved.localY, saved.localZ).rotate(vessel.getRotation());
@@ -297,6 +626,7 @@ public final class DeckCollisionHandler {
 		double wy = vessel.getY() + worldOffset.y + 0.05;
 		double wz = vessel.getZ() + worldOffset.z;
 
+		player.setNoGravity(true);
 		player.setDeltaMovement(Vec3.ZERO);
 		player.setOnGround(true);
 		player.fallDistance = 0.0f;
@@ -307,6 +637,9 @@ public final class DeckCollisionHandler {
 		if (anchor != null) {
 			anchor.ticksAnchored = Math.max(anchor.ticksAnchored, 3);
 			anchor.groundedGraceTicks = Math.max(anchor.groundedGraceTicks, 10);
+			anchor.postReattachHoldTicks = 8;
+			anchor.originalNoGravity = saved.originalNoGravity;
+			anchor.savedLocal.set(saved.localX, saved.localY, saved.localZ);
 		}
 
 		PENDING_REATTACH.remove(player.getUUID());
@@ -320,6 +653,37 @@ public final class DeckCollisionHandler {
 		}
 		for (ServerPlayer player : level.players()) {
 			MooringHandler.clearIfNotHoldingLead(player);
+			VesselSleepState sleepState = SLEEPING_ON_VESSEL.get(player.getUUID());
+			if (sleepState != null) {
+				PhysicsVesselEntity sleepVessel = null;
+				for (PhysicsVesselEntity v : vessels) {
+					if (!v.isRemoved() && v.getUUID().equals(sleepState.vesselUuid)) {
+						sleepVessel = v;
+						break;
+					}
+				}
+				if (sleepVessel == null || !player.isSleeping()) {
+					SLEEPING_ON_VESSEL.remove(player.getUUID());
+				} else {
+					Vector3f com = sleepVessel.getComLocal();
+					Vector3f off = new Vector3f(
+						sleepState.headLx - com.x,
+						sleepState.headLy + 0.1875f - com.y,
+						sleepState.headLz - com.z
+					).rotate(sleepVessel.getRotation());
+					double wx = sleepVessel.getX() + off.x;
+					double wy = sleepVessel.getY() + off.y;
+					double wz = sleepVessel.getZ() + off.z;
+					player.setPos(wx, wy, wz);
+					var curSleepPos = player.getSleepingPos();
+					if (curSleepPos.isEmpty() || curSleepPos.get().distToCenterSqr(wx, wy, wz) > 4.0) {
+						player.setSleepingPos(BlockPos.containing(wx, wy, wz));
+					}
+					player.setDeltaMovement(Vec3.ZERO);
+					player.fallDistance = 0.0f;
+					continue;
+				}
+			}
 			SavedAnchor pending = PENDING_REATTACH.get(player.getUUID());
 			if (pending != null) {
 				if (!tryReattachPlayer(player, pending, vessels, level)) {
@@ -333,6 +697,15 @@ public final class DeckCollisionHandler {
 					}
 					continue;
 				}
+			}
+			AnchorState activeAnchor = SERVER_ANCHORS.get(player.getUUID());
+			if (activeAnchor != null && activeAnchor.postReattachHoldTicks > 0) {
+				holdPostReattachPlayer(player, activeAnchor, vessels);
+				activeAnchor.postReattachHoldTicks--;
+				if (activeAnchor.postReattachHoldTicks > 0) {
+					continue;
+				}
+				player.setNoGravity(activeAnchor.originalNoGravity);
 			}
 			if (vessels.isEmpty()) {
 				continue;
@@ -391,6 +764,25 @@ public final class DeckCollisionHandler {
 					continue;
 				}
 				AnchorState anchor = ENTITY_ANCHORS.get(id);
+				if (anchor != null && anchor.postReattachHoldTicks > 0) {
+					Vector3f holdOff = new Vector3f(anchor.savedLocal).rotate(vesselRot);
+					double hwx = vesselPos.x + holdOff.x;
+					double hwy = vesselPos.y + holdOff.y + 0.05;
+					double hwz = vesselPos.z + holdOff.z;
+					e.setNoGravity(true);
+					e.setDeltaMovement(Vec3.ZERO);
+					e.setOnGround(true);
+					e.fallDistance = 0.0f;
+					e.setPos(hwx, hwy, hwz);
+					anchor.lastVesselPos.set(vesselPos);
+					anchor.lastVesselRot.set(vesselRot);
+					anchor.lastPlayerPos.set((float) hwx, (float) hwy, (float) hwz);
+					anchor.postReattachHoldTicks--;
+					if (anchor.postReattachHoldTicks > 0) {
+						continue;
+					}
+					e.setNoGravity(anchor.originalNoGravity);
+				}
 				boolean alreadyBound = anchor != null && anchor.bodyId == vessel.getBodyId();
 				boolean swimmingOutside = e.isInWater() && !isInsideDryHull(e);
 				if (alreadyBound && !swimmingOutside) {
@@ -421,6 +813,7 @@ public final class DeckCollisionHandler {
 
 				float halfW = Math.min(0.40f, Math.max(0.12f, e.getBbWidth() * 0.5f));
 				float entHeight = Math.max(0.25f, e.getBbHeight());
+				float fallSlack = Math.max(0.65f, (float) (-e.getDeltaMovement().y) + 0.50f);
 				boolean onDeck = false;
 				float bestTop = Float.NEGATIVE_INFINITY;
 				for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
@@ -442,7 +835,7 @@ public final class DeckCollisionHandler {
 					float vTop = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
 					if (e.getDeltaMovement().y <= 0.15
 						&& localPos.y <= vTop + 0.25f
-						&& localPos.y >= vTop - 0.60f
+						&& localPos.y >= vTop - fallSlack
 						&& vTop > bestTop) {
 						bestTop = vTop;
 						onDeck = true;
@@ -454,7 +847,12 @@ public final class DeckCollisionHandler {
 				if (onDeck) {
 					localPos.y = bestTop;
 					Vec3 ev = e.getDeltaMovement();
-					if (ev.y < 0.0) {
+					if (!alreadyBound && e instanceof net.minecraft.world.entity.item.ItemEntity) {
+						var lv = vessel.getLinVel();
+						e.setDeltaMovement((ev.x - lv.x * 0.05) * 0.5, 0.0, (ev.z - lv.z * 0.05) * 0.5);
+						e.needsSync = true;
+						level.getChunkSource().sendToTrackingPlayers(e, new ClientboundSetEntityMotionPacket(e));
+					} else if (ev.y < 0.0) {
 						e.setDeltaMovement(ev.x, 0.0, ev.z);
 					}
 					e.setOnGround(true);
@@ -511,6 +909,114 @@ public final class DeckCollisionHandler {
 			}
 		}
 		ENTITY_ANCHORS.entrySet().removeIf(entry -> !seen.contains(entry.getKey()));
+	}
+
+	public static void tickClientItems(net.minecraft.world.level.Level level, Player player) {
+		if (level == null || player == null) {
+			return;
+		}
+		List<PhysicsVesselEntity> nearbyVessels = level.getEntitiesOfClass(
+			PhysicsVesselEntity.class,
+			player.getBoundingBox().inflate(64.0)
+		);
+		if (nearbyVessels.isEmpty()) {
+			CLIENT_ENTITY_ANCHORS.clear();
+			return;
+		}
+		java.util.Set<UUID> seen = new java.util.HashSet<>();
+		for (PhysicsVesselEntity vessel : nearbyVessels) {
+			if (vessel.getVoxels().isEmpty()) {
+				continue;
+			}
+			List<net.minecraft.world.entity.item.ItemEntity> items = level.getEntitiesOfClass(
+				net.minecraft.world.entity.item.ItemEntity.class,
+				vessel.getBoundingBox().inflate(1.25),
+				Entity::isAlive
+			);
+			if (items.isEmpty()) {
+				continue;
+			}
+			Vector3f vesselPos = new Vector3f((float) vessel.getX(), (float) vessel.getY(), (float) vessel.getZ());
+			Quaternionf vesselRot = new Quaternionf(vessel.getRotation());
+			Quaternionf invRot = new Quaternionf(vesselRot).invert();
+			Vector3f com = vessel.getComLocal();
+			for (net.minecraft.world.entity.item.ItemEntity item : items) {
+				UUID id = item.getUUID();
+				if (!seen.add(id)) {
+					continue;
+				}
+				AnchorState anchor = CLIENT_ENTITY_ANCHORS.get(id);
+				boolean alreadyBound = anchor != null && anchor.bodyId == vessel.getBodyId();
+				if (alreadyBound && !(item.isInWater() && !isInsideDryHull(item))) {
+					Quaternionf invLastRot = new Quaternionf(anchor.lastVesselRot).invert();
+					Vector3f prevLocal = new Vector3f(anchor.lastPlayerPos).sub(anchor.lastVesselPos).rotate(invLastRot);
+					Vector3f carriedWorld = new Vector3f(prevLocal).rotate(vesselRot).add(vesselPos);
+					Vector3f shipDelta = carriedWorld.sub(anchor.lastPlayerPos);
+					item.setPos(item.getX() + shipDelta.x, item.getY() + shipDelta.y, item.getZ() + shipDelta.z);
+				}
+				Vector3f localPos = new Vector3f(
+					(float) (item.getX() - vessel.getX()),
+					(float) (item.getY() - vessel.getY()),
+					(float) (item.getZ() - vessel.getZ())
+				).rotate(invRot).add(com);
+				float halfW = 0.125f;
+				float fallSlack = Math.max(0.65f, (float) (-item.getDeltaMovement().y) + 0.50f);
+				boolean onDeck = false;
+				float bestTop = Float.NEGATIVE_INFINITY;
+				for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
+					if ((v.flags() & 1) == 0) {
+						continue;
+					}
+					BlockState bs = Block.stateById(v.blockStateId());
+					var colShape = bs.getCollisionShape(level, BlockPos.ZERO);
+					if (colShape.isEmpty()) {
+						continue;
+					}
+					float minX = (v.lx() - 0.5f) + (float) colShape.min(Direction.Axis.X) - halfW;
+					float maxX = (v.lx() - 0.5f) + (float) colShape.max(Direction.Axis.X) + halfW;
+					float minZ = (v.lz() - 0.5f) + (float) colShape.min(Direction.Axis.Z) - halfW;
+					float maxZ = (v.lz() - 0.5f) + (float) colShape.max(Direction.Axis.Z) + halfW;
+					if (localPos.x < minX || localPos.x > maxX || localPos.z < minZ || localPos.z > maxZ) {
+						continue;
+					}
+					float vTop = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
+					if (item.getDeltaMovement().y <= 0.15
+						&& localPos.y <= vTop + 0.25f
+						&& localPos.y >= vTop - fallSlack
+						&& vTop > bestTop) {
+						bestTop = vTop;
+						onDeck = true;
+					}
+				}
+				if (!onDeck && !alreadyBound) {
+					continue;
+				}
+				if (onDeck) {
+					localPos.y = bestTop;
+					Vec3 ev = item.getDeltaMovement();
+					if (!alreadyBound) {
+						var lv = vessel.getLinVel();
+						item.setDeltaMovement((ev.x - lv.x * 0.05) * 0.5, 0.0, (ev.z - lv.z * 0.05) * 0.5);
+					} else if (ev.y < 0.0) {
+						item.setDeltaMovement(ev.x, 0.0, ev.z);
+					}
+					item.setOnGround(true);
+					item.fallDistance = 0.0f;
+				}
+				Vector3f resolvedWorld = new Vector3f(localPos).sub(com).rotate(vesselRot).add(vesselPos);
+				item.setPos(resolvedWorld.x, resolvedWorld.y, resolvedWorld.z);
+				if (anchor == null) {
+					anchor = new AnchorState();
+					CLIENT_ENTITY_ANCHORS.put(id, anchor);
+				}
+				anchor.bodyId = vessel.getBodyId();
+				anchor.vesselUuid = vessel.getUUID();
+				anchor.lastVesselPos.set(vesselPos);
+				anchor.lastVesselRot.set(vesselRot);
+				anchor.lastPlayerPos.set(resolvedWorld.x, resolvedWorld.y, resolvedWorld.z);
+			}
+		}
+		CLIENT_ENTITY_ANCHORS.entrySet().removeIf(entry -> !seen.contains(entry.getKey()));
 	}
 
 	private static float wrapDegrees(float deg) {
@@ -600,6 +1106,46 @@ public final class DeckCollisionHandler {
 			PhysicsVesselEntity.class,
 			player.getBoundingBox().inflate(48.0)
 		);
+		if (player.isSleeping()) {
+			Vector3f tmp = new Vector3f();
+			for (PhysicsVesselEntity vessel : nearby) {
+				if (vessel.isRemoved() || vessel.getVoxels().isEmpty()
+					|| vessel.distanceToSqr(player) > 36.0 * 36.0) {
+					continue;
+				}
+				Vector3f com = vessel.getComLocal();
+				Quaternionf rot = vessel.getInterpolatedRotation(1.0f, new Quaternionf());
+				double vx = vessel.getInterpolatedX(1.0f);
+				double vy = vessel.getInterpolatedY(1.0f);
+				double vz = vessel.getInterpolatedZ(1.0f);
+				double bestD2 = 16.0;
+				double bestWx = 0.0, bestWy = 0.0, bestWz = 0.0;
+				for (ModPayloads.VoxelEntry ve : vessel.getVoxels()) {
+					var bs = Block.stateById(ve.blockStateId());
+					if (bs.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+						&& bs.getValue(net.minecraft.world.level.block.BedBlock.PART) == net.minecraft.world.level.block.state.properties.BedPart.HEAD) {
+						tmp.set(ve.lx() - com.x, ve.ly() + 0.1875f - com.y, ve.lz() - com.z).rotate(rot);
+						double wx = vx + tmp.x;
+						double wy = vy + tmp.y;
+						double wz = vz + tmp.z;
+						double d2 = player.distanceToSqr(wx, wy, wz);
+						if (d2 < bestD2) {
+							bestD2 = d2;
+							bestWx = wx;
+							bestWy = wy;
+							bestWz = wz;
+						}
+					}
+				}
+				if (bestD2 < 16.0) {
+					player.setPos(bestWx, bestWy, bestWz);
+					player.setDeltaMovement(Vec3.ZERO);
+					player.fallDistance = 0.0f;
+					player.setOnGround(true);
+					return;
+				}
+			}
+		}
 		// Prevent falling through a freshly spawned vessel only during the first second of world load
 		// before entities spawn or VesselSyncPayload populates voxels on the client.
 		if (!CLIENT_ANCHORS.containsKey(player.getUUID()) && player.tickCount <= 20 && player.getDeltaMovement().y <= 0.15) {
@@ -653,7 +1199,7 @@ public final class DeckCollisionHandler {
 			if (boundVessel != null && resolvePlayer(player, boundVessel, anchors)) {
 				return;
 			}
-			return;
+			anchors.remove(player.getUUID());
 		}
 
 		for (PhysicsVesselEntity vessel : vessels) {
@@ -879,12 +1425,26 @@ public final class DeckCollisionHandler {
 
 		Vector3f vesselPos = new Vector3f((float) vessel.getX(), (float) vessel.getY(), (float) vessel.getZ());
 		Quaternionf vesselRot = new Quaternionf(vessel.getRotation());
+		Quaternionf invRot = new Quaternionf(vesselRot).invert();
+		Vector3f com = vessel.getComLocal();
+		Vector3f preCarryLocal = new Vector3f(
+			(float) (player.getX() - vessel.getX()),
+			(float) (player.getY() - vessel.getY()),
+			(float) (player.getZ() - vessel.getZ())
+		).rotate(invRot).add(com);
 
 		// 1. Carry bound players rigidly in the ship's reference frame (even while jumping/stepping),
-		//    unless they are currently swimming in water beside the hull rather than standing on deck.
+		//    unless they are actually swimming beside the hull (not on deck) or standing on world terrain/pier.
 		AnchorState anchor = anchors.get(player.getUUID());
 		boolean alreadyBound = anchor != null && anchor.bodyId == vessel.getBodyId();
-		boolean swimmingOutside = player.isInWater() && !isInsideDryHull(player);
+		boolean hasDeckUnderFeet = hasLocalFloorSupport(player, vessel, preCarryLocal.x, preCarryLocal.y, preCarryLocal.z);
+		boolean swimmingOutside = player.isInWater() && !isInsideDryHull(player) && !hasDeckUnderFeet;
+		boolean onLadderNow = isOnVesselLadder(player);
+		boolean worldFloorUnderFeet = player.level().getBlockCollisions(player, player.getBoundingBox().move(0.0, -0.08, 0.0)).iterator().hasNext();
+		if (alreadyBound && worldFloorUnderFeet && !onLadderNow && !hasDeckUnderFeet) {
+			anchors.remove(player.getUUID());
+			return false;
+		}
 		float worldYDrop = 0.0f;
 		if (alreadyBound && !swimmingOutside) {
 			worldYDrop = Math.max(0.0f, (float) (anchor.lastPlayerPos.y - player.getY()));
@@ -913,7 +1473,9 @@ public final class DeckCollisionHandler {
 			));
 			if (Math.abs(deltaYawDeg) > 1e-4f && Math.abs(deltaYawDeg) < 45.0f) {
 				player.setYRot(player.getYRot() + deltaYawDeg);
-				player.yRotO += deltaYawDeg;
+				if (!player.level().isClientSide()) {
+					player.yRotO += deltaYawDeg;
+				}
 				player.setYHeadRot(player.getYHeadRot() + deltaYawDeg);
 			}
 		}
@@ -921,14 +1483,11 @@ public final class DeckCollisionHandler {
 		// 2. Resolve movement in the ship-local reference frame using 3-axis swept AABB
 		//    (Y -> X -> Z + 0.60m step-up) so 2x1 corridors, 1x1 gaps, stairs, and hatches
 		//    behave identically to world blocks regardless of ship pitch/roll.
-		Quaternionf invRot = new Quaternionf(vesselRot).invert();
-		Vector3f com = vessel.getComLocal();
 		Vector3f curLocal = new Vector3f(
 			(float) (player.getX() - vessel.getX()),
 			(float) (player.getY() - vessel.getY()),
 			(float) (player.getZ() - vessel.getZ())
 		).rotate(invRot).add(com);
-
 		if (!alreadyBound && !isWithinShipEnvelope(player, vessel)) {
 			return false;
 		}
@@ -941,7 +1500,7 @@ public final class DeckCollisionHandler {
 				.rotate(invLastRot)
 				.add(com);
 		} else {
-			boolean allowStepSnap = !swimmingOutside && player.getDeltaMovement().y <= 0.05;
+			boolean allowStepSnap = !swimmingOutside && player.getDeltaMovement().y <= 0.15;
 			startLocal = new Vector3f(curLocal.x, curLocal.y + (allowStepSnap ? 0.35f : 0.0f), curLocal.z);
 		}
 
@@ -993,8 +1552,91 @@ public final class DeckCollisionHandler {
 		rz = zRes[0];
 		boolean hitWallZ = zRes[1] > 0.5f;
 
-		// Standard 0.60m step-up when blocked horizontally while grounded
-		if ((hitWallX || hitWallZ) && (hitFloor || player.onGround())) {
+		// On a ladder in a tight 1x1 hatch, horizontal ship motion (especially 5+ kts) can clip the rim;
+		// align into the open climbable shaft column for both climbing up and descending through the hatch.
+		if (onLadder && dy > 0.0f && hitCeiling) {
+			Vector3f centered = depenetrateLocalXZ(player, vessel, new Vector3f(rx, startLocal.y + dy, rz), playerHeight);
+			float[] retryY = sweepLocalY(player, vessel, centered.x, startLocal.y, centered.z, dy, playerHeight);
+			if (retryY[2] <= 0.5f) {
+				rx = centered.x;
+				rz = centered.z;
+				ry = retryY[0];
+				hitFloor = retryY[1] > 0.5f;
+				hitCeiling = false;
+			} else {
+				float bestD2 = Float.MAX_VALUE;
+				float ladX = rx;
+				float ladZ = rz;
+				boolean foundLadder = false;
+				for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
+					if (Math.abs(rx - v.lx()) <= 0.85f
+						&& Math.abs(rz - v.lz()) <= 0.85f
+						&& startLocal.y + playerHeight >= v.ly() - 0.5f
+						&& startLocal.y <= v.ly() + 0.5f) {
+						BlockState bs = Block.stateById(v.blockStateId());
+						if (bs.is(BlockTags.CLIMBABLE)) {
+							float d2 = (rx - v.lx()) * (rx - v.lx()) + (rz - v.lz()) * (rz - v.lz());
+							if (d2 < bestD2) {
+								bestD2 = d2;
+								ladX = v.lx();
+								ladZ = v.lz();
+								foundLadder = true;
+							}
+						}
+					}
+				}
+				if (foundLadder) {
+					float[] shaftY = sweepLocalY(player, vessel, ladX, startLocal.y, ladZ, dy, playerHeight);
+					if (shaftY[2] <= 0.5f) {
+						rx = ladX;
+						rz = ladZ;
+						ry = shaftY[0];
+						hitFloor = shaftY[1] > 0.5f;
+						hitCeiling = false;
+					}
+				}
+			}
+		} else if (dy < -0.005f && hitFloor) {
+			// Descending into a 1x1 ladder hatch: only align if player is already directly over the
+			// hatch (<= 0.52m from ladder center, or <= 0.75m if already on the ladder) so walking past
+			// a hatch on deck never pulls players sideways into the hole.
+			float xzTol = onLadder ? 0.75f : 0.52f;
+			float bestD2 = Float.MAX_VALUE;
+			float ladX = rx;
+			float ladZ = rz;
+			boolean foundLadder = false;
+			for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
+				if (Math.abs(rx - v.lx()) <= xzTol
+					&& Math.abs(rz - v.lz()) <= xzTol
+					&& v.ly() >= startLocal.y - 1.5f
+					&& v.ly() <= startLocal.y + 0.5f) {
+					BlockState bs = Block.stateById(v.blockStateId());
+					if (bs.is(BlockTags.CLIMBABLE)) {
+						float d2 = (rx - v.lx()) * (rx - v.lx()) + (rz - v.lz()) * (rz - v.lz());
+						if (d2 < bestD2) {
+							bestD2 = d2;
+							ladX = v.lx();
+							ladZ = v.lz();
+							foundLadder = true;
+						}
+					}
+				}
+			}
+			if (foundLadder) {
+				float[] shaftY = sweepLocalY(player, vessel, ladX, startLocal.y, ladZ, dy, playerHeight);
+				if (shaftY[1] <= 0.5f && shaftY[0] < ry - 1e-3f) {
+					rx = ladX;
+					rz = ladZ;
+					ry = shaftY[0];
+					hitFloor = false;
+					hitCeiling = shaftY[2] > 0.5f;
+				}
+			}
+		}
+
+		// Standard 0.60m step-up when blocked horizontally while grounded (skip on ladders so tight
+		// hatch walls never pop a climbing player back onto the upper deck rim)
+		if (!onLadder && (hitWallX || hitWallZ) && (hitFloor || player.onGround())) {
 			float sx = startLocal.x;
 			float sy = ry;
 			float sz = startLocal.z;
@@ -1044,6 +1686,9 @@ public final class DeckCollisionHandler {
 		double moveDz = resolvedWorld.z - player.getZ();
 		if (player.level().noCollision(player, player.getBoundingBox().move(moveDx, moveDy, moveDz))) {
 			player.setPos(resolvedWorld.x, resolvedWorld.y, resolvedWorld.z);
+		} else {
+			// Boat pinched the player against solid world terrain: pop upward onto dock/gunwale or slide laterally
+			tryResolvePinchEscape(player, vessel, resolvedWorld, playerHeight);
 		}
 		if (hitWallX || hitWallZ) {
 			player.horizontalCollision = true;
@@ -1078,6 +1723,15 @@ public final class DeckCollisionHandler {
 			}
 		}
 
+		boolean hasResolvedDeck = hasLocalFloorSupport(player, vessel, resolvedLocal.x, resolvedLocal.y, resolvedLocal.z);
+		boolean supportedByVessel = hitFloor || onLadder || hasResolvedDeck;
+		if (!supportedByVessel && (!alreadyBound || swimmingOutside || worldFloorUnderFeet)) {
+			if (alreadyBound) {
+				anchors.remove(player.getUUID());
+			}
+			return false;
+		}
+
 		if (anchor == null) {
 			anchor = new AnchorState();
 			anchors.put(player.getUUID(), anchor);
@@ -1089,7 +1743,106 @@ public final class DeckCollisionHandler {
 		anchor.groundedGraceTicks = nextGrace;
 		anchor.lastVesselPos.set(vesselPos);
 		anchor.lastVesselRot.set(vesselRot);
-		anchor.lastPlayerPos.set(resolvedWorld.x, resolvedWorld.y, resolvedWorld.z);
+		anchor.lastPlayerPos.set(player.getX(), player.getY(), player.getZ());
+		return true;
+	}
+
+	private static void tryResolvePinchEscape(
+		Player player,
+		PhysicsVesselEntity vessel,
+		Vector3f resolvedWorld,
+		float playerHeight
+	) {
+		Vector3f vPos = new Vector3f((float) vessel.getX(), (float) vessel.getY(), (float) vessel.getZ());
+		Quaternionf invRot = new Quaternionf(vessel.getRotation()).invert();
+		Vector3f com = vessel.getComLocal();
+
+		// Only resolve a pinch if the vessel is actually overlapping the player at their current position.
+		// If the player is already clear of the vessel (e.g. walking into a dock fence near a moored ship),
+		// do nothing so normal world collision stops them without popping onto fences.
+		if (isClearOfVessel(vessel, vPos, invRot, com, player.getX(), player.getY(), player.getZ(), playerHeight)) {
+			return;
+		}
+
+		// 1. Try lateral slide first so the player steps aside along the dock/deck instead of hopping onto fences
+		float[][] offsets = {
+			{0.7f, 0.0f}, {-0.7f, 0.0f}, {0.0f, 0.7f}, {0.0f, -0.7f},
+			{1.4f, 0.0f}, {-1.4f, 0.0f}, {0.0f, 1.4f}, {0.0f, -1.4f}
+		};
+		for (float[] off : offsets) {
+			double tx = player.getX() + off[0];
+			double tz = player.getZ() + off[1];
+			if (isClearOfWorldAndVessel(player, vessel, vPos, invRot, com, tx, player.getY(), tz, playerHeight)) {
+				player.setPos(tx, player.getY(), tz);
+				return;
+			}
+		}
+
+		// 2. Lateral exits blocked: pop upward onto dock/gunwale/shoreline (+0.5m .. +2.0m)
+		double[] baseXs = { player.getX(), resolvedWorld.x };
+		double[] baseZs = { player.getZ(), resolvedWorld.z };
+		for (double up = 0.5; up <= 2.0; up += 0.5) {
+			double ty = player.getY() + up;
+			for (int k = 0; k < 2; k++) {
+				if (isClearOfWorldAndVessel(player, vessel, vPos, invRot, com, baseXs[k], ty, baseZs[k], playerHeight)) {
+					player.setPos(baseXs[k], ty, baseZs[k]);
+					Vec3 vel = player.getDeltaMovement();
+					player.setDeltaMovement(vel.x, Math.max(vel.y, 0.22), vel.z);
+					player.setOnGround(true);
+					return;
+				}
+			}
+		}
+	}
+
+	private static boolean isClearOfWorldAndVessel(
+		Player player,
+		PhysicsVesselEntity vessel,
+		Vector3f vPos,
+		Quaternionf invRot,
+		Vector3f com,
+		double wx,
+		double wy,
+		double wz,
+		float playerHeight
+	) {
+		double dx = wx - player.getX();
+		double dy = wy - player.getY();
+		double dz = wz - player.getZ();
+		if (!player.level().noCollision(player, player.getBoundingBox().move(dx, dy, dz))) {
+			return false;
+		}
+		return isClearOfVessel(vessel, vPos, invRot, com, wx, wy, wz, playerHeight);
+	}
+
+	private static boolean isClearOfVessel(
+		PhysicsVesselEntity vessel,
+		Vector3f vPos,
+		Quaternionf invRot,
+		Vector3f com,
+		double wx,
+		double wy,
+		double wz,
+		float playerHeight
+	) {
+		Vector3f local = new Vector3f((float) wx, (float) wy, (float) wz).sub(vPos).rotate(invRot).add(com);
+		float minPX = local.x - PLAYER_HALF_WIDTH + 0.03f;
+		float maxPX = local.x + PLAYER_HALF_WIDTH - 0.03f;
+		float minPY = local.y + 0.03f;
+		float maxPY = local.y + playerHeight - 0.03f;
+		float minPZ = local.z - PLAYER_HALF_WIDTH + 0.03f;
+		float maxPZ = local.z + PLAYER_HALF_WIDTH - 0.03f;
+		for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
+			if ((v.flags() & 1) == 0) {
+				continue;
+			}
+			float vx0 = v.lx() - 0.5f, vx1 = v.lx() + 0.5f;
+			float vy0 = v.ly() - 0.5f, vy1 = v.ly() + 0.5f;
+			float vz0 = v.lz() - 0.5f, vz1 = v.lz() + 0.5f;
+			if (maxPX > vx0 && minPX < vx1 && maxPY > vy0 && minPY < vy1 && maxPZ > vz0 && minPZ < vz1) {
+				return false;
+			}
+		}
 		return true;
 	}
 
@@ -1109,6 +1862,9 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.is(BlockTags.CLIMBABLE)) {
+				continue;
+			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;
@@ -1121,7 +1877,7 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			float bMaxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
-			if (bMaxY >= ly - 0.65f && bMaxY <= ly + 0.08f) {
+			if (bMaxY >= ly - 0.85f && bMaxY <= ly + 0.35f) {
 				return true;
 			}
 		}
@@ -1151,6 +1907,9 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.is(BlockTags.CLIMBABLE)) {
+				continue;
+			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;
@@ -1201,6 +1960,9 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.is(BlockTags.CLIMBABLE)) {
+				continue;
+			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;
@@ -1251,6 +2013,9 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.is(BlockTags.CLIMBABLE)) {
+				continue;
+			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;
@@ -1290,6 +2055,9 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
+			if (bs.is(BlockTags.CLIMBABLE)) {
+				continue;
+			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;

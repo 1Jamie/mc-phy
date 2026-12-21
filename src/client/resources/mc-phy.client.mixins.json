@@ -17,7 +17,10 @@
 		"CampfireWindMixin",
 		"WeatherSoundMuffleMixin",
 		"ClientLevelRainParticleMixin",
-		"CloudRendererMixin"
+		"CloudRendererMixin",
+		"SleepingPoseRendererMixin",
+		"FirstPersonSleepHandMixin",
+		"MapRendererMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

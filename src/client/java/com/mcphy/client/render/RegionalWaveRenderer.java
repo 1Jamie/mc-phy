@@ -378,7 +378,7 @@ public final class RegionalWaveRenderer {
 		if (!hasWetNeighbor) {
 			return 0.0f;
 		}
-		return smoothstep(0.0f, 0.06f, maxWetH - hSelf);
+		return smoothstep(0.05f, 0.11f, maxWetH - hSelf);
 	}
 
 	/**
@@ -541,7 +541,7 @@ public final class RegionalWaveRenderer {
 				if (lx < 0 || lx >= vsx || lz < 0 || lz >= vsz) {
 					continue;
 				}
-				float localH = vhf[lx * vsz + lz];
+				float localH = vhf[lz * vsx + lx];
 				if (Math.abs(wy - localH) > 0.65f || localH < sea + 0.12f) {
 					continue;
 				}
@@ -1142,7 +1142,7 @@ public final class RegionalWaveRenderer {
 									interpCellWet[idx] = true;
 									interpCellWeight[idx] = w;
 									float p2 = h[idx];
-									float p1 = canInterpFine ? prevH[idx] : p2;
+									float p1 = (canInterpFine && (wetA || !wetB)) ? prevH[idx] : p2;
 									interpCellY[idx] = p1 + (p2 - p1) * interpT;
 								} else {
 									interpCellWet[idx] = false;
@@ -1198,7 +1198,7 @@ public final class RegionalWaveRenderer {
 									interpCellWet[idx] = true;
 									interpCellWeight[idx] = w;
 									float p2 = h[idx];
-									float p1 = prevIn ? prevH[px * sz + pz] : p2;
+									float p1 = (prevIn && (wetA || !wetB)) ? prevH[px * sz + pz] : p2;
 									interpCellY[idx] = p1 + (p2 - p1) * interpT;
 								} else {
 									interpCellWet[idx] = false;
@@ -1301,15 +1301,21 @@ public final class RegionalWaveRenderer {
 			float speed = (float) Math.hypot(v.getLinVel().x, v.getLinVel().z);
 			List<ModPayloads.VoxelEntry> emitters = v.getWakeEmitters();
 			boolean hasActiveProp = false;
+			float maxPropPower = 0.0f;
 			for (int ei = 0; ei < emitters.size(); ei++) {
 				int f = emitters.get(ei).flags();
 				if ((f & (com.mcphy.block.PhysicsHelmBlock.FLAG_PROP | com.mcphy.block.PhysicsHelmBlock.FLAG_POWER_ACTIVE))
 					== (com.mcphy.block.PhysicsHelmBlock.FLAG_PROP | com.mcphy.block.PhysicsHelmBlock.FLAG_POWER_ACTIVE)) {
 					hasActiveProp = true;
-					break;
+					int pwr = (f >> 16) & 0xF;
+					float pFrac = pwr > 0 ? (pwr / 15.0f) : 1.0f;
+					if (pFrac > maxPropPower) {
+						maxPropPower = pFrac;
+					}
 				}
 			}
-			float motionWeight = hasActiveProp ? 1.0f : smoothstep(0.45f, 1.4f, speed);
+			float propWeight = hasActiveProp ? (0.35f + 0.50f * maxPropPower) : 0.0f;
+			float motionWeight = Math.max(propWeight, smoothstep(1.15f, 2.2f, speed));
 			float splashWeight = v.getClientSplashWeight(nowNanos);
 			float blendWeight = Math.max(motionWeight, splashWeight);
 			if (blendWeight <= 0.001f) {
@@ -1341,8 +1347,15 @@ public final class RegionalWaveRenderer {
 					if (fade <= 0.001f) {
 						continue;
 					}
-					float localH = v.sampleInterpolatedHeightfield(data.originX() + vx, data.originZ() + vz, cornerY[vIdx], nowNanos);
+					int wxPos = data.originX() + vx;
+					int wzPos = data.originZ() + vz;
 					float baseRegH = cornerY[vIdx];
+					float hC = v.sampleInterpolatedHeightfield(wxPos, wzPos, baseRegH, nowNanos);
+					float hN = v.sampleInterpolatedHeightfield(wxPos, wzPos - 1, hC, nowNanos);
+					float hS = v.sampleInterpolatedHeightfield(wxPos, wzPos + 1, hC, nowNanos);
+					float hW = v.sampleInterpolatedHeightfield(wxPos - 1, wzPos, hC, nowNanos);
+					float hE = v.sampleInterpolatedHeightfield(wxPos + 1, wzPos, hC, nowNanos);
+					float localH = (4.0f * hC + hN + hS + hW + hE) * (1.0f / 8.0f);
 					float delta = localH - baseRegH;
 					cornerY[vIdx] += Math.max(-0.85f, Math.min(0.85f, delta)) * fade * blendWeight;
 				}
@@ -1360,10 +1373,12 @@ public final class RegionalWaveRenderer {
 				float vPosX = (float) v.getInterpolatedX(1.0f);
 				float vPosY = (float) v.getInterpolatedY(1.0f);
 				float vPosZ = (float) v.getInterpolatedZ(1.0f);
+				Vector3f propExhaust = new Vector3f();
 				for (ModPayloads.VoxelEntry ve : emitters) {
-					boolean isActiveProp = (ve.flags() & (com.mcphy.block.PhysicsHelmBlock.FLAG_PROP | com.mcphy.block.PhysicsHelmBlock.FLAG_POWER_ACTIVE))
+					int vFlags = ve.flags();
+					boolean isActiveProp = (vFlags & (com.mcphy.block.PhysicsHelmBlock.FLAG_PROP | com.mcphy.block.PhysicsHelmBlock.FLAG_POWER_ACTIVE))
 						== (com.mcphy.block.PhysicsHelmBlock.FLAG_PROP | com.mcphy.block.PhysicsHelmBlock.FLAG_POWER_ACTIVE);
-					if (!isActiveProp && speed <= 0.25f) {
+					if (!isActiveProp && speed <= 0.65f) {
 						continue;
 					}
 					wp.set(ve.lx() - vCom.x, ve.ly() - vCom.y, ve.lz() - vCom.z).rotate(vRot).add(vPosX, vPosY, vPosZ);
@@ -1372,17 +1387,45 @@ public final class RegionalWaveRenderer {
 						continue;
 					}
 					float depthAtten = 1.0f / (1.0f + Math.max(0.0f, subDepth) * 0.65f);
-					float deposit = isActiveProp
-						? Math.min(0.95f, (0.58f + 0.38f * speedFrac) * depthAtten)
-						: (Math.min(0.75f, 0.22f + speedFrac * 0.52f) * depthAtten);
+					float deposit;
+					float trailDirX;
+					float trailDirZ;
+					float trailDist;
+					if (isActiveProp) {
+						int pwr = (vFlags >> 16) & 0xF;
+						float pFrac = pwr > 0 ? (pwr / 15.0f) : 1.0f;
+						deposit = Math.min(0.95f, (0.35f + 0.55f * pFrac) * depthAtten);
+						int dirBits = (vFlags >> 10) & 0x7;
+						switch (dirBits) {
+							case 1 -> propExhaust.set(-1, 0, 0);
+							case 2 -> propExhaust.set(0, 0, -1);
+							case 3 -> propExhaust.set(1, 0, 0);
+							case 4 -> propExhaust.set(0, 1, 0);
+							case 5 -> propExhaust.set(0, -1, 0);
+							default -> propExhaust.set(0, 0, 1);
+						}
+						if ((vFlags & com.mcphy.block.PhysicsHelmBlock.FLAG_EXHAUST_OPPOSITE) == 0) {
+							propExhaust.negate();
+						}
+						propExhaust.rotate(vRot);
+						float exLen = (float) Math.hypot(propExhaust.x, propExhaust.z);
+						if (exLen < 0.15f) {
+							continue;
+						}
+						trailDirX = propExhaust.x / exLen;
+						trailDirZ = propExhaust.z / exLen;
+						trailDist = 1.6f;
+					} else {
+						deposit = Math.min(0.75f, 0.22f + speedFrac * 0.52f) * depthAtten;
+						trailDirX = -velDirX;
+						trailDirZ = -velDirZ;
+						trailDist = 0.8f;
+					}
 					if (deposit < 0.08f) {
 						continue;
 					}
-					float dirX = speed > 0.25f ? velDirX : fwdWorld.x;
-					float dirZ = speed > 0.25f ? velDirZ : fwdWorld.z;
-					float trailDist = isActiveProp ? 1.8f : 0.8f;
-					int tx = Math.round(wp.x - dirX * trailDist) - data.originX();
-					int tz = Math.round(wp.z - dirZ * trailDist) - data.originZ();
+					int tx = Math.round(wp.x + trailDirX * trailDist) - data.originX();
+					int tz = Math.round(wp.z + trailDirZ * trailDist) - data.originZ();
 					for (int ox = -1; ox <= 1; ox++) {
 						for (int oz = -1; oz <= 1; oz++) {
 							int gx = tx + ox;

@@ -30,6 +30,58 @@ impl StormKind {
     pub fn is_cyclonic(self) -> bool {
         matches!(self, StormKind::Cyclone | StormKind::SuperCyclone)
     }
+
+    #[inline]
+    pub fn eviction_priority(self) -> u8 {
+        match self {
+            StormKind::FairCumulus => 1,
+            StormKind::HighPressure => 2,
+            StormKind::ColdFront => 3,
+            StormKind::SquallLine => 4,
+            StormKind::Supercell => 5,
+            StormKind::Cyclone => 6,
+            StormKind::SuperCyclone => 7,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SynopticRegime {
+    CalmRidge = 0,
+    BlockingHigh = 1,
+    ZonalStormTrack = 2,
+    MonsoonTrough = 3,
+}
+
+impl SynopticRegime {
+    #[inline]
+    pub fn target_breeze(self) -> f32 {
+        match self {
+            SynopticRegime::CalmRidge => 0.18,
+            SynopticRegime::BlockingHigh => 0.12,
+            SynopticRegime::ZonalStormTrack => 0.42,
+            SynopticRegime::MonsoonTrough => 0.30,
+        }
+    }
+
+    #[inline]
+    pub fn storm_count_bias(self) -> f32 {
+        match self {
+            SynopticRegime::CalmRidge => -1.0,
+            SynopticRegime::BlockingHigh => -0.5,
+            SynopticRegime::ZonalStormTrack => 1.5,
+            SynopticRegime::MonsoonTrough => 2.0,
+        }
+    }
+}
+
+/// Smooth diurnal thermal curve in `[-1.0, 1.0]`, peaking mid-afternoon (`day_time_norm ~ 0.375`)
+/// and troughing pre-dawn (`day_time_norm ~ 0.875`).
+#[inline]
+pub fn diurnal_thermal(day_time_norm: f32) -> f32 {
+    let t = day_time_norm.rem_euclid(1.0);
+    ((t - 0.375) * std::f32::consts::TAU).cos()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +121,9 @@ pub struct WeatherSample {
 pub struct WeatherSystem {
     pub seed: u64,
     pub sim_time: f32,
+    pub day_time_norm: f32,
+    pub regime: SynopticRegime,
+    pub regime_timer: f32,
     pub next_cell_id: u32,
     pub base_wind_angle: f32,
     pub target_wind_angle: f32,
@@ -86,10 +141,23 @@ impl WeatherSystem {
     pub fn new(seed: u64) -> Self {
         let h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let init_angle = ((h >> 40) as f32 / 16_777_216.0) * std::f32::consts::TAU;
-        let init_breeze = (((h ^ (h >> 17)) >> 40) as f32 / 16_777_216.0) * 0.40;
+        let init_regime = match (h >> 32) & 3 {
+            0 => SynopticRegime::CalmRidge,
+            1 => SynopticRegime::BlockingHigh,
+            2 => SynopticRegime::ZonalStormTrack,
+            _ => SynopticRegime::MonsoonTrough,
+        };
+        let init_breeze = init_regime.target_breeze() * 0.7
+            + (((h ^ (h >> 17)) >> 40) as f32 / 16_777_216.0) * 0.15;
+        let mut rng_state = splitmix64(seed ^ 0xBF58_476D_1CE4_E5B9);
+        rng_state = splitmix64(rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15));
+        let regime_timer = 1800.0 + (((rng_state >> 40) as f32) / 16_777_216.0) * 1400.0;
         Self {
             seed,
             sim_time: 0.0,
+            day_time_norm: 0.25,
+            regime: init_regime,
+            regime_timer,
             next_cell_id: 1,
             base_wind_angle: init_angle,
             target_wind_angle: init_angle,
@@ -100,7 +168,7 @@ impl WeatherSystem {
             spawn_cooldown: 2.0,
             cyclone_cooldown: 0.0,
             coupling_cooldown: 25.0,
-            rng_state: splitmix64(seed ^ 0xBF58_476D_1CE4_E5B9),
+            rng_state,
         }
     }
 
@@ -115,18 +183,104 @@ impl WeatherSystem {
         self.cells.iter().filter(|c| c.kind == kind).count()
     }
 
+    /// Evicts the lowest-priority or most-spent cell when at the 9-cell cap so
+    /// higher-priority chained storms or regime shifts are not starved.
+    fn make_room_for_priority_cell(&mut self, incoming_priority: u8) -> bool {
+        const MAX_CELLS: usize = 9;
+        if self.cells.len() < MAX_CELLS {
+            return true;
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = (u8::MAX, f32::MAX);
+        for (idx, c) in self.cells.iter().enumerate() {
+            let prio = c.kind.eviction_priority();
+            let spent = c.max_age - c.age < 45.0 || c.intensity < 0.25;
+            if prio < incoming_priority || spent {
+                let rem_ratio = ((c.max_age - c.age) / c.max_age.max(1.0)).clamp(0.0, 1.0);
+                let effective_prio = if spent { 0 } else { prio };
+                let score = (effective_prio, rem_ratio);
+                if score < best_score {
+                    best_score = score;
+                    best_idx = Some(idx);
+                }
+            }
+        }
+        if let Some(idx) = best_idx {
+            self.cells.swap_remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn advance_synoptic_regime(&mut self, dt_pos: f32) {
+        self.regime_timer -= dt_pos;
+        if self.regime_timer <= 0.0 {
+            let r = self.next_rand_f32();
+            self.regime = match self.regime {
+                SynopticRegime::CalmRidge => {
+                    if r < 0.35 {
+                        SynopticRegime::BlockingHigh
+                    } else if r < 0.80 {
+                        SynopticRegime::ZonalStormTrack
+                    } else {
+                        SynopticRegime::MonsoonTrough
+                    }
+                }
+                SynopticRegime::BlockingHigh => {
+                    if r < 0.45 {
+                        SynopticRegime::CalmRidge
+                    } else if r < 0.85 {
+                        SynopticRegime::ZonalStormTrack
+                    } else {
+                        SynopticRegime::MonsoonTrough
+                    }
+                }
+                SynopticRegime::ZonalStormTrack => {
+                    if r < 0.35 {
+                        SynopticRegime::CalmRidge
+                    } else if r < 0.55 {
+                        SynopticRegime::BlockingHigh
+                    } else if r < 0.85 {
+                        SynopticRegime::MonsoonTrough
+                    } else {
+                        SynopticRegime::ZonalStormTrack
+                    }
+                }
+                SynopticRegime::MonsoonTrough => {
+                    if r < 0.45 {
+                        SynopticRegime::ZonalStormTrack
+                    } else if r < 0.80 {
+                        SynopticRegime::CalmRidge
+                    } else {
+                        SynopticRegime::BlockingHigh
+                    }
+                }
+            };
+            let angle_shift = (self.next_rand_f32() - 0.5) * 1.2;
+            self.target_wind_angle = (self.target_wind_angle + angle_shift).rem_euclid(std::f32::consts::TAU);
+            self.regime_timer = 1800.0 + self.next_rand_f32() * 1800.0;
+        }
+        let target_b = self.regime.target_breeze();
+        self.base_breeze += (target_b - self.base_breeze) * (dt_pos / 180.0).min(1.0);
+    }
+
     pub fn step<F>(
         &mut self,
         dt: f32,
         anchors: &[(i32, i32)],
         vanilla_rain_raw: f32,
         vanilla_thunder_raw: f32,
+        day_time_norm: f32,
         sample_wet_ratio: F,
     ) where
         F: Fn(f32, f32, f32) -> f32,
     {
         let dt_pos = dt.max(0.0);
         self.sim_time += dt_pos;
+        self.day_time_norm = day_time_norm.rem_euclid(1.0);
+        let thermal = diurnal_thermal(self.day_time_norm);
+        self.advance_synoptic_regime(dt_pos);
         self.cyclone_cooldown = (self.cyclone_cooldown - dt_pos).max(0.0);
         self.coupling_cooldown = (self.coupling_cooldown - dt_pos).max(0.0);
 
@@ -254,7 +408,7 @@ impl WeatherSystem {
             self.cells.extend(new_mergers);
         }
 
-        // 3. Advance cells & apply cyclone ocean sustain vs. landfall spin-down
+        // 3. Advance cells & apply cyclone ocean sustain vs. coastal deluge / landfall spin-down
         let mut had_cyclone_dissipate = false;
         for cell in &mut self.cells {
             cell.center += cell.velocity * dt_pos;
@@ -262,8 +416,12 @@ impl WeatherSystem {
                 let wet_ratio = sample_wet_ratio(cell.center.x, cell.center.y, cell.radius * 0.45);
                 if wet_ratio >= 0.50 {
                     let cap = if cell.kind == StormKind::SuperCyclone { 2.05 } else { 1.25 };
-                    cell.intensity = (cell.intensity + 0.006 * dt_pos).min(cap);
-                    cell.age += dt_pos * 0.75;
+                    cell.intensity = (cell.intensity + 0.008 * dt_pos).min(cap);
+                    cell.age += dt_pos * 0.70;
+                    // Subtle poleward/eastward beta-drift on mature ocean cyclones
+                    if cell.age > 120.0 {
+                        cell.velocity = (cell.velocity + Vec2::new(0.004, -0.003) * dt_pos).clamp_length_max(3.6);
+                    }
                 } else if wet_ratio < 0.35 {
                     // Landfall spin-down: fill central pressure and shrink radius
                     cell.intensity = (cell.intensity - 0.022 * dt_pos).max(0.0);
@@ -276,9 +434,27 @@ impl WeatherSystem {
                         had_cyclone_dissipate = true;
                     }
                 } else {
-                    cell.age += dt_pos;
+                    // Coastal landfall band (0.35..0.50): brief convective updraft surge before decay
+                    cell.intensity = (cell.intensity - 0.006 * dt_pos).max(0.10);
+                    cell.updraft = (cell.updraft + 0.015 * dt_pos).min(6.5);
+                    cell.age += dt_pos * 1.15;
                 }
             } else {
+                // Diurnal thermal modulation on convective cells (both updraft and intensity)
+                if matches!(cell.kind, StormKind::FairCumulus | StormKind::Supercell) {
+                    let target_up = if cell.kind == StormKind::Supercell {
+                        4.8 + thermal * 1.1
+                    } else {
+                        0.5 + thermal * 0.35
+                    };
+                    cell.updraft += (target_up - cell.updraft) * (dt_pos / 60.0).min(1.0);
+                    let target_int = if cell.kind == StormKind::Supercell {
+                        (0.95 + thermal * 0.25).clamp(0.55, 1.30)
+                    } else {
+                        (0.55 + thermal * 0.20).clamp(0.30, 0.80)
+                    };
+                    cell.intensity += (target_int - cell.intensity) * (dt_pos / 120.0).min(1.0);
+                }
                 cell.age += dt_pos;
             }
         }
@@ -286,11 +462,12 @@ impl WeatherSystem {
             self.cyclone_cooldown = 240.0;
         }
 
-        // 4. Cyclone-Squall & Cold-Front convective triggering
+        // 4. Cyclone-Squall & Cold-Front convective triggering (respecting 9-cell cap via eviction)
         if self.coupling_cooldown <= 0.0 {
             let mut spawned_child: Option<StormCell> = None;
             let squall_count = self.count_kind(StormKind::SquallLine);
             let supercell_count = self.count_kind(StormKind::Supercell);
+            let hp_count = self.count_kind(StormKind::HighPressure);
             for c in &self.cells {
                 if c.kind.is_cyclonic() && c.intensity >= 1.05 && squall_count < 2 {
                     let fwd = c.velocity.normalize_or_zero();
@@ -313,7 +490,7 @@ impl WeatherSystem {
                         max_age: 480.0,
                     });
                     break;
-                } else if c.kind == StormKind::ColdFront && supercell_count < 3 {
+                } else if c.kind == StormKind::ColdFront && supercell_count < 3 && thermal > -0.35 {
                     let fwd = c.velocity.normalize_or_zero();
                     let fwd = if fwd.length_squared() > 1e-4 { fwd } else { Vec2::X };
                     let spawn_pos = c.center + fwd * (c.radius * 0.55);
@@ -326,17 +503,43 @@ impl WeatherSystem {
                         velocity: c.velocity * 1.15,
                         radius: 125.0,
                         half_length: 0.0,
-                        intensity: 0.95,
+                        intensity: (0.95 + thermal.max(0.0) * 0.15).min(1.15),
                         swirl: 3.2,
-                        updraft: 4.5,
+                        updraft: (4.5 + thermal * 0.8).max(3.2),
                         age: 0.0,
                         max_age: 420.0,
+                    });
+                    break;
+                } else if c.kind == StormKind::ColdFront
+                    && c.age > c.max_age * 0.78
+                    && hp_count < 3
+                {
+                    // Post-frontal HighPressure ridge trailing behind an aging ColdFront
+                    let fwd = c.velocity.normalize_or_zero();
+                    let fwd = if fwd.length_squared() > 1e-4 { fwd } else { Vec2::X };
+                    let spawn_pos = c.center - fwd * (c.radius * 1.8);
+                    let id = self.next_cell_id;
+                    self.next_cell_id = self.next_cell_id.wrapping_add(1).max(1);
+                    spawned_child = Some(StormCell {
+                        id,
+                        kind: StormKind::HighPressure,
+                        center: spawn_pos,
+                        velocity: c.velocity * 0.65,
+                        radius: 300.0,
+                        half_length: 0.0,
+                        intensity: 0.85,
+                        swirl: 0.0,
+                        updraft: -0.65,
+                        age: 0.0,
+                        max_age: 720.0,
                     });
                     break;
                 }
             }
             if let Some(child) = spawned_child {
-                self.cells.push(child);
+                if self.make_room_for_priority_cell(child.kind.eviction_priority()) {
+                    self.cells.push(child);
+                }
                 self.coupling_cooldown = 95.0;
             }
         }
@@ -363,16 +566,23 @@ impl WeatherSystem {
             self.cyclone_cooldown = self.cyclone_cooldown.max(240.0);
         }
 
-        // 6. Synoptic spawn budget (3..9 cells depending on vanilla storminess)
-        let target_count = (4.0 + self.vanilla_rain * 3.0 + self.vanilla_thunder * 2.0).round() as usize;
-        let target_count = target_count.clamp(3, 9);
+        // 6. Synoptic spawn budget (2..9 cells depending on regime + vanilla storminess)
+        let target_count = (3.0
+            + self.regime.storm_count_bias()
+            + self.vanilla_rain * 3.0
+            + self.vanilla_thunder * 2.0)
+            .round() as usize;
+        let target_count = target_count.clamp(2, 9);
 
         self.spawn_cooldown = (self.spawn_cooldown - dt_pos).max(0.0);
         if !anchors.is_empty() && self.cells.len() < target_count && self.spawn_cooldown <= 0.0 {
             let anchor_idx = (self.next_rand_f32() * anchors.len() as f32) as usize % anchors.len();
             let (ax, az) = anchors[anchor_idx];
             self.spawn_cell_near(Vec2::new(ax as f32, az as f32), &sample_wet_ratio);
-            self.spawn_cooldown = 55.0;
+            self.spawn_cooldown = match self.regime {
+                SynopticRegime::ZonalStormTrack | SynopticRegime::MonsoonTrough => 45.0,
+                SynopticRegime::CalmRidge | SynopticRegime::BlockingHigh => 70.0,
+            };
         }
     }
 
@@ -400,30 +610,63 @@ impl WeatherSystem {
         let cyc_count = self.count_kind(StormKind::Cyclone) + self.count_kind(StormKind::SuperCyclone);
 
         let roll = self.next_rand_f32();
-        let storm_bias = self.vanilla_rain * 0.25 + self.vanilla_thunder * 0.35;
+        let thermal = diurnal_thermal(self.day_time_norm);
+        let regime_storm_bias = match self.regime {
+            SynopticRegime::BlockingHigh => -0.14,
+            SynopticRegime::CalmRidge => -0.06,
+            SynopticRegime::ZonalStormTrack => 0.14,
+            SynopticRegime::MonsoonTrough => 0.22,
+        };
+        let storm_bias = (self.vanilla_rain * 0.25 + self.vanilla_thunder * 0.35 + regime_storm_bias)
+            .clamp(-0.18, 0.70);
+        let hp_prob = match self.regime {
+            SynopticRegime::BlockingHigh => 0.48,
+            SynopticRegime::CalmRidge => 0.35,
+            SynopticRegime::ZonalStormTrack => (0.12 - storm_bias * 0.08).max(0.05),
+            SynopticRegime::MonsoonTrough => (0.10 - storm_bias * 0.06).max(0.04),
+        };
+        let cumulus_prob = match self.regime {
+            SynopticRegime::BlockingHigh => 0.36,
+            SynopticRegime::CalmRidge => 0.38,
+            SynopticRegime::ZonalStormTrack => 0.18,
+            SynopticRegime::MonsoonTrough => 0.16,
+        };
+        let supercell_boost = (thermal * 0.08).clamp(-0.06, 0.08);
+        let can_spawn_cyclone = cyc_count < 2
+            && self.cyclone_cooldown <= 0.0
+            && (self.regime == SynopticRegime::MonsoonTrough
+                || self.regime == SynopticRegime::ZonalStormTrack
+                || storm_bias > 0.15)
+            && sample_wet_ratio(center.x, center.y, 180.0) >= 0.65;
         let kind = if suppressed_by_hp {
-            if hp_count < 3 && roll < 0.30 {
+            if hp_count < 3 && (roll < 0.35 || self.regime == SynopticRegime::BlockingHigh && roll < 0.55) {
                 StormKind::HighPressure
             } else {
                 StormKind::FairCumulus
             }
-        } else if roll < (0.18 - storm_bias * 0.12).max(0.06) && hp_count < 3 {
+        } else if roll < hp_prob && hp_count < 3 {
             StormKind::HighPressure
-        } else if roll < 0.36 {
+        } else if roll < hp_prob + cumulus_prob {
             StormKind::FairCumulus
-        } else if roll < 0.52 && front_count < 2 {
+        } else if matches!(self.regime, SynopticRegime::BlockingHigh | SynopticRegime::CalmRidge) {
+            // Calm regimes mostly produce HighPressure & FairCumulus; fronts/supercells are rare unless afternoon-heated
+            if front_count < 2 && roll < hp_prob + cumulus_prob + 0.16 {
+                StormKind::ColdFront
+            } else if supercell_count < 2 && (thermal > 0.35 || storm_bias > 0.20) {
+                StormKind::Supercell
+            } else {
+                StormKind::FairCumulus
+            }
+        } else if roll < hp_prob + cumulus_prob + 0.24 && front_count < 2 {
             StormKind::ColdFront
-        } else if roll < 0.70 && supercell_count < 3 {
+        } else if roll < hp_prob + cumulus_prob + 0.42 + supercell_boost && supercell_count < 3 && thermal > -0.35 {
             StormKind::Supercell
-        } else if roll < 0.85 && squall_count < 2 {
+        } else if roll < hp_prob + cumulus_prob + 0.60 && squall_count < 2 {
             StormKind::SquallLine
-        } else if cyc_count < 2
-            && self.cyclone_cooldown <= 0.0
-            && sample_wet_ratio(center.x, center.y, 180.0) >= 0.65
-        {
+        } else if can_spawn_cyclone {
             StormKind::Cyclone
-        } else if supercell_count < 3 {
-            StormKind::Supercell
+        } else if squall_count < 2 {
+            StormKind::SquallLine
         } else {
             StormKind::FairCumulus
         };
@@ -483,12 +726,12 @@ impl WeatherSystem {
                 720.0 + self.next_rand_f32() * 480.0,
             ),
             StormKind::Cyclone => (
-                240.0 + scale_roll * 240.0, // standard cap <= 480
+                220.0 + scale_roll * 200.0, // Spawns as a tropical disturbance and spins up over warm ocean
                 0.0,
-                (0.75 + self.next_rand_f32() * 0.40 + self.vanilla_thunder * 0.20).min(1.25),
-                8.5 + self.next_rand_f32() * 5.0,
-                3.4 + self.next_rand_f32() * 2.2,
-                900.0 + self.next_rand_f32() * 600.0,
+                (0.48 + self.next_rand_f32() * 0.22 + self.vanilla_thunder * 0.20).min(1.05),
+                6.5 + self.next_rand_f32() * 4.0,
+                3.0 + self.next_rand_f32() * 1.8,
+                960.0 + self.next_rand_f32() * 600.0,
             ),
             StormKind::SuperCyclone => (
                 480.0,
@@ -529,8 +772,8 @@ impl WeatherSystem {
             (3.5 + self.base_breeze * 3.0 + self.vanilla_rain * 2.5) * (1.0 + 0.65 * shear_t);
         let mut wind_horiz = Vec2::new(shear_angle.cos(), shear_angle.sin()) * base_speed;
         let mut wind_vert = 0.0f32;
-        let mut rain = self.vanilla_rain * 0.85;
-        let mut thunder = self.vanilla_thunder * 0.85;
+        let mut rain = 0.0f32;
+        let mut thunder = 0.0f32;
         let mut pressure_hpa = 1013.25f32;
         let mut calm_suppress = 0.0f32;
         let mut max_cell_intensity = 0.0f32;
@@ -713,6 +956,8 @@ impl WeatherSystem {
     /// Mean regional sample without high-frequency gusts, suitable for wave PDE forcing.
     pub fn sample_regional_forcing(&self, pos_xz: Vec2, sea_level: f32) -> WeatherSample {
         let (mut s, _) = self.sample_mean_at(Vec3::new(pos_xz.x, sea_level, pos_xz.y), sea_level);
+        s.rain = (s.rain + self.vanilla_rain * 0.85).clamp(0.0, 1.45);
+        s.thunder = (s.thunder + self.vanilla_thunder * 0.85).clamp(0.0, 1.35);
         s.wind_3d.y = 0.0;
         s
     }
@@ -771,7 +1016,7 @@ mod tests {
                 max_age: 1000.0,
             });
         }
-        ws.step(0.05, &[], 0.0, 0.0, |_, _, _| 1.0);
+        ws.step(0.05, &[], 0.0, 0.0, 0.25, |_, _, _| 1.0);
         assert_eq!(ws.cells.len(), 1);
         assert_eq!(ws.cells[0].kind, StormKind::SuperCyclone);
         assert!(ws.cells[0].intensity > 1.25);
@@ -793,8 +1038,79 @@ mod tests {
             age: 100.0,
             max_age: 1000.0,
         });
-        ws.step(10.0, &[], 0.0, 0.0, |_, _, _| 0.1);
+        ws.step(10.0, &[], 0.0, 0.0, 0.25, |_, _, _| 0.1);
         assert!(ws.cells[0].intensity < 0.85);
         assert!(ws.cells[0].radius < 290.0);
+    }
+
+    #[test]
+    fn synoptic_regime_transitions_and_cell_cap_invariant() {
+        let mut ws = WeatherSystem::new(12345);
+        let anchors = [(0, 0), (400, -300)];
+        let initial_regime = ws.regime;
+        let mut saw_regime_change = false;
+        // Simulate ~4500 sim seconds across diurnal cycles
+        for step_idx in 0..4500 {
+            let day_norm = ((step_idx as f32) * 0.002).rem_euclid(1.0);
+            ws.step(1.0, &anchors, 0.35, 0.25, day_norm, |_, _, _| 0.65);
+            if ws.regime != initial_regime {
+                saw_regime_change = true;
+            }
+            assert!(
+                ws.cells.len() <= 9,
+                "cell count {} exceeded cap 9 at step {}",
+                ws.cells.len(),
+                step_idx
+            );
+            if step_idx > 400 {
+                assert!(
+                    ws.cells.len() >= 3,
+                    "cell count {} dropped below 3 at step {}",
+                    ws.cells.len(),
+                    step_idx
+                );
+            }
+        }
+        assert!(saw_regime_change, "expected synoptic regime to transition over 4500s");
+    }
+
+    #[test]
+    fn diurnal_cycle_modulates_convection_and_pressure_stays_bounded() {
+        assert!(diurnal_thermal(0.375) > 0.99);
+        assert!(diurnal_thermal(0.875) < -0.99);
+
+        let mut ws = WeatherSystem::new(77);
+        ws.cells.push(StormCell {
+            id: 1,
+            kind: StormKind::Supercell,
+            center: Vec2::ZERO,
+            velocity: Vec2::new(1.0, 0.0),
+            radius: 150.0,
+            half_length: 0.0,
+            intensity: 1.0,
+            swirl: 3.5,
+            updraft: 4.0,
+            age: 50.0,
+            max_age: 1000.0,
+        });
+        for _ in 0..120 {
+            ws.step(1.0, &[], 0.0, 0.0, 0.375, |_, _, _| 0.5);
+        }
+        let afternoon_updraft = ws.cells[0].updraft;
+
+        for _ in 0..120 {
+            ws.step(1.0, &[], 0.0, 0.0, 0.875, |_, _, _| 0.5);
+        }
+        let night_updraft = ws.cells[0].updraft;
+        assert!(
+            afternoon_updraft > night_updraft + 1.0,
+            "expected afternoon updraft ({}) > night updraft ({})",
+            afternoon_updraft,
+            night_updraft
+        );
+
+        let (sample, _) = ws.sample_mean_at(Vec3::new(0.0, 64.0, 0.0), 63.0);
+        assert!(sample.pressure_hpa.is_finite());
+        assert!((920.0..=1032.0).contains(&sample.pressure_hpa));
     }
 }

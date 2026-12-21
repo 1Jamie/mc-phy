@@ -10,6 +10,7 @@ pub struct Compartment {
     pub breach_cells: Vec<[i32; 3]>,
     pub min_y: i32,
     pub max_y: i32,
+    pub has_bottom_opening: bool,
 }
 
 pub struct HullGrid {
@@ -88,6 +89,33 @@ impl HullGrid {
             }
         }
 
+        // Diving-bell BFS from top exterior [0, sy - 1, 0] moving only DOWN (-Y) and HORIZONTALLY (+-X, +-Z):
+        // any non-solid cell not reached has no upward or sideways escape path, so it traps air
+        // even with an open bottom (diving bell / moon-pool cabin).
+        let mut is_bell_exterior = vec![false; len];
+        let bell_start_idx = shape.linearize([0, sy - 1, 0]) as usize;
+        is_bell_exterior[bell_start_idx] = true;
+        queue.push_back([0u32, sy - 1, 0u32]);
+
+        while let Some([x, y, z]) = queue.pop_front() {
+            let neighbors = [
+                (x.checked_sub(1), Some(y), Some(z)),
+                (if x + 1 < sx { Some(x + 1) } else { None }, Some(y), Some(z)),
+                (Some(x), y.checked_sub(1), Some(z)),
+                (Some(x), Some(y), z.checked_sub(1)),
+                (Some(x), Some(y), if z + 1 < sz { Some(z + 1) } else { None }),
+            ];
+            for (nx, ny, nz) in neighbors {
+                if let (Some(nx), Some(ny), Some(nz)) = (nx, ny, nz) {
+                    let nidx = shape.linearize([nx, ny, nz]) as usize;
+                    if !is_solid[nidx] && !is_bell_exterior[nidx] {
+                        is_bell_exterior[nidx] = true;
+                        queue.push_back([nx, ny, nz]);
+                    }
+                }
+            }
+        }
+
         // 2D horizontal XZ flood-fill per Y-slice to detect open-top hull pockets.
         let mut is_pocket = vec![false; len];
         for gy in 1..(sy - 1) {
@@ -122,11 +150,12 @@ impl HullGrid {
                         continue;
                     }
                     let enclosed_3d = !is_exterior[idx3];
+                    let enclosed_bell = !is_bell_exterior[idx3];
                     let enclosed_xz = !ext_xz[(gx * sz + gz) as usize];
                     let has_floor =
                         (1..gy).any(|yy| is_solid[shape.linearize([gx, yy, gz]) as usize]);
 
-                    if enclosed_3d || (enclosed_xz && has_floor) {
+                    if enclosed_3d || enclosed_bell || (enclosed_xz && has_floor) {
                         is_pocket[idx3] = true;
                     }
                 }
@@ -182,6 +211,7 @@ impl HullGrid {
                     let mut min_y = i32::MAX;
                     let mut max_y = i32::MIN;
 
+                    let mut has_bottom_opening = false;
                     while let Some([cx, cy, cz]) = q.pop_front() {
                         let lx = origin[0] + cx as i32;
                         let ly = origin[1] + cy as i32;
@@ -214,9 +244,14 @@ impl HullGrid {
                                     q.push_back([nx, ny, nz]);
                                 }
                             } else if !is_solid[nidx] {
-                                breach_map
-                                    .entry(nidx)
-                                    .or_insert([lx + d[0], ly + d[1], lz + d[2]]);
+                                if d == [0, -1, 0] && is_exterior[nidx] {
+                                    // Bottom-only opening traps air while upright (diving bell); only vents on capsize
+                                    has_bottom_opening = true;
+                                } else {
+                                    breach_map
+                                        .entry(nidx)
+                                        .or_insert([lx + d[0], ly + d[1], lz + d[2]]);
+                                }
                             }
                         }
                     }
@@ -226,6 +261,7 @@ impl HullGrid {
                         breach_cells: breach_map.into_values().collect(),
                         min_y,
                         max_y,
+                        has_bottom_opening,
                     });
                 }
             }

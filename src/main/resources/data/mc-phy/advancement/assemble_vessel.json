@@ -1,0 +1,27 @@
+{
+  "parent": "mc-phy:craft_helm",
+  "display": {
+    "icon": {
+      "id": "minecraft:oak_boat"
+    },
+    "title": {
+      "translate": "advancements.mc-phy.assemble_vessel.title"
+    },
+    "description": {
+      "translate": "advancements.mc-phy.assemble_vessel.description"
+    },
+    "frame": "goal",
+    "show_toast": true,
+    "announce_to_chat": true
+  },
+  "criteria": {
+    "assembled_vessel": {
+      "trigger": "minecraft:impossible"
+    }
+  },
+  "requirements": [
+    [
+      "assembled_vessel"
+    ]
+  ]
+}

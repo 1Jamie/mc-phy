@@ -131,7 +131,7 @@ impl LocalFluid {
         regional: &RegionalWaterManager,
         fallback: f32,
     ) -> f32 {
-        let reg_h = regional.sample_height(world_x, world_z, fallback);
+        let reg_h = regional.sample_wet_height(world_x, world_z, fallback);
         let gx = (world_x.floor() as i32) - self.origin_x;
         let gz = (world_z.floor() as i32) - self.origin_z;
         if gx < 0 || gz < 0 || gx >= self.size_x as i32 || gz >= self.size_z as i32 {
@@ -303,7 +303,7 @@ impl LocalFluid {
                     if alpha > 0.10
                         && voxel_bottom < h_water + 0.15
                         && (p_world.y + 0.5) > h_water - 2.0
-                        && ((v_point.x * v_point.x + v_point.z * v_point.z) > 0.30 || (-v_point.y) > 2.8)
+                        && ((v_point.x * v_point.x + v_point.z * v_point.z) > 1.3225 || (-v_point.y) > 2.8)
                     {
                         self.hull_mask[idx] = true;
                     }
@@ -315,8 +315,14 @@ impl LocalFluid {
                     }
 
                     let horiz_len = (v_point.x * v_point.x + v_point.z * v_point.z).sqrt();
-                    if horiz_len > 0.55 {
-                        let wake_ramp = ((horiz_len - 0.55) / 1.2).clamp(0.0, 1.0);
+                    let add_src = |src: &mut [f32], cx: i32, cz: i32, val: f32| {
+                        if cx >= 1 && cz >= 1 && cx < sx - 1 && cz < sz - 1 {
+                            let c_idx = self.shape.linearize([cx as u32, cz as u32]) as usize;
+                            src[c_idx] += val;
+                        }
+                    };
+                    if horiz_len > 1.15 {
+                        let wake_ramp = ((horiz_len - 1.15) / 1.5).clamp(0.0, 1.0);
                         let vx_n = v_point.x / horiz_len;
                         let vz_n = v_point.z / horiz_len;
                         let fx = vx_n.round() as i32;
@@ -347,13 +353,6 @@ impl LocalFluid {
                             1.0
                         };
 
-                        let add_src = |src: &mut [f32], cx: i32, cz: i32, val: f32| {
-                            if cx >= 1 && cz >= 1 && cx < sx - 1 && cz < sz - 1 {
-                                let c_idx = self.shape.linearize([cx as u32, cz as u32]) as usize;
-                                src[c_idx] += val;
-                            }
-                        };
-
                         // Bow wave: quadratic Froude-style speed scaling + exposed bow bluntness.
                         // Tapered bows slice with a sleek crest; flat bulkheads push a broad standing wave.
                         if lead_strength > 0.01 {
@@ -375,15 +374,39 @@ impl LocalFluid {
                             add_src(&mut self.source, gx - 2 * fx + px, gz - 2 * fz + pz, stern_mag * 0.28);
                             add_src(&mut self.source, gx - 2 * fx - px, gz - 2 * fz - pz, stern_mag * 0.28);
                         }
+                    }
 
-                        // Propeller wash scaled by submergence depth (shallow props churn the surface hard;
-                        // deep-keel props dissipate before reaching the surface)
-                        if (v.flags & (FLAG_PROP | FLAG_POWER_ACTIVE)) == (FLAG_PROP | FLAG_POWER_ACTIVE) {
+                    // Propeller wash scaled by submergence depth & power along the prop's actual exhaust vector,
+                    // deposited with a smooth 3x3 kernel so diagonal/side props never make 1-cell spikes.
+                    if (v.flags & (FLAG_PROP | FLAG_POWER_ACTIVE)) == (FLAG_PROP | FLAG_POWER_ACTIVE) {
+                        let thrust_dir = body_rot * if (v.flags & FLAG_EXHAUST_OPPOSITE) != 0 {
+                            -decode_facing_dir(v.flags)
+                        } else {
+                            decode_facing_dir(v.flags)
+                        };
+                        let ex_len = (thrust_dir.x * thrust_dir.x + thrust_dir.z * thrust_dir.z).sqrt();
+                        if ex_len > 0.15 {
+                            let ex = -thrust_dir.x / ex_len;
+                            let ez = -thrust_dir.z / ex_len;
                             let power_scale = prop_power_scale(v.flags);
                             let prop_depth = (h_water - p_world.y).max(0.0);
                             let surface_churn = alpha * (-prop_depth * 0.65).exp() * power_scale;
-                            add_src(&mut self.source, gx - fx, gz - fz, -0.28 * surface_churn);
-                            add_src(&mut self.source, gx - 2 * fx, gz - 2 * fz, 0.22 * surface_churn);
+                            let mut splat_src = |wx: f32, wz: f32, total_val: f32| {
+                                let cx = (wx.floor() as i32) - self.origin_x;
+                                let cz = (wz.floor() as i32) - self.origin_z;
+                                for ox in -1..=1 {
+                                    for oz in -1..=1 {
+                                        let w = match (ox == 0, oz == 0) {
+                                            (true, true) => 0.25f32,
+                                            (true, false) | (false, true) => 0.125f32,
+                                            (false, false) => 0.0625f32,
+                                        };
+                                        add_src(&mut self.source, cx + ox, cz + oz, total_val * w);
+                                    }
+                                }
+                            };
+                            splat_src(p_world.x + ex * 0.9, p_world.z + ez * 0.9, -0.16 * surface_churn);
+                            splat_src(p_world.x + ex * 2.1, p_world.z + ez * 2.1, 0.13 * surface_churn);
                         }
                     }
                 }
@@ -538,6 +561,21 @@ impl LocalFluid {
                 let inflow =
                     (submerged_breaches as f32) * 0.22 * max_head.sqrt().max(0.15) * sub_dt;
                 *flood = (*flood + inflow).min(max_vol);
+            } else if comp.has_bottom_opening && *flood < max_vol {
+                // Forgiving diving-bell capsize venting: only begins spilling air past ~68 deg tilt (up.y < 0.37)
+                let bell_up_y = (body_rot * Vec3::Y).y;
+                if bell_up_y < 0.37 {
+                    let bell_center_world =
+                        body_pos + body_rot * (Vec3::new(0.0, comp.max_y as f32, 0.0) - com_local);
+                    let local_sea =
+                        regional.sample_height(bell_center_world.x, bell_center_world.z, ambient_sea_level);
+                    if local_sea > bell_center_world.y - 0.5 {
+                        let t = ((0.37 - bell_up_y) / 1.37).clamp(0.0, 1.0);
+                        let spill_frac = t * t * (3.0 - 2.0 * t);
+                        let inflow = max_vol * 0.14 * spill_frac * sub_dt;
+                        *flood = (*flood + inflow).min(max_vol);
+                    }
+                }
             } else if drain_breaches > 0 && *flood > 0.0 {
                 let outflow = (drain_breaches as f32) * 0.65 * max_drain_head.sqrt() * sub_dt;
                 *flood = (*flood - outflow).max(0.0);
@@ -671,6 +709,10 @@ impl LocalFluid {
                     idx
                 } else {
                     let bed_y = regional.sample_bed_y(p_world.x, p_world.z, ambient_sea_level - 8.0);
+                    let surface_y = bed_y.max(ambient_sea_level);
+                    if p_world.y - surface_y > 22.0 {
+                        continue;
+                    }
                     let depth = (ambient_sea_level - bed_y).max(0.0);
                     let scope = if p_world.y > ambient_sea_level + 3.5 && depth < 0.5 {
                         5.0
@@ -731,9 +773,20 @@ impl LocalFluid {
         let wave_c2 = 6.0f32;
         let damping = 0.994f32;
         let horiz_speed_sq = lin_vel.x * lin_vel.x + lin_vel.z * lin_vel.z;
-        let vessel_static = horiz_speed_sq < 0.30 && (-lin_vel.y) < 2.8;
+        let vessel_static = horiz_speed_sq < 1.3225 && (-lin_vel.y) < 2.8;
         let sx_u = self.size_x as u32;
         let sz_u = self.size_z as u32;
+        let local_ref_h = regional.sample_wet_height(body_pos.x, body_pos.z, ambient_sea_level);
+        let grid_len = self.shape.usize();
+        let mut reg_wet_h = vec![f32::NAN; grid_len];
+        for x in 0..sx_u {
+            for z in 0..sz_u {
+                let idx = self.shape.linearize([x, z]) as usize;
+                let wx = (self.origin_x + x as i32) as f32 + 0.5;
+                let wz = (self.origin_z + z as i32) as f32 + 0.5;
+                reg_wet_h[idx] = regional.sample_wet_height(wx, wz, f32::NAN);
+            }
+        }
 
         for x in 1..(sx_u - 1) {
             for z in 1..(sz_u - 1) {
@@ -743,13 +796,14 @@ impl LocalFluid {
 
                 let dh_dx = self.h[idx_px] - self.h[idx];
                 let dh_dz = self.h[idx_pz] - self.h[idx];
+                let dry_c = !reg_wet_h[idx].is_finite();
 
-                self.qx[idx] = if self.hull_mask[idx] || self.hull_mask[idx_px] {
+                self.qx[idx] = if self.hull_mask[idx] || self.hull_mask[idx_px] || dry_c || !reg_wet_h[idx_px].is_finite() {
                     0.0
                 } else {
                     (self.qx[idx] - sub_dt * wave_c2 * dh_dx) * damping
                 };
-                self.qz[idx] = if self.hull_mask[idx] || self.hull_mask[idx_pz] {
+                self.qz[idx] = if self.hull_mask[idx] || self.hull_mask[idx_pz] || dry_c || !reg_wet_h[idx_pz].is_finite() {
                     0.0
                 } else {
                     (self.qz[idx] - sub_dt * wave_c2 * dh_dz) * damping
@@ -764,12 +818,11 @@ impl LocalFluid {
                 let idx_mz = self.shape.linearize([x, z - 1]) as usize;
 
                 let edge_dist = x.min(sx_u - 1 - x).min(z).min(sz_u - 1 - z);
+                let sampled_wet = reg_wet_h[idx];
+                let is_dry = !sampled_wet.is_finite();
+                let reg_h = if is_dry { local_ref_h } else { sampled_wet };
 
-                let wx = (self.origin_x + x as i32) as f32 + 0.5;
-                let wz = (self.origin_z + z as i32) as f32 + 0.5;
-                let reg_h = regional.sample_height(wx, wz, ambient_sea_level);
-
-                if edge_dist <= 1 || self.hull_mask[idx] {
+                if edge_dist <= 1 || self.hull_mask[idx] || is_dry {
                     self.h[idx] = reg_h;
                     self.qx[idx] = 0.0;
                     self.qz[idx] = 0.0;

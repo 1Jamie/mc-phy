@@ -52,19 +52,51 @@ public final class WeatherHudOverlay {
 		float trend = WeatherClientState.getPressureTrend();
 		String trendSymbol = trend > 0.45f ? " \u25B2" : (trend < -0.45f ? " \u25BC" : " \u2014");
 		int pressureColor = pressure < 995.0f ? 0xFFFF7766 : (pressure < 1005.0f ? 0xFFFFCC66 : 0xFFCCEEFF);
+		if (trend < -1.0f && ((System.currentTimeMillis() / 350L) & 1L) == 0L) {
+			pressureColor = 0xFFFF4444;
+		}
+
+		float px = (float) mc.player.getX();
+		float pz = (float) mc.player.getZ();
+		float eye = WeatherClientState.getCycloneEyeFactor(px, pz);
+		int domKind = WeatherClientState.getDominantCellKind(px, pz);
+		String stormTag = "";
+		if (eye > 0.15f) {
+			stormTag = " [Eye]";
+		} else if (WeatherClientState.getLocalTemp() > 1.20f && windSpeed > 7.5f && WeatherClientState.getLocalRain() < 0.25f
+			&& WeatherClientState.getAridFactor() > 0.50f) {
+			stormTag = " [Dust]";
+		} else {
+			stormTag = switch (domKind) {
+				case 1 -> " [Squall]";
+				case 2 -> " [Cyclone]";
+				case 4 -> " [Front]";
+				case 5 -> " [Supercell]";
+				case 6 -> " [SuperCyc]";
+				default -> "";
+			};
+		}
 
 		String line1 = String.format(Locale.ROOT, "Wind: %s %.1f kts%s", windDirLabel, windKts, vertArrow);
-		String line2 = String.format(Locale.ROOT, "Baro: %.0f hPa%s", pressure, trendSymbol);
+		String line2 = String.format(Locale.ROOT, "Baro: %.0f hPa%s%s", pressure, trendSymbol, stormTag);
 		String line3 = null;
 		if (aboard != null) {
 			double speedMs = Math.hypot(aboard.getLinVel().x, aboard.getLinVel().z);
 			double speedKts = speedMs * 1.94384;
 			int relAlt = (int) Math.round(aboard.getY() - aboard.getSeaLevel());
 			int floodPct = Math.round(aboard.getFloodFraction() * 100.0f);
+			int deployedAnchors = 0;
+			for (var ve : aboard.getVoxels()) {
+				if ((ve.flags() & (com.mcphy.block.PhysicsHelmBlock.FLAG_SHIP_ANCHOR | com.mcphy.block.PhysicsHelmBlock.FLAG_ANCHOR_DEPLOYED))
+					== (com.mcphy.block.PhysicsHelmBlock.FLAG_SHIP_ANCHOR | com.mcphy.block.PhysicsHelmBlock.FLAG_ANCHOR_DEPLOYED)) {
+					deployedAnchors++;
+				}
+			}
+			String anchorTag = deployedAnchors > 1 ? " | Anchored (" + deployedAnchors + ")" : (deployedAnchors == 1 ? " | Anchored" : "");
 			if (floodPct > 1) {
-				line3 = String.format(Locale.ROOT, "Ship: %.1f kts | %+dm | Flood %d%%", speedKts, relAlt, floodPct);
+				line3 = String.format(Locale.ROOT, "Ship: %.1f kts | %+dm | Flood %d%%%s", speedKts, relAlt, floodPct, anchorTag);
 			} else {
-				line3 = String.format(Locale.ROOT, "Ship: %.1f kts | %+dm", speedKts, relAlt);
+				line3 = String.format(Locale.ROOT, "Ship: %.1f kts | %+dm%s", speedKts, relAlt, anchorTag);
 			}
 		}
 

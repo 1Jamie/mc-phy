@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 public final class PerfProfiler {
 	private static final Logger LOGGER = LoggerFactory.getLogger("mc-phy-perf");
 	private static volatile boolean enabled = false;
+	private static volatile boolean debugOutlineEnabled = false;
 
 	private static final int SERVER_WINDOW = 200;
 	private static int srvCount = 0;
@@ -37,6 +38,14 @@ public final class PerfProfiler {
 	public static void setEnabled(boolean enable) {
 		enabled = enable;
 		reset();
+	}
+
+	public static boolean isDebugOutlineEnabled() {
+		return debugOutlineEnabled;
+	}
+
+	public static void setDebugOutlineEnabled(boolean enable) {
+		debugOutlineEnabled = enable;
 	}
 
 	public static void reset() {

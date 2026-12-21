@@ -126,6 +126,37 @@ public final class HullPocketHelper {
 			}
 		}
 
+		// Diving-bell 3D BFS from padded top/side exterior moving only DOWN (-Y) and HORIZONTALLY (+-X, +-Z).
+		// Any non-solid cell not reached cannot leak air upward or sideways, so it stays dry (diving bell).
+		int pMinY = minY - 1, pMaxY = maxY + 1;
+		int bSx = pMaxX - pMinX + 1;
+		int bSy = pMaxY - pMinY + 1;
+		int bSz = pMaxZ - pMinZ + 1;
+		boolean[] bellExt = new boolean[bSx * bSy * bSz];
+		ArrayDeque<Integer> bq = new ArrayDeque<>();
+		int topStartIdx = ((bSy - 1) * bSx + 0) * bSz + 0;
+		bellExt[topStartIdx] = true;
+		bq.add(topStartIdx);
+		while (!bq.isEmpty()) {
+			int cur = bq.poll();
+			int cz = cur % bSz;
+			int rem = cur / bSz;
+			int cx = rem % bSx;
+			int cy = rem / bSx;
+			int[][] bDirs = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 0, -1}, {0, 0, 1}};
+			for (int[] d : bDirs) {
+				int nx = cx + d[0], ny = cy + d[1], nz = cz + d[2];
+				if (nx < 0 || nx >= bSx || ny < 0 || ny >= bSy || nz < 0 || nz >= bSz) {
+					continue;
+				}
+				int nIdx = (ny * bSx + nx) * bSz + nz;
+				if (!bellExt[nIdx] && !solid.contains(packPos(pMinX + nx, pMinY + ny, pMinZ + nz))) {
+					bellExt[nIdx] = true;
+					bq.add(nIdx);
+				}
+			}
+		}
+
 		// Mirror Rust HullGrid: propagate pocket membership downward under intact upper
 		// rims/decks so a side-wall breach keeps minDryY at the floor instead of snapping up.
 		for (int x = minX; x <= maxX; x++) {
@@ -135,10 +166,16 @@ public final class HullPocketHelper {
 					long pos = packPos(x, y, z);
 					if (solid.contains(pos)) {
 						enclosedAbove = false;
-					} else if (pocket.contains(pos)) {
-						enclosedAbove = true;
-					} else if (enclosedAbove) {
-						pocket.add(pos);
+					} else {
+						int bIdx = ((y - pMinY) * bSx + (x - pMinX)) * bSz + (z - pMinZ);
+						if (!bellExt[bIdx]) {
+							pocket.add(pos);
+						}
+						if (pocket.contains(pos)) {
+							enclosedAbove = true;
+						} else if (enclosedAbove) {
+							pocket.add(pos);
+						}
 					}
 				}
 			}

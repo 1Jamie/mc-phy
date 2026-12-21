@@ -1,5 +1,6 @@
 package com.mcphy.client.render;
 
+import com.mcphy.PerfProfiler;
 import com.mcphy.network.ModPayloads;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
@@ -152,7 +153,7 @@ public final class DebrisRenderer {
 					blockMbs.blockState = bs;
 					blockMbs.biome = mc.level.getBiome(lightPos);
 					blockMbs.lightEngine = mc.level.getLightEngine();
-					collector.submitMovingBlock(poseStack, blockMbs, lightCoords);
+					collector.submitMovingBlock(poseStack, blockMbs, PerfProfiler.isDebugOutlineEnabled() ? 0xFFFF2828 : 0);
 					poseStack.popPose();
 				}
 

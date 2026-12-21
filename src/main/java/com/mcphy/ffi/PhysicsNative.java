@@ -77,6 +77,14 @@ public final class PhysicsNative {
 		ValueLayout.JAVA_FLOAT.withName("pressure_hpa")
 	);
 
+	public static final StructLayout COLLISION_BREAK_EVENT_LAYOUT = MemoryLayout.structLayout(
+		ValueLayout.JAVA_LONG.withName("body_id"),
+		ValueLayout.JAVA_SHORT.withName("local_x"),
+		ValueLayout.JAVA_SHORT.withName("local_y"),
+		ValueLayout.JAVA_SHORT.withName("local_z"),
+		ValueLayout.JAVA_SHORT.withName("_pad")
+	);
+
 	private static final Arena NATIVE_ARENA = Arena.ofShared();
 	private static volatile boolean loaded = false;
 
@@ -86,7 +94,9 @@ public final class PhysicsNative {
 	private static MethodHandle simApplyImpulseAtPoint;
 	private static MethodHandle simStep;
 	private static MethodHandle simStepWeather;
+	private static MethodHandle simStepWeatherWithTime;
 	private static MethodHandle simAdvanceWeather;
+	private static MethodHandle simAdvanceWeatherWithTime;
 	private static MethodHandle simUpdateRegionalBed;
 	private static MethodHandle simReadRegionalWaves;
 	private static MethodHandle simSyncRegionalClusters;
@@ -95,10 +105,15 @@ public final class PhysicsNative {
 	private static MethodHandle simUpdateRegionalClusterMacro;
 	private static MethodHandle simReadRegionalClusterMacro;
 	private static MethodHandle simSampleRegionalWaveHeight;
+	private static MethodHandle simSampleRegionalWetHeight;
 	private static MethodHandle simModifyRegionalWater;
+	private static MethodHandle simReadBasinDeltas;
+	private static MethodHandle simLoadBasinDeltas;
 	private static MethodHandle simReadOutputs;
 	private static MethodHandle simDisassembleBody;
 	private static MethodHandle simUpdateTerrain;
+	private static MethodHandle simUpdateTerrainWithTiers;
+	private static MethodHandle simReadCollisionBreaks;
 	private static MethodHandle simUpdateVoxels;
 	private static MethodHandle simSetBodyState;
 	private static MethodHandle simReadFloodState;
@@ -111,6 +126,9 @@ public final class PhysicsNative {
 	private static MethodHandle simSpawnWeatherCell;
 	private static MethodHandle simClearWeatherCells;
 	private static MethodHandle simSetBaseWind;
+	private static MethodHandle simRemoveWeatherCell;
+	private static MethodHandle simEditWeatherCell;
+	private static MethodHandle simResetWeather;
 	private static MethodHandle simAddTether;
 	private static MethodHandle simRemoveTether;
 	private static MethodHandle simRemoveTethersForBody;
@@ -183,10 +201,32 @@ public final class PhysicsNative {
 				ValueLayout.JAVA_FLOAT
 			)
 		);
+		simStepWeatherWithTime = linker.downcallHandle(
+			lookup.find("sim_step_weather_with_time").orElseThrow(),
+			FunctionDescriptor.ofVoid(
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT
+			)
+		);
 		simAdvanceWeather = linker.downcallHandle(
 			lookup.find("sim_advance_weather").orElseThrow(),
 			FunctionDescriptor.ofVoid(
 				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT
+			)
+		);
+		simAdvanceWeatherWithTime = linker.downcallHandle(
+			lookup.find("sim_advance_weather_with_time").orElseThrow(),
+			FunctionDescriptor.ofVoid(
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
 				ValueLayout.JAVA_FLOAT,
 				ValueLayout.JAVA_FLOAT,
 				ValueLayout.JAVA_FLOAT
@@ -300,6 +340,16 @@ public final class PhysicsNative {
 				ValueLayout.JAVA_FLOAT
 			)
 		);
+		simSampleRegionalWetHeight = linker.downcallHandle(
+			lookup.find("sim_sample_regional_wet_height").orElseThrow(),
+			FunctionDescriptor.of(
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT
+			)
+		);
 		simModifyRegionalWater = linker.downcallHandle(
 			lookup.find("sim_modify_regional_water").orElseThrow(),
 			FunctionDescriptor.of(
@@ -308,6 +358,25 @@ public final class PhysicsNative {
 				ValueLayout.JAVA_FLOAT,
 				ValueLayout.JAVA_FLOAT,
 				ValueLayout.JAVA_FLOAT
+			)
+		);
+		simReadBasinDeltas = linker.downcallHandle(
+			lookup.find("sim_read_basin_deltas").orElseThrow(),
+			FunctionDescriptor.of(
+				ValueLayout.JAVA_INT,
+				ValueLayout.ADDRESS,
+				ValueLayout.ADDRESS,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT
+			)
+		);
+		simLoadBasinDeltas = linker.downcallHandle(
+			lookup.find("sim_load_basin_deltas").orElseThrow(),
+			FunctionDescriptor.ofVoid(
+				ValueLayout.ADDRESS,
+				ValueLayout.ADDRESS,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT
 			)
 		);
 		simReadOutputs = linker.downcallHandle(
@@ -327,6 +396,14 @@ public final class PhysicsNative {
 		simUpdateTerrain = linker.downcallHandle(
 			lookup.find("sim_update_terrain").orElseThrow(),
 			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+		);
+		simUpdateTerrainWithTiers = linker.downcallHandle(
+			lookup.find("sim_update_terrain_with_tiers").orElseThrow(),
+			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+		);
+		simReadCollisionBreaks = linker.downcallHandle(
+			lookup.find("sim_read_collision_breaks").orElseThrow(),
+			FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
 		);
 		simUpdateVoxels = linker.downcallHandle(
 			lookup.find("sim_update_voxels").orElseThrow(),
@@ -442,6 +519,33 @@ public final class PhysicsNative {
 				ValueLayout.JAVA_FLOAT,
 				ValueLayout.JAVA_FLOAT
 			)
+		);
+		simRemoveWeatherCell = linker.downcallHandle(
+			lookup.find("sim_remove_weather_cell").orElseThrow(),
+			FunctionDescriptor.of(
+				ValueLayout.JAVA_BYTE,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT
+			)
+		);
+		simEditWeatherCell = linker.downcallHandle(
+			lookup.find("sim_edit_weather_cell").orElseThrow(),
+			FunctionDescriptor.of(
+				ValueLayout.JAVA_BYTE,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT
+			)
+		);
+		simResetWeather = linker.downcallHandle(
+			lookup.find("sim_reset_weather").orElseThrow(),
+			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS)
 		);
 		simAddTether = linker.downcallHandle(
 			lookup.find("sim_add_tether").orElseThrow(),
@@ -655,6 +759,21 @@ public final class PhysicsNative {
 		}
 	}
 
+	public static void simStepWeather(
+		MemorySegment world,
+		float dt,
+		MemorySegment boundaryHeights,
+		float rainLevel,
+		float thunderLevel,
+		float dayTimeNorm
+	) {
+		try {
+			simStepWeatherWithTime.invokeExact(world, dt, boundaryHeights, rainLevel, thunderLevel, dayTimeNorm);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
 	public static void simAdvanceWeather(
 		MemorySegment world,
 		float totalDt,
@@ -663,6 +782,28 @@ public final class PhysicsNative {
 	) {
 		try {
 			simAdvanceWeather.invokeExact(world, totalDt, rainLevel, thunderLevel);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simAdvanceWeather(
+		MemorySegment world,
+		float totalDt,
+		float rainLevel,
+		float thunderLevel,
+		float startDayTimeNorm,
+		float endDayTimeNorm
+	) {
+		try {
+			simAdvanceWeatherWithTime.invokeExact(
+				world,
+				totalDt,
+				rainLevel,
+				thunderLevel,
+				startDayTimeNorm,
+				endDayTimeNorm
+			);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}
@@ -817,6 +958,19 @@ public final class PhysicsNative {
 		}
 	}
 
+	public static float simSampleRegionalWetHeight(
+		MemorySegment world,
+		float worldX,
+		float worldZ,
+		float fallback
+	) {
+		try {
+			return (float) simSampleRegionalWetHeight.invokeExact(world, worldX, worldZ, fallback);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
 	public static float simModifyRegionalWater(
 		MemorySegment world,
 		float worldX,
@@ -825,6 +979,32 @@ public final class PhysicsNative {
 	) {
 		try {
 			return (float) simModifyRegionalWater.invokeExact(world, worldX, worldZ, deltaVolume);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static int simReadBasinDeltas(
+		MemorySegment world,
+		MemorySegment outXz,
+		MemorySegment outDelta,
+		int maxCount
+	) {
+		try {
+			return (int) simReadBasinDeltas.invokeExact(world, outXz, outDelta, maxCount);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simLoadBasinDeltas(
+		MemorySegment world,
+		MemorySegment inXz,
+		MemorySegment inDelta,
+		int count
+	) {
+		try {
+			simLoadBasinDeltas.invokeExact(world, inXz, inDelta, count);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}
@@ -854,6 +1034,22 @@ public final class PhysicsNative {
 	public static void simUpdateTerrain(MemorySegment world, MemorySegment blocks, int count) {
 		try {
 			simUpdateTerrain.invokeExact(world, blocks, count);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simUpdateTerrainWithTiers(MemorySegment world, MemorySegment blocks, MemorySegment tiers, int count) {
+		try {
+			simUpdateTerrainWithTiers.invokeExact(world, blocks, tiers, count);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static int simReadCollisionBreaks(MemorySegment world, MemorySegment outEvents, int maxCount) {
+		try {
+			return (int) simReadCollisionBreaks.invokeExact(world, outEvents, maxCount);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}
@@ -992,6 +1188,42 @@ public final class PhysicsNative {
 	public static void simSetBaseWind(MemorySegment world, float angleRad, float breeze) {
 		try {
 			simSetBaseWind.invokeExact(world, angleRad, breeze);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static boolean simRemoveWeatherCell(MemorySegment world, int cellId) {
+		try {
+			return ((byte) simRemoveWeatherCell.invokeExact(world, cellId)) != 0;
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static boolean simEditWeatherCell(
+		MemorySegment world,
+		int cellId,
+		float centerX,
+		float centerZ,
+		float velX,
+		float velZ,
+		float radius,
+		float halfLength,
+		float intensity
+	) {
+		try {
+			return ((byte) simEditWeatherCell.invokeExact(
+				world, cellId, centerX, centerZ, velX, velZ, radius, halfLength, intensity
+			)) != 0;
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simResetWeather(MemorySegment world) {
+		try {
+			simResetWeather.invokeExact(world);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}

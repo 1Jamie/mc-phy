@@ -19,5 +19,9 @@
   "advancements.mc-phy.craft_airship.title": "Take to the Skies",
   "advancements.mc-phy.craft_airship.description": "Craft a Lift Balloon to lift your vessel into the air",
   "advancements.mc-phy.craft_advanced.title": "Fine-Tuned Vessel",
-  "advancements.mc-phy.craft_advanced.description": "Craft a Trim Ballast or Aero-Lightning Rod for precision control"
+  "advancements.mc-phy.craft_advanced.description": "Craft a Trim Ballast or Aero-Lightning Rod for precision control",
+  "advancements.mc-phy.assemble_vessel.title": "Launch Day",
+  "advancements.mc-phy.assemble_vessel.description": "Assemble your first vessel using a Physics Helm",
+  "advancements.mc-phy.moor_vessel.title": "Safe Harbor",
+  "advancements.mc-phy.moor_vessel.description": "Moor a vessel to a post or tow another vessel with a Lead"
 }

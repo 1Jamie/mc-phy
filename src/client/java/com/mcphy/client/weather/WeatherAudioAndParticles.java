@@ -13,7 +13,9 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.CampfireBlock;
 import net.minecraft.world.level.block.DoorBlock;
@@ -94,42 +96,38 @@ public final class WeatherAudioAndParticles {
 		float wy = WeatherClientState.getWindY();
 		float wz = WeatherClientState.getWindZ();
 		float windSpeed = WeatherClientState.getWindSpeedHoriz();
-		float rain = WeatherClientState.getLocalRain();
-		float thunder = WeatherClientState.getLocalThunder();
+		float rain = WeatherClientState.getNormalizedRain();
+		float thunder = WeatherClientState.getNormalizedThunder();
 
 		float pxPlayer = (float) mc.player.getX();
 		float pzPlayer = (float) mc.player.getZ();
 		int domKind = WeatherClientState.getDominantCellKind(pxPlayer, pzPlayer);
 		float maxIntensity = WeatherClientState.getMaxNearbyIntensity(pxPlayer, pzPlayer);
+		float localTemp = WeatherClientState.getLocalTemp();
+		boolean isSnowTemp = localTemp < 0.15f;
+		WeatherClientState.updateAridFactor(mc.level, mc.player.blockPosition());
+		float aridFactor = WeatherClientState.getAridFactor();
+		boolean isDustWind = !isSnowTemp && aridFactor > 0.10f && localTemp > 1.20f && windSpeed > 7.5f && rain < 0.35f;
 
-		// 1. Wind-streak / cloud-scud particles when wind is brisk or player is aloft
-		boolean aloft = mc.player.getY() > 82.0;
-		if (windSpeed > 5.5f || Math.abs(wy) > 1.2f || (aloft && windSpeed > 3.0f)) {
-			int count = windSpeed > 11.0f ? 2 : 1;
-			float prob = aloft ? 0.55f : (domKind == 2 ? 0.45f : 0.28f);
-			if (rng.nextFloat() < prob) {
-				for (int i = 0; i < count; i++) {
-					double px = mc.player.getX() + (rng.nextDouble() - 0.5) * 26.0 - wx * 0.6;
-					double py = mc.player.getY() + 1.0 + (rng.nextDouble() - 0.3) * 10.0;
-					double pz = mc.player.getZ() + (rng.nextDouble() - 0.5) * 26.0 - wz * 0.6;
-					mc.level.addParticle(
-						ParticleTypes.CLOUD,
-						px, py, pz,
-						wx * 0.055, wy * 0.035, wz * 0.055
-					);
-				}
-			}
+		// 1. Dust-wind particles scaled smoothly across arid coastlines
+		if (isDustWind && rng.nextFloat() < 0.50f * aridFactor) {
+			double px = mc.player.getX() + (rng.nextDouble() - 0.5) * 26.0 - wx * 0.6;
+			double py = mc.player.getY() + 0.3 + (rng.nextDouble() - 0.3) * 4.0;
+			double pz = mc.player.getZ() + (rng.nextDouble() - 0.5) * 26.0 - wz * 0.6;
+			mc.level.addParticle(ParticleTypes.CLOUD, px, py, pz, wx * 0.055, wy * 0.035, wz * 0.055);
 		}
 
-		// 2. Wind-slanted rain curtains & cyclone sea-spray streaks + broadphase/voxel hull impact
+		// 2. Wind-slanted rain / snow curtains & cyclone sea-spray streaks + broadphase/voxel hull impact
 		List<PhysicsVesselEntity> nearbyVessels = mc.level.getEntitiesOfClass(
 			PhysicsVesselEntity.class,
 			mc.player.getBoundingBox().inflate(24.0)
 		);
 		updateFallingDropsAgainstHulls(mc, nearbyVessels, rng, wx, wz);
 
-		if (rain > 0.22f && !mc.player.isUnderWater()) {
-			int drops = Math.min(12, (int) (rain * (domKind == 1 ? 11.0f : 9.0f)));
+		float rainNorm = rain * (1.0f - aridFactor * 0.75f);
+		if (rainNorm > 0.0f && !mc.player.isUnderWater() && !isDustWind) {
+			float desiredDrops = rainNorm * (domKind == 1 ? 12.0f : 10.0f);
+			int drops = Math.min(12, (int) desiredDrops + (rng.nextFloat() < (desiredDrops - (int) desiredDrops) ? 1 : 0));
 			Vector3f dropProbe = new Vector3f();
 			Quaternionf dropInvRot = new Quaternionf();
 			for (int i = 0; i < drops; i++) {
@@ -140,33 +138,26 @@ public final class WeatherAudioAndParticles {
 					continue;
 				}
 				Particle drop = mc.particleEngine.createParticle(
-					ParticleTypes.RAIN,
+					isSnowTemp ? ParticleTypes.SNOWFLAKE : ParticleTypes.RAIN,
 					px, py, pz,
-					wx * 0.09, -0.55 + wy * 0.04, wz * 0.09
+					wx * (isSnowTemp ? 0.05 : 0.09), (isSnowTemp ? -0.18 : -0.55) + wy * 0.04, wz * (isSnowTemp ? 0.05 : 0.09)
 				);
 				if (drop != null && FALLING_DROPS.size() < 96) {
 					FALLING_DROPS.add(new FallingDrop(drop, px, py, pz));
-				}
-			}
-			// Violent cyclones kick up fine sea spray near sea level (never inside dry bilges)
-			if (domKind == 2 && maxIntensity > 0.85f && mc.player.getY() < 74.0 && rng.nextFloat() < 0.45f) {
-				double sx = mc.player.getX() + (rng.nextDouble() - 0.5) * 18.0;
-				double sz = mc.player.getZ() + (rng.nextDouble() - 0.5) * 18.0;
-				if (!RegionalWaveRenderer.isPointInDryHullList(nearbyVessels, (float) sx, 63.3f, (float) sz, new Vector3f(), new Quaternionf())) {
-					mc.level.addParticle(
-						ParticleTypes.SPLASH,
-						sx, 63.3, sz,
-						wx * 0.12, 0.18 + rng.nextDouble() * 0.15, wz * 0.12
-					);
 				}
 			}
 		}
 
 		// 2b. Carry existing hull rain splats in the vessel's reference frame & spawn surface splats
 		updateActiveHullSplats(nearbyVessels);
-		float effectiveRain = Math.max(rain, mc.level.isRaining() ? mc.level.getRainLevel(1.0f) : 0.0f);
-		if (effectiveRain > 0.20f && !mc.player.isUnderWater() && !nearbyVessels.isEmpty()) {
-			spawnHullRainSplats(mc, nearbyVessels, rng, effectiveRain, wx, wz);
+		float effectiveRainNorm = Math.max(rainNorm, mc.level.isRaining() ? mc.level.getRainLevel(1.0f) : 0.0f);
+		if (effectiveRainNorm > 0.0f && !mc.player.isUnderWater() && !nearbyVessels.isEmpty()) {
+			spawnHullRainSplats(mc, nearbyVessels, rng, effectiveRainNorm, wx, wz);
+		}
+
+		// 2b-ii. Wind-driven sea spray (water + wind) and diffuse ground mist (heavy rain + exposed surfaces)
+		if (!mc.player.isUnderWater() && !isDustWind && !isSnowTemp) {
+			spawnMistAndSeaSpray(mc, nearbyVessels, rng, wx, wz, windSpeed, rainNorm);
 		}
 
 		// 2c. Emit wind-blown campfire smoke plumes from lit campfires on nearby vessels
@@ -183,8 +174,7 @@ public final class WeatherAudioAndParticles {
 		if (rainSoundCooldown > 0) {
 			rainSoundCooldown--;
 		} else if (!mc.player.isUnderWater()) {
-			float rainNorm = Math.max(0.0f, Math.min(1.0f, (rain - 0.22f) / 0.78f));
-			if (rainNorm > 0.15f && mc.level.getRainLevel(1.0f) < 0.35f) {
+			if (rainNorm > 0.10f && mc.level.getRainLevel(1.0f) < 0.35f) {
 				float vol = rainNorm * rainNorm * 0.36f;
 				// Lighter squalls sound brisker (higher pitch); heavy cyclones sound deeper
 				float pitch = maxIntensity > 1.0f ? 0.84f : (maxIntensity < 0.7f ? 1.08f : 0.96f);
@@ -462,7 +452,11 @@ public final class WeatherAudioAndParticles {
 		if (ACTIVE_SPLATS.size() >= 64) {
 			return;
 		}
-		int dropsPerVessel = Math.min(8, Math.max(1, (int) (rain * 7.0f)));
+		float desiredDrops = rain * 8.0f;
+		int dropsPerVessel = Math.min(8, (int) desiredDrops + (rng.nextFloat() < (desiredDrops - (int) desiredDrops) ? 1 : 0));
+		if (dropsPerVessel <= 0) {
+			return;
+		}
 		Vector3f local = new Vector3f();
 		Quaternionf rot = new Quaternionf();
 		Map<Long, ModPayloads.VoxelEntry> topByCol = new HashMap<>();
@@ -513,7 +507,12 @@ public final class WeatherAudioAndParticles {
 				double px = vx + local.x;
 				double py = vy + local.y;
 				double pz = vz + local.z;
-				if (mc.player.distanceToSqr(px, py, pz) > 18.0 * 18.0) {
+				double distSqr = mc.player.distanceToSqr(px, py, pz);
+				if (distSqr > 18.0 * 18.0) {
+					continue;
+				}
+				// Under heavy particle load, prioritize splashes closer to the player
+				if (ACTIVE_SPLATS.size() > 40 && rng.nextFloat() > (1.0f - (float) Math.sqrt(distSqr) / 22.0f)) {
 					continue;
 				}
 				Particle p = mc.particleEngine.createParticle(
@@ -526,12 +525,13 @@ public final class WeatherAudioAndParticles {
 				if (p != null) {
 					ACTIVE_SPLATS.add(new ShipRainSplat(p, vessel.getBodyId(), localOff, 0.04f + rng.nextFloat() * 0.04f));
 				}
-				if (rain > 0.72f && rng.nextFloat() < 0.25f) {
+				float splashChance = 0.06f + 0.34f * rain;
+				if (rng.nextFloat() < splashChance && ACTIVE_SPLATS.size() < 64) {
 					Particle sp = mc.particleEngine.createParticle(
 						ParticleTypes.SPLASH,
 						px, py + 0.02, pz,
 						(rng.nextFloat() - 0.5f) * 0.04 + windX * 0.008,
-						0.07,
+						0.05 + 0.03 * rain,
 						(rng.nextFloat() - 0.5f) * 0.04 + windZ * 0.008
 					);
 					if (sp != null) {
@@ -540,6 +540,96 @@ public final class WeatherAudioAndParticles {
 				}
 			}
 		}
+	}
+
+	private static void spawnMistAndSeaSpray(
+		Minecraft mc,
+		List<PhysicsVesselEntity> nearbyVessels,
+		RandomSource rng,
+		float windX,
+		float windZ,
+		float windSpeed,
+		float rainNorm
+	) {
+		float windRamp = smoothstep(6.0f, 10.0f, windSpeed);
+		float mistRamp = smoothstep(0.25f, 0.85f, rainNorm);
+		if (windRamp <= 0.02f && mistRamp <= 0.02f) {
+			return;
+		}
+		Vector3f probe = new Vector3f();
+		Quaternionf invRot = new Quaternionf();
+		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+		double camX = mc.player.getX();
+		double camZ = mc.player.getZ();
+
+		// 1. Surface sea spray: water + high wind, low horizontal wind-advected puffs
+		int sprayBudget = windRamp > 0.02f ? Math.min(4, 1 + (int) (windRamp * 3.5f)) : 0;
+		for (int i = 0; i < sprayBudget; i++) {
+			if (rng.nextFloat() > windRamp * (0.55f + 0.45f * rainNorm)) {
+				continue;
+			}
+			double dist = 3.5 + rng.nextDouble() * 16.5;
+			double angle = rng.nextDouble() * Math.PI * 2.0;
+			int sx = (int) Math.floor(camX + Math.cos(angle) * dist);
+			int sz = (int) Math.floor(camZ + Math.sin(angle) * dist);
+			int surfY = mc.level.getHeight(Heightmap.Types.WORLD_SURFACE, sx, sz);
+			cursor.set(sx, surfY - 1, sz);
+			if (!mc.level.getFluidState(cursor).is(FluidTags.WATER)) {
+				continue;
+			}
+			cursor.set(sx, surfY, sz);
+			if (!mc.level.canSeeSky(cursor)) {
+				continue;
+			}
+			double px = sx + rng.nextDouble();
+			double py = surfY + 0.12 + rng.nextDouble() * 0.35;
+			double pz = sz + rng.nextDouble();
+			if (RegionalWaveRenderer.isPointInDryHullList(nearbyVessels, (float) px, (float) py, (float) pz, probe, invRot)) {
+				continue;
+			}
+			mc.level.addParticle(
+				ParticleTypes.CLOUD,
+				px, py, pz,
+				windX * 0.042 + (rng.nextDouble() - 0.5) * 0.02,
+				0.015 + rng.nextDouble() * 0.02,
+				windZ * 0.042 + (rng.nextDouble() - 0.5) * 0.02
+			);
+		}
+
+		// 2. Ground mist: heavy rain + exposed surfaces, diffuse low-alpha drift
+		int mistBudget = mistRamp > 0.02f ? Math.min(3, 1 + (int) (mistRamp * 2.5f)) : 0;
+		for (int i = 0; i < mistBudget; i++) {
+			if (rng.nextFloat() > mistRamp * 0.65f) {
+				continue;
+			}
+			double dist = 4.0 + rng.nextDouble() * 15.0;
+			double angle = rng.nextDouble() * Math.PI * 2.0;
+			int mx = (int) Math.floor(camX + Math.cos(angle) * dist);
+			int mz = (int) Math.floor(camZ + Math.sin(angle) * dist);
+			int surfY = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, mx, mz);
+			cursor.set(mx, surfY, mz);
+			if (!mc.level.canSeeSky(cursor)) {
+				continue;
+			}
+			double px = mx + rng.nextDouble();
+			double py = surfY + 0.25 + rng.nextDouble() * 0.65;
+			double pz = mz + rng.nextDouble();
+			if (RegionalWaveRenderer.isPointInDryHullList(nearbyVessels, (float) px, (float) py, (float) pz, probe, invRot)) {
+				continue;
+			}
+			mc.level.addParticle(
+				ParticleTypes.CAMPFIRE_COSY_SMOKE,
+				px, py, pz,
+				windX * 0.012 + (rng.nextDouble() - 0.5) * 0.01,
+				0.006 + rng.nextDouble() * 0.008,
+				windZ * 0.012 + (rng.nextDouble() - 0.5) * 0.01
+			);
+		}
+	}
+
+	private static float smoothstep(float edge0, float edge1, float x) {
+		float t = Math.max(0.0f, Math.min(1.0f, (x - edge0) / (edge1 - edge0)));
+		return t * t * (3.0f - 2.0f * t);
 	}
 
 	private static void spawnVesselCampfireSmoke(
