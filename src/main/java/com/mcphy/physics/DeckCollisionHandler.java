@@ -1855,9 +1855,10 @@ public final class DeckCollisionHandler {
 			}
 		}
 
-		// Standard 0.60m step-up when blocked horizontally while grounded (skip on ladders so tight
-		// hatch walls never pop a climbing player back onto the upper deck rim)
-		if (!onLadder && (hitWallX || hitWallZ) && (hitFloor || player.onGround())) {
+		// Standard 0.60m step-up when blocked horizontally while grounded, or when stepping off the
+		// top of a ladder onto the deck (skip while actively descending into a hatch).
+		boolean allowLadderExitStep = onLadder && dy >= -0.02f && !hitCeiling;
+		if ((hitWallX || hitWallZ) && ((!onLadder && (hitFloor || player.onGround())) || allowLadderExitStep)) {
 			float sx = startLocal.x;
 			float sy = ry;
 			float sz = startLocal.z;
