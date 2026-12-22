@@ -748,8 +748,57 @@ public final class DeckCollisionHandler {
 					&& !e.isPassenger()
 					&& e.isAlive()
 					&& (e instanceof net.minecraft.world.entity.LivingEntity
-						|| e instanceof net.minecraft.world.entity.item.ItemEntity)
+						|| e instanceof net.minecraft.world.entity.item.ItemEntity
+						|| e instanceof net.minecraft.world.entity.ExperienceOrb
+						|| e instanceof net.minecraft.world.entity.vehicle.VehicleEntity)
 			);
+			// Block/deflect projectiles (arrows, tridents, fireballs, snowballs, pearls, etc.)
+			// against solid vessel hull voxels so enemies can't shoot straight through cabin walls.
+			List<net.minecraft.world.entity.projectile.Projectile> nearbyProj = level.getEntitiesOfClass(
+				net.minecraft.world.entity.projectile.Projectile.class,
+				vessel.getBoundingBox().inflate(2.5),
+				p -> p.isAlive() && !p.isPassenger()
+			);
+			if (!nearbyProj.isEmpty()) {
+				Vector3f pvPos = new Vector3f((float) vessel.getX(), (float) vessel.getY(), (float) vessel.getZ());
+				Quaternionf pInvRot = new Quaternionf(vessel.getRotation()).invert();
+				Vector3f pCom = vessel.getComLocal();
+				for (net.minecraft.world.entity.projectile.Projectile proj : nearbyProj) {
+					Vec3 cur = proj.position();
+					Vec3 vel = proj.getDeltaMovement();
+					if (vel.lengthSqr() < 1e-6) {
+						continue;
+					}
+					Vec3 prev = new Vec3(proj.xo, proj.yo, proj.zo);
+					// Sweep from previous tick to current, plus short lookahead to stop fast arrows tunneling
+					Vec3 end = cur.add(vel);
+					Vec3 hit = clipRayAgainstVessel(level, vessel, pvPos, pInvRot, pCom, prev, end);
+					if (hit == null) {
+						continue;
+					}
+					Vec3 dir = vel.normalize();
+					Vec3 backed = hit.subtract(dir.scale(0.08));
+					proj.setPos(backed.x, backed.y, backed.z);
+					if (proj instanceof net.minecraft.world.entity.projectile.arrow.AbstractArrow) {
+						// Never discard arrows/tridents so players never lose enchanted gear;
+						// bounce/drop them cleanly outside the struck hull face.
+						proj.setDeltaMovement(-vel.x * 0.15, Math.min(0.05, -vel.y * 0.15), -vel.z * 0.15);
+						proj.needsSync = true;
+						level.playSound(null, backed.x, backed.y, backed.z,
+							net.minecraft.sounds.SoundEvents.ARROW_HIT, net.minecraft.sounds.SoundSource.NEUTRAL, 0.8f, 1.0f);
+					} else if (proj instanceof net.minecraft.world.entity.projectile.hurtingprojectile.LargeFireball) {
+						level.explode(proj, backed.x, backed.y, backed.z, 1.0f, net.minecraft.world.level.Level.ExplosionInteraction.NONE);
+						proj.discard();
+					} else if (!(proj instanceof net.minecraft.world.entity.projectile.FishingHook)) {
+						level.playSound(null, backed.x, backed.y, backed.z,
+							net.minecraft.sounds.SoundEvents.SNOWBALL_THROW, net.minecraft.sounds.SoundSource.NEUTRAL, 0.5f, 0.8f);
+						proj.discard();
+					} else {
+						proj.setDeltaMovement(Vec3.ZERO);
+						proj.needsSync = true;
+					}
+				}
+			}
 			if (nearby.isEmpty()) {
 				continue;
 			}
@@ -842,6 +891,58 @@ public final class DeckCollisionHandler {
 					}
 				}
 				if (!onDeck && !alreadyBound) {
+					// Prevent swimming/unattached mobs (e.g. Drowned) and entities from phasing
+					// through solid hull walls or the bottom of the ship without binding them to deck.
+					boolean pushed = false;
+					for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
+						if ((v.flags() & 1) == 0) {
+							continue;
+						}
+						BlockState bs = Block.stateById(v.blockStateId());
+						var colShape = bs.getCollisionShape(level, BlockPos.ZERO);
+						if (colShape.isEmpty()) {
+							continue;
+						}
+						float bMinY = (v.ly() - 0.5f) + (float) colShape.min(Direction.Axis.Y);
+						float bMaxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
+						if (bMaxY <= localPos.y + 0.04f || bMinY >= localPos.y + entHeight - 0.02f) {
+							continue;
+						}
+						float minX = (v.lx() - 0.5f) + (float) colShape.min(Direction.Axis.X) - halfW;
+						float maxX = (v.lx() - 0.5f) + (float) colShape.max(Direction.Axis.X) + halfW;
+						float minZ = (v.lz() - 0.5f) + (float) colShape.min(Direction.Axis.Z) - halfW;
+						float maxZ = (v.lz() - 0.5f) + (float) colShape.max(Direction.Axis.Z) + halfW;
+						if (localPos.x <= minX || localPos.x >= maxX || localPos.z <= minZ || localPos.z >= maxZ) {
+							continue;
+						}
+						float pushNegX = minX - localPos.x;
+						float pushPosX = maxX - localPos.x;
+						float pushNegZ = minZ - localPos.z;
+						float pushPosZ = maxZ - localPos.z;
+						float pushDown = bMinY - (localPos.y + entHeight);
+						float bestX = Math.abs(pushNegX) < Math.abs(pushPosX) ? pushNegX : pushPosX;
+						float bestZ = Math.abs(pushNegZ) < Math.abs(pushPosZ) ? pushNegZ : pushPosZ;
+						float ax = Math.abs(bestX);
+						float az = Math.abs(bestZ);
+						float ad = Math.abs(pushDown);
+						if (ad < ax && ad < az && pushDown < 0.0f) {
+							localPos.y += pushDown;
+						} else if (ax < az) {
+							localPos.x += bestX;
+						} else {
+							localPos.z += bestZ;
+						}
+						pushed = true;
+					}
+					if (pushed) {
+						Vector3f resolvedWorld = new Vector3f(localPos).sub(com).rotate(vesselRot).add(vesselPos);
+						e.setPos(resolvedWorld.x, resolvedWorld.y, resolvedWorld.z);
+						Vec3 ev = e.getDeltaMovement();
+						if (e instanceof net.minecraft.world.entity.LivingEntity
+							|| e instanceof net.minecraft.world.entity.vehicle.VehicleEntity) {
+							e.setDeltaMovement(ev.x * 0.2, Math.min(0.0, ev.y), ev.z * 0.2);
+						}
+					}
 					continue;
 				}
 				if (onDeck) {
@@ -1304,6 +1405,126 @@ public final class DeckCollisionHandler {
 
 	public static boolean isEyeDryInHull(Entity entity) {
 		return isPointInHullAboveWater(entity, entity.getEyeY(), 0.0f);
+	}
+
+	/**
+	 * Returns true if the world-space line segment [from, to] intersects any solid voxel
+	 * on any nearby PhysicsVesselEntity (used for mob line-of-sight and explosion occlusion).
+	 */
+	public static boolean isRayBlockedByVessel(net.minecraft.world.level.Level level, Vec3 from, Vec3 to) {
+		if (level == null || from.distanceToSqr(to) < 1e-6) {
+			return false;
+		}
+		List<PhysicsVesselEntity> vessels = level.getEntitiesOfClass(
+			PhysicsVesselEntity.class,
+			new net.minecraft.world.phys.AABB(from, to).inflate(1.5)
+		);
+		if (vessels.isEmpty()) {
+			return false;
+		}
+		Vector3f vPos = new Vector3f();
+		Quaternionf invRot = new Quaternionf();
+		for (PhysicsVesselEntity vessel : vessels) {
+			if (vessel.isRemoved() || vessel.getVoxels().isEmpty()) {
+				continue;
+			}
+			vPos.set((float) vessel.getX(), (float) vessel.getY(), (float) vessel.getZ());
+			invRot.set(vessel.getRotation()).invert();
+			if (clipRayAgainstVessel(level, vessel, vPos, invRot, vessel.getComLocal(), from, to) != null) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static Vec3 clipRayAgainstVessel(
+		net.minecraft.world.level.Level level,
+		PhysicsVesselEntity vessel,
+		Vector3f vPos,
+		Quaternionf invRot,
+		Vector3f com,
+		Vec3 from,
+		Vec3 to
+	) {
+		Vector3f a = new Vector3f((float) from.x, (float) from.y, (float) from.z).sub(vPos).rotate(invRot).add(com);
+		Vector3f b = new Vector3f((float) to.x, (float) to.y, (float) to.z).sub(vPos).rotate(invRot).add(com);
+		float dx = b.x - a.x;
+		float dy = b.y - a.y;
+		float dz = b.z - a.z;
+		float bestT = Float.MAX_VALUE;
+		for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
+			if ((v.flags() & 1) == 0) {
+				continue;
+			}
+			BlockState bs = Block.stateById(v.blockStateId());
+			var colShape = bs.getCollisionShape(level, BlockPos.ZERO);
+			if (colShape.isEmpty()) {
+				continue;
+			}
+			float minX = (v.lx() - 0.5f) + (float) colShape.min(Direction.Axis.X);
+			float maxX = (v.lx() - 0.5f) + (float) colShape.max(Direction.Axis.X);
+			float minY = (v.ly() - 0.5f) + (float) colShape.min(Direction.Axis.Y);
+			float maxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
+			float minZ = (v.lz() - 0.5f) + (float) colShape.min(Direction.Axis.Z);
+			float maxZ = (v.lz() - 0.5f) + (float) colShape.max(Direction.Axis.Z);
+			float t = intersectSegmentAABB(a.x, a.y, a.z, dx, dy, dz, minX, maxX, minY, maxY, minZ, maxZ);
+			if (t >= 0.0f && t < bestT) {
+				bestT = t;
+			}
+		}
+		if (bestT <= 1.0f) {
+			return new Vec3(
+				from.x + (to.x - from.x) * bestT,
+				from.y + (to.y - from.y) * bestT,
+				from.z + (to.z - from.z) * bestT
+			);
+		}
+		return null;
+	}
+
+	private static float intersectSegmentAABB(
+		float ox, float oy, float oz,
+		float dx, float dy, float dz,
+		float minX, float maxX,
+		float minY, float maxY,
+		float minZ, float maxZ
+	) {
+		float tMin = 0.0f;
+		float tMax = 1.0f;
+		if (Math.abs(dx) < 1e-6f) {
+			if (ox < minX || ox > maxX) return -1.0f;
+		} else {
+			float invD = 1.0f / dx;
+			float t1 = (minX - ox) * invD;
+			float t2 = (maxX - ox) * invD;
+			if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+			tMin = Math.max(tMin, t1);
+			tMax = Math.min(tMax, t2);
+			if (tMin > tMax) return -1.0f;
+		}
+		if (Math.abs(dy) < 1e-6f) {
+			if (oy < minY || oy > maxY) return -1.0f;
+		} else {
+			float invD = 1.0f / dy;
+			float t1 = (minY - oy) * invD;
+			float t2 = (maxY - oy) * invD;
+			if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+			tMin = Math.max(tMin, t1);
+			tMax = Math.min(tMax, t2);
+			if (tMin > tMax) return -1.0f;
+		}
+		if (Math.abs(dz) < 1e-6f) {
+			if (oz < minZ || oz > maxZ) return -1.0f;
+		} else {
+			float invD = 1.0f / dz;
+			float t1 = (minZ - oz) * invD;
+			float t2 = (maxZ - oz) * invD;
+			if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+			tMin = Math.max(tMin, t1);
+			tMax = Math.min(tMax, t2);
+			if (tMin > tMax) return -1.0f;
+		}
+		return tMin;
 	}
 
 	/**

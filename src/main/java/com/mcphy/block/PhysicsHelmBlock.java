@@ -379,55 +379,73 @@ public class PhysicsHelmBlock extends Block {
 	 * Levers / Redstone Blocks / Lit Furnaces energize adjacent blocks and Redstone Dust lines,
 	 * activating only the Propellers and Rudders wired to that specific circuit.
 	 */
-	public static void propagateRedstone(List<ModPayloads.VoxelEntry> voxels) {
-		Map<Long, Integer> indexByPos = new HashMap<>(voxels.size());
-		for (int i = 0; i < voxels.size(); i++) {
-			ModPayloads.VoxelEntry v = voxels.get(i);
-			indexByPos.put(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()), i);
+	private static int sampleComparatorInput(
+		List<ModPayloads.VoxelEntry> voxels,
+		Map<Long, Integer> indexByPos,
+		Map<Long, Integer> powerLevel,
+		Map<Long, Integer> compOutputs,
+		Map<Long, Integer> analogOutputs,
+		int cx, int cy, int cz,
+		Direction dir,
+		boolean isSide
+	) {
+		int nx = cx + dir.getStepX();
+		int ny = cy + dir.getStepY();
+		int nz = cz + dir.getStepZ();
+		long nKey = HullPocketHelper.packPos(nx, ny, nz);
+		Integer nIdx = indexByPos.get(nKey);
+		if (nIdx == null) {
+			return 0;
 		}
-
-		Map<Long, Integer> powerLevel = new HashMap<>();
-		ArrayDeque<long[]> queue = new ArrayDeque<>();
-
-		for (ModPayloads.VoxelEntry v : voxels) {
-			BlockState bs = Block.stateById(v.blockStateId());
-			int srcPower = 0;
-			if (bs.getBlock() instanceof LeverBlock && bs.getValue(LeverBlock.POWERED)) {
-				srcPower = 15;
-			} else if (bs.getBlock() instanceof ButtonBlock && bs.getValue(ButtonBlock.POWERED)) {
-				srcPower = 15;
-			} else if (bs.is(Blocks.REDSTONE_BLOCK)) {
-				srcPower = 15;
-			} else if (bs.getBlock() instanceof AbstractFurnaceBlock && bs.getValue(AbstractFurnaceBlock.LIT)) {
-				srcPower = 10;
-			} else if (bs.getBlock() instanceof RedstoneTorchBlock && bs.getValue(RedstoneTorchBlock.LIT)) {
-				srcPower = 15;
-			} else if (bs.getBlock() instanceof BasePressurePlateBlock) {
-				if (bs.hasProperty(PressurePlateBlock.POWERED) && bs.getValue(PressurePlateBlock.POWERED)) {
-					srcPower = 15;
-				} else if (bs.hasProperty(WeightedPressurePlateBlock.POWER)) {
-					srcPower = bs.getValue(WeightedPressurePlateBlock.POWER);
-				}
-			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.DaylightDetectorBlock) {
-				srcPower = bs.getValue(net.minecraft.world.level.block.DaylightDetectorBlock.POWER);
-			} else if (bs.getBlock() instanceof LecternBlock) {
-				int dial = (v.flags() >> 16) & 0xF;
-				if (dial == 0 && bs.getValue(LecternBlock.POWERED)) {
-					dial = 15;
-				}
-				srcPower = dial;
-			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.ObserverBlock && bs.getValue(net.minecraft.world.level.block.ObserverBlock.POWERED)) {
-				srcPower = 15;
-			}
-			if (srcPower > 0) {
-				long key = HullPocketHelper.packPos(v.lx(), v.ly(), v.lz());
-				powerLevel.put(key, srcPower);
-				queue.add(new long[]{v.lx(), v.ly(), v.lz()});
-			}
+		BlockState ns = Block.stateById(voxels.get(nIdx).blockStateId());
+		boolean isWire = ns.is(Blocks.REDSTONE_WIRE);
+		boolean isRepeater = ns.getBlock() instanceof RepeaterBlock;
+		boolean isComparator = ns.getBlock() instanceof ComparatorBlock;
+		boolean isRedstoneBlock = ns.is(Blocks.REDSTONE_BLOCK);
+		if (isSide && !isWire && !isRepeater && !isComparator && !isRedstoneBlock) {
+			// Vanilla comparator side inputs only accept dust, repeaters, comparators, or redstone blocks
+			return 0;
 		}
+		if (isRepeater) {
+			if (ns.getValue(RepeaterBlock.FACING) != dir) {
+				return 0;
+			}
+			return powerLevel.getOrDefault(nKey, 0) > 0 ? 15 : 0;
+		}
+		if (isComparator) {
+			if (ns.getValue(ComparatorBlock.FACING) != dir) {
+				return 0;
+			}
+			return compOutputs.getOrDefault(nKey, 0);
+		}
+		int p = powerLevel.getOrDefault(nKey, 0);
+		int signal = isWire ? Math.max(0, p - 1) : p;
+		if (!isSide) {
+			int analog = analogOutputs.getOrDefault(nKey, 0);
+			if (analog == 0) {
+				if (ns.getBlock() instanceof net.minecraft.world.level.block.ComposterBlock) {
+					analog = ns.getValue(net.minecraft.world.level.block.ComposterBlock.LEVEL);
+				} else if (ns.getBlock() instanceof net.minecraft.world.level.block.LayeredCauldronBlock) {
+					analog = ns.getValue(net.minecraft.world.level.block.LayeredCauldronBlock.LEVEL);
+				} else if (ns.getBlock() instanceof net.minecraft.world.level.block.CakeBlock) {
+					analog = (7 - ns.getValue(net.minecraft.world.level.block.CakeBlock.BITES)) * 2;
+				} else if (ns.getBlock() instanceof net.minecraft.world.level.block.JukeboxBlock
+					&& ns.getValue(net.minecraft.world.level.block.JukeboxBlock.HAS_RECORD)) {
+					analog = 15;
+				}
+			}
+			signal = Math.max(signal, analog);
+		}
+		return signal;
+	}
 
-		// Conduct signal from sources to adjacent blocks, Redstone Wire (1/block decay), and Balloon envelopes
-		final int[][] dirs = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+	private static void propagateQueue(
+		List<ModPayloads.VoxelEntry> voxels,
+		Map<Long, Integer> indexByPos,
+		Map<Long, Integer> powerLevel,
+		ArrayDeque<long[]> queue,
+		int[][] dirs
+	) {
 		while (!queue.isEmpty()) {
 			long[] cur = queue.poll();
 			int cx = (int) cur[0];
@@ -443,10 +461,13 @@ public class PhysicsHelmBlock extends Block {
 				continue;
 			}
 			BlockState cState = Block.stateById(voxels.get(cIdx).blockStateId());
+			if (cState.getBlock() instanceof ComparatorBlock) {
+				// Comparators are evaluated via fixed-point COMPARE/SUBTRACT pass
+				continue;
+			}
 			boolean isWire = cState.is(Blocks.REDSTONE_WIRE);
 			boolean isBalloon = cState.is(ModBlocks.LIFT_BALLOON);
 			boolean isRepeater = cState.getBlock() instanceof RepeaterBlock;
-			boolean isComparator = cState.getBlock() instanceof ComparatorBlock;
 			boolean isObserver = cState.getBlock() instanceof net.minecraft.world.level.block.ObserverBlock
 				&& cState.getValue(net.minecraft.world.level.block.ObserverBlock.POWERED);
 			boolean conducts = (cState.getBlock() instanceof LeverBlock && cState.getValue(LeverBlock.POWERED))
@@ -458,10 +479,10 @@ public class PhysicsHelmBlock extends Block {
 				|| isWire
 				|| isBalloon
 				|| isRepeater
-				|| isComparator
 				|| isObserver
 				|| (cState.getBlock() instanceof LecternBlock)
-				|| (cState.getBlock() instanceof AbstractFurnaceBlock && cState.getValue(AbstractFurnaceBlock.LIT));
+				|| (cState.getBlock() instanceof AbstractFurnaceBlock && cState.getValue(AbstractFurnaceBlock.LIT))
+				|| (cState.getBlock() instanceof LightningRodBlock && cState.getValue(LightningRodBlock.POWERED));
 			if (!conducts) {
 				continue;
 			}
@@ -471,7 +492,7 @@ public class PhysicsHelmBlock extends Block {
 				continue;
 			}
 
-			if (isRepeater || isComparator || isObserver) {
+			if (isRepeater || isObserver) {
 				Direction outDir = cState.getValue(net.minecraft.world.level.block.DirectionalBlock.FACING).getOpposite();
 				int nx = cx + outDir.getStepX();
 				int ny = cy + outDir.getStepY();
@@ -536,6 +557,131 @@ public class PhysicsHelmBlock extends Block {
 							}
 						}
 					}
+				}
+			}
+		}
+	}
+
+	public static void propagateRedstone(List<ModPayloads.VoxelEntry> voxels) {
+		propagateRedstone(voxels, Map.of());
+	}
+
+	public static void propagateRedstone(List<ModPayloads.VoxelEntry> voxels, Map<Long, Integer> analogOutputs) {
+		Map<Long, Integer> indexByPos = new HashMap<>(voxels.size());
+		for (int i = 0; i < voxels.size(); i++) {
+			ModPayloads.VoxelEntry v = voxels.get(i);
+			indexByPos.put(HullPocketHelper.packPos(v.lx(), v.ly(), v.lz()), i);
+		}
+
+		Map<Long, Integer> powerLevel = new HashMap<>();
+		ArrayDeque<long[]> queue = new ArrayDeque<>();
+
+		for (ModPayloads.VoxelEntry v : voxels) {
+			BlockState bs = Block.stateById(v.blockStateId());
+			int srcPower = 0;
+			if (bs.getBlock() instanceof LeverBlock && bs.getValue(LeverBlock.POWERED)) {
+				srcPower = 15;
+			} else if (bs.getBlock() instanceof ButtonBlock && bs.getValue(ButtonBlock.POWERED)) {
+				srcPower = 15;
+			} else if (bs.is(Blocks.REDSTONE_BLOCK)) {
+				srcPower = 15;
+			} else if (bs.getBlock() instanceof AbstractFurnaceBlock && bs.getValue(AbstractFurnaceBlock.LIT)) {
+				srcPower = 10;
+			} else if (bs.getBlock() instanceof RedstoneTorchBlock && bs.getValue(RedstoneTorchBlock.LIT)) {
+				srcPower = 15;
+			} else if (bs.getBlock() instanceof BasePressurePlateBlock) {
+				if (bs.hasProperty(PressurePlateBlock.POWERED) && bs.getValue(PressurePlateBlock.POWERED)) {
+					srcPower = 15;
+				} else if (bs.hasProperty(WeightedPressurePlateBlock.POWER)) {
+					srcPower = bs.getValue(WeightedPressurePlateBlock.POWER);
+				}
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.DaylightDetectorBlock) {
+				srcPower = bs.getValue(net.minecraft.world.level.block.DaylightDetectorBlock.POWER);
+			} else if (bs.getBlock() instanceof LecternBlock) {
+				int dial = (v.flags() >> 16) & 0xF;
+				if (dial == 0 && bs.getValue(LecternBlock.POWERED)) {
+					dial = 15;
+				}
+				srcPower = dial;
+			} else if (bs.getBlock() instanceof net.minecraft.world.level.block.ObserverBlock && bs.getValue(net.minecraft.world.level.block.ObserverBlock.POWERED)) {
+				srcPower = 15;
+			} else if (bs.getBlock() instanceof LightningRodBlock && bs.getValue(LightningRodBlock.POWERED)) {
+				srcPower = 15;
+			}
+			if (srcPower > 0) {
+				long key = HullPocketHelper.packPos(v.lx(), v.ly(), v.lz());
+				powerLevel.put(key, srcPower);
+				queue.add(new long[]{v.lx(), v.ly(), v.lz()});
+			}
+		}
+
+		// Collect comparators for 1:1 vanilla COMPARE/SUBTRACT evaluation after primary propagation
+		List<Integer> comparatorIndices = new ArrayList<>();
+		for (int i = 0; i < voxels.size(); i++) {
+			BlockState bs = Block.stateById(voxels.get(i).blockStateId());
+			if (bs.getBlock() instanceof ComparatorBlock) {
+				comparatorIndices.add(i);
+			}
+		}
+
+		// Conduct signal from sources to adjacent blocks, Redstone Wire (1/block decay), and Balloon envelopes
+		final int[][] dirs = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+		propagateQueue(voxels, indexByPos, powerLevel, queue, dirs);
+
+		// Fixed-point pass for ComparatorBlock (COMPARE / SUBTRACT with exact rear & side inputs)
+		if (!comparatorIndices.isEmpty()) {
+			Map<Long, Integer> compOutputs = new HashMap<>();
+			for (int pass = 0; pass < 16; pass++) {
+				boolean anyCompChanged = false;
+				ArrayDeque<long[]> compQueue = new ArrayDeque<>();
+				for (int idx : comparatorIndices) {
+					ModPayloads.VoxelEntry v = voxels.get(idx);
+					int cx = v.lx();
+					int cy = v.ly();
+					int cz = v.lz();
+					long cKey = HullPocketHelper.packPos(cx, cy, cz);
+					BlockState cState = Block.stateById(v.blockStateId());
+					Direction backDir = cState.getValue(ComparatorBlock.FACING);
+					Direction outDir = backDir.getOpposite();
+
+					int rearPower = sampleComparatorInput(voxels, indexByPos, powerLevel, compOutputs, analogOutputs, cx, cy, cz, backDir, false);
+					int leftPower = sampleComparatorInput(voxels, indexByPos, powerLevel, compOutputs, analogOutputs, cx, cy, cz, backDir.getClockWise(), true);
+					int rightPower = sampleComparatorInput(voxels, indexByPos, powerLevel, compOutputs, analogOutputs, cx, cy, cz, backDir.getCounterClockWise(), true);
+					int sideMax = Math.max(leftPower, rightPower);
+
+					var mode = cState.getValue(ComparatorBlock.MODE);
+					int compOut = (mode == net.minecraft.world.level.block.state.properties.ComparatorMode.SUBTRACT)
+						? Math.max(0, rearPower - sideMax)
+						: ((rearPower >= sideMax) ? rearPower : 0);
+
+					int prevOut = compOutputs.getOrDefault(cKey, 0);
+					if (compOut != prevOut) {
+						compOutputs.put(cKey, compOut);
+						anyCompChanged = true;
+						if (compOut > 0) {
+							int nx = cx + outDir.getStepX();
+							int ny = cy + outDir.getStepY();
+							int nz = cz + outDir.getStepZ();
+							long nKey = HullPocketHelper.packPos(nx, ny, nz);
+							Integer nIdx = indexByPos.get(nKey);
+							if (nIdx != null && compOut > powerLevel.getOrDefault(nKey, 0)) {
+								BlockState nState = Block.stateById(voxels.get(nIdx).blockStateId());
+								if ((!(nState.getBlock() instanceof RepeaterBlock) && !(nState.getBlock() instanceof ComparatorBlock))
+									|| nState.getValue(RepeaterBlock.FACING) == outDir.getOpposite()) {
+									powerLevel.put(nKey, compOut);
+									compQueue.add(new long[]{nx, ny, nz});
+								}
+							}
+						}
+					}
+					// Mirror comparator output into powerLevel so its POWERED visual state updates accurately
+					powerLevel.put(cKey, compOut);
+				}
+				if (!compQueue.isEmpty()) {
+					propagateQueue(voxels, indexByPos, powerLevel, compQueue, dirs);
+				}
+				if (!anyCompChanged) {
+					break;
 				}
 			}
 		}

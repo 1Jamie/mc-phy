@@ -2047,8 +2047,67 @@ public final class PhysicsWorldManager {
 		}
 		int ty = overworld.getHeight(Heightmap.Types.MOTION_BLOCKING, tx, tz);
 		BlockPos strikePos = new BlockPos(tx, ty, tz);
+		double boltX = tx + 0.5;
+		double boltY = ty;
+		double boltZ = tz + 0.5;
 
-		boolean nearVesselOrFlammable = !overworld.getEntitiesOfClass(
+		// Divert storm lightning only to sky-exposed, upward-facing, non-submerged vanilla
+		// LightningRodBlocks (never Aero-Lightning Rods or horizontal/downward propulsion rods).
+		double bestRodD2 = 48.0 * 48.0;
+		PhysicsVesselEntity struckVessel = null;
+		short struckLx = 0, struckLy = 0, struckLz = 0;
+		for (PhysicsVesselEntity v : overworld.getEntitiesOfClass(
+			PhysicsVesselEntity.class,
+			new net.minecraft.world.phys.AABB(strikePos).inflate(48.0)
+		)) {
+			if (v.isRemoved() || v.getVoxels().isEmpty()) {
+				continue;
+			}
+			var vRot = v.getRotation();
+			var vCom = v.getComLocal();
+			var vList = v.getVoxels();
+			for (ModPayloads.VoxelEntry ve : vList) {
+				BlockState vbs = net.minecraft.world.level.block.Block.stateById(ve.blockStateId());
+				if (!(vbs.getBlock() instanceof net.minecraft.world.level.block.LightningRodBlock)
+					|| vbs.is(com.mcphy.block.ModBlocks.AERO_ROD)) {
+					continue;
+				}
+				if (vbs.getValue(net.minecraft.world.level.block.LightningRodBlock.FACING) != net.minecraft.core.Direction.UP
+					|| vbs.getValue(net.minecraft.world.level.block.LightningRodBlock.WATERLOGGED)
+					|| vbs.getValue(net.minecraft.world.level.block.LightningRodBlock.POWERED)) {
+					continue;
+				}
+				boolean covered = false;
+				for (ModPayloads.VoxelEntry above : vList) {
+					if (above.lx() == ve.lx() && above.lz() == ve.lz() && above.ly() > ve.ly()
+						&& (above.flags() & com.mcphy.block.PhysicsHelmBlock.FLAG_SOLID) != 0) {
+						covered = true;
+						break;
+					}
+				}
+				if (covered) {
+					continue;
+				}
+				org.joml.Vector3f rp = new org.joml.Vector3f(
+					ve.lx() - vCom.x, ve.ly() + 0.5f - vCom.y, ve.lz() - vCom.z
+				).rotate(vRot).add((float) v.getX(), (float) v.getY(), (float) v.getZ());
+				double dx = rp.x - boltX;
+				double dz = rp.z - boltZ;
+				double d2 = dx * dx + dz * dz;
+				if (d2 < bestRodD2) {
+					bestRodD2 = d2;
+					boltX = rp.x;
+					boltY = rp.y;
+					boltZ = rp.z;
+					struckVessel = v;
+					struckLx = ve.lx();
+					struckLy = ve.ly();
+					struckLz = ve.lz();
+				}
+			}
+		}
+
+		boolean nearVesselOrFlammable = (struckVessel != null) || !overworld.getEntitiesOfClass(
 			PhysicsVesselEntity.class,
 			new net.minecraft.world.phys.AABB(strikePos).inflate(3.5)
 		).isEmpty();
@@ -2067,9 +2126,12 @@ public final class PhysicsWorldManager {
 
 		LightningBolt bolt = EntityTypes.LIGHTNING_BOLT.create(overworld, EntitySpawnReason.EVENT);
 		if (bolt != null) {
-			bolt.setPos(tx + 0.5, ty, tz + 0.5);
+			bolt.setPos(boltX, boltY, boltZ);
 			bolt.setVisualOnly(nearVesselOrFlammable);
 			overworld.addFreshEntity(bolt);
+			if (struckVessel != null) {
+				struckVessel.strikeLightningRod(overworld, struckLx, struckLy, struckLz);
+			}
 			playerNextLightningTick.put(player.getUUID(), gameTime + 260L + rng.nextInt(100));
 		}
 	}

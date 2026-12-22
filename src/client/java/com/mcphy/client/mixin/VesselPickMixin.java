@@ -44,6 +44,47 @@ public abstract class VesselPickMixin {
 		}
 
 		HitResult worldHit = cameraEntity.pick(reach, partialTick, false);
+		double maxTargetDist = reach;
+		if (bestVessel != null && bestDist < maxTargetDist) {
+			maxTargetDist = bestDist;
+		}
+		if (worldHit != null && worldHit.getType() != HitResult.Type.MISS) {
+			double worldDist = worldHit.getLocation().distanceTo(eye);
+			if (worldDist < maxTargetDist) {
+				maxTargetDist = worldDist;
+			}
+		}
+
+		// Also pick non-vessel entities (mobs, players, boats, etc.) that are closer than the
+		// struck vessel voxel or world block so you can attack enemies trapped below deck or in cabins.
+		Vec3 rayEnd = eye.add(look.scale(maxTargetDist));
+		Entity bestEntity = null;
+		Vec3 bestEntityHit = null;
+		double bestEntityDistSq = maxTargetDist * maxTargetDist;
+		net.minecraft.world.phys.AABB searchBox = new net.minecraft.world.phys.AABB(eye, rayEnd).inflate(1.0);
+		for (Entity target : self.level().getEntities(cameraEntity, searchBox, e -> !e.isSpectator() && e.isPickable() && !(e instanceof PhysicsVesselEntity))) {
+			net.minecraft.world.phys.AABB targetBox = target.getBoundingBox().inflate(target.getPickRadius());
+			java.util.Optional<Vec3> clip = targetBox.clip(eye, rayEnd);
+			if (targetBox.contains(eye)) {
+				bestEntity = target;
+				bestEntityHit = eye;
+				bestEntityDistSq = 0.0;
+				break;
+			}
+			if (clip.isPresent()) {
+				double dSq = eye.distanceToSqr(clip.get());
+				if (dSq < bestEntityDistSq) {
+					bestEntityDistSq = dSq;
+					bestEntity = target;
+					bestEntityHit = clip.get();
+				}
+			}
+		}
+		if (bestEntity != null && bestEntityHit != null) {
+			cir.setReturnValue(new EntityHitResult(bestEntity, bestEntityHit));
+			return;
+		}
+
 		if (bestVessel == null) {
 			// Aim ray missed all vessel voxels: fall back to the main world hit (e.g. pier fence post)
 			cir.setReturnValue(worldHit);

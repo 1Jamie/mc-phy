@@ -1893,7 +1893,26 @@ public class PhysicsVesselEntity extends Entity {
 	}
 
 	private void recomputeVesselRedstone(ServerLevel level) {
-		PhysicsHelmBlock.propagateRedstone(voxels);
+		Map<Long, Integer> analogOutputs = new HashMap<>();
+		for (Map.Entry<Long, SimpleContainer> e : storageContainers.entrySet()) {
+			int sig = net.minecraft.world.inventory.AbstractContainerMenu.getRedstoneSignalFromContainer(e.getValue());
+			if (sig > 0) {
+				analogOutputs.put(e.getKey(), sig);
+			}
+		}
+		for (Map.Entry<Long, VesselFurnaceState> e : furnaceStates.entrySet()) {
+			int sig = net.minecraft.world.inventory.AbstractContainerMenu.getRedstoneSignalFromContainer(e.getValue().container);
+			if (sig > 0) {
+				analogOutputs.put(e.getKey(), sig);
+			}
+		}
+		for (Map.Entry<Long, VesselBrewingState> e : brewingStates.entrySet()) {
+			int sig = net.minecraft.world.inventory.AbstractContainerMenu.getRedstoneSignalFromContainer(e.getValue().container);
+			if (sig > 0) {
+				analogOutputs.put(e.getKey(), sig);
+			}
+		}
+		PhysicsHelmBlock.propagateRedstone(voxels, analogOutputs);
 		boolean removedAny = false;
 		for (int i = voxels.size() - 1; i >= 0; i--) {
 			ModPayloads.VoxelEntry v = voxels.get(i);
@@ -3184,6 +3203,12 @@ public class PhysicsVesselEntity extends Entity {
 						bs = bs.setValue(net.minecraft.world.level.block.ObserverBlock.POWERED, false);
 						voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(bs), v.flags()));
 						anyExpired = true;
+					} else if (bs.getBlock() instanceof net.minecraft.world.level.block.LightningRodBlock
+						&& bs.getValue(net.minecraft.world.level.block.LightningRodBlock.POWERED)) {
+						bs = bs.setValue(net.minecraft.world.level.block.LightningRodBlock.POWERED, false);
+						int flags = v.flags() & ~PhysicsHelmBlock.FLAG_POWER_ACTIVE;
+						voxels.set(i, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(bs), flags));
+						anyExpired = true;
 					}
 					break;
 				}
@@ -3197,6 +3222,47 @@ public class PhysicsVesselEntity extends Entity {
 		}
 	}
 
+	/**
+	 * Powers an upward-facing, non-submerged shipboard LightningRodBlock for 8 ticks (vanilla parity)
+	 * and propagates the redstone pulse through the vessel's circuit.
+	 */
+	public void strikeLightningRod(ServerLevel level, short lx, short ly, short lz) {
+		int idx = findVoxelIndex(lx, ly, lz);
+		if (idx < 0) {
+			return;
+		}
+		ModPayloads.VoxelEntry v = voxels.get(idx);
+		BlockState bs = Block.stateById(v.blockStateId());
+		if (!(bs.getBlock() instanceof net.minecraft.world.level.block.LightningRodBlock)
+			|| bs.is(ModBlocks.AERO_ROD)
+			|| bs.getValue(net.minecraft.world.level.block.LightningRodBlock.FACING) != Direction.UP
+			|| bs.getValue(net.minecraft.world.level.block.LightningRodBlock.WATERLOGGED)) {
+			return;
+		}
+		bs = bs.setValue(net.minecraft.world.level.block.LightningRodBlock.POWERED, true);
+		int flags = v.flags() | PhysicsHelmBlock.FLAG_POWER_ACTIVE;
+		voxels.set(idx, new ModPayloads.VoxelEntry(v.lx(), v.ly(), v.lz(), Block.getId(bs), flags));
+		buttonTimers.put(HullPocketHelper.packPos(lx, ly, lz), 8);
+		triggerAdjacentObservers(lx, ly, lz);
+		syncRebuildAfterEdit(level);
+	}
+
+	private boolean isVoxelExposedToRain(ServerLevel serverLevel, ModPayloads.VoxelEntry v) {
+		for (int j = 0; j < voxels.size(); j++) {
+			ModPayloads.VoxelEntry other = voxels.get(j);
+			if (other.lx() == v.lx() && other.lz() == v.lz() && other.ly() > v.ly()
+				&& (other.flags() & PhysicsHelmBlock.FLAG_SOLID) != 0) {
+				return false;
+			}
+		}
+		Vector3f wp = new Vector3f(
+			v.lx() - comLocal.x,
+			v.ly() + 1.0f - comLocal.y,
+			v.lz() - comLocal.z
+		).rotate(getRotation()).add((float) getX(), (float) getY(), (float) getZ());
+		return serverLevel.isRainingAt(BlockPos.containing(wp.x, wp.y, wp.z));
+	}
+
 	private void tickVesselCrops(ServerLevel serverLevel) {
 		if ((this.tickCount % 20) != 0 || voxels.isEmpty()) {
 			return;
@@ -3208,7 +3274,7 @@ public class PhysicsVesselEntity extends Entity {
 			ModPayloads.VoxelEntry v = voxels.get(i);
 			BlockState bs = Block.stateById(v.blockStateId());
 			if (bs.is(Blocks.FARMLAND)) {
-				boolean hydrated = serverLevel.isRainingAt(blockPosition().above());
+				boolean hydrated = isVoxelExposedToRain(serverLevel, v);
 				if (!hydrated) {
 					for (int j = 0; j < voxels.size(); j++) {
 						ModPayloads.VoxelEntry w = voxels.get(j);
