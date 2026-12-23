@@ -214,10 +214,10 @@ public final class StormCloudRenderer {
 						float dist = (float) Math.hypot(relX, relZ);
 						float alongShear = relX * dirX + relZ * dirZ;
 						float perpShear = Math.abs(-relX * dirZ + relZ * dirX);
-						float core = (1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.05f, dist)) * Math.min(1.25f, c.intensity());
-						float anvil = (alongShear > 0.0f && alongShear < c.radius() * 2.4f)
-							? (1.0f - smoothstep(c.radius() * 0.6f, c.radius() * 2.4f, alongShear))
-								* (1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.15f, perpShear)) * 0.72f
+						float core = (1.0f - smoothstep(c.radius() * 0.42f, c.radius() * 1.02f, dist)) * Math.min(1.25f, c.intensity());
+						float anvil = (alongShear > 0.0f && alongShear < c.radius() * 1.9f)
+							? (1.0f - smoothstep(c.radius() * 0.55f, c.radius() * 1.9f, alongShear))
+								* (1.0f - smoothstep(c.radius() * 0.35f, c.radius() * 1.05f, perpShear)) * 0.72f
 							: 0.0f;
 						float scD = Math.min(1.0f, Math.max(core, anvil) * (0.85f + 0.15f * n2));
 						if (scD > d) d = scD;

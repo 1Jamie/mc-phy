@@ -131,7 +131,7 @@ pub struct WeatherConfig {
 impl Default for WeatherConfig {
     fn default() -> Self {
         Self {
-            max_cells: 9,
+            max_cells: 12,
             spawn_cooldown_scale: 1.0,
             cyclone_cooldown_sec: 240.0,
             storminess_bias: 0.0,
@@ -181,7 +181,7 @@ impl WeatherSystem {
             + (((h ^ (h >> 17)) >> 40) as f32 / 16_777_216.0) * 0.15;
         let mut rng_state = splitmix64(seed ^ 0xBF58_476D_1CE4_E5B9);
         rng_state = splitmix64(rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15));
-        let regime_timer = 1800.0 + (((rng_state >> 40) as f32) / 16_777_216.0) * 1400.0;
+        let regime_timer = 900.0 + (((rng_state >> 40) as f32) / 16_777_216.0) * 600.0;
         Self {
             seed,
             sim_time: 0.0,
@@ -247,11 +247,11 @@ impl WeatherSystem {
         self.cells.iter().filter(|c| c.kind == kind).count()
     }
 
-    /// Evicts the lowest-priority or most-spent cell when at the 9-cell cap so
+    /// Evicts the lowest-priority or most-spent cell when at `config.max_cells` so
     /// higher-priority chained storms or regime shifts are not starved.
     fn make_room_for_priority_cell(&mut self, incoming_priority: u8) -> bool {
-        const MAX_CELLS: usize = 9;
-        if self.cells.len() < MAX_CELLS {
+        let max_cells = self.config.max_cells.clamp(2, 48);
+        if self.cells.len() < max_cells {
             return true;
         }
         let mut best_idx: Option<usize> = None;
@@ -323,7 +323,7 @@ impl WeatherSystem {
             };
             let angle_shift = (self.next_rand_f32() - 0.5) * 1.2;
             self.target_wind_angle = (self.target_wind_angle + angle_shift).rem_euclid(std::f32::consts::TAU);
-            self.regime_timer = 1800.0 + self.next_rand_f32() * 1800.0;
+            self.regime_timer = 900.0 + self.next_rand_f32() * 600.0;
         }
         let target_b = self.regime.target_breeze();
         self.base_breeze += (target_b - self.base_breeze) * (dt_pos / 180.0).min(1.0);
@@ -554,7 +554,7 @@ impl WeatherSystem {
                         max_age: 480.0,
                     });
                     break;
-                } else if c.kind == StormKind::ColdFront && supercell_count < 3 && thermal > -0.35 {
+                } else if c.kind == StormKind::ColdFront && supercell_count < 2 && thermal > 0.15 {
                     let fwd = c.velocity.normalize_or_zero();
                     let fwd = if fwd.length_squared() > 1e-4 { fwd } else { Vec2::X };
                     let spawn_pos = c.center + fwd * (c.radius * 0.55);
@@ -565,13 +565,13 @@ impl WeatherSystem {
                         kind: StormKind::Supercell,
                         center: spawn_pos,
                         velocity: c.velocity * 1.15,
-                        radius: 125.0,
+                        radius: 155.0,
                         half_length: 0.0,
                         intensity: (0.95 + thermal.max(0.0) * 0.15).min(1.15),
                         swirl: 3.2,
                         updraft: (4.5 + thermal * 0.8).max(3.2),
                         age: 0.0,
-                        max_age: 420.0,
+                        max_age: 600.0,
                     });
                     break;
                 } else if c.kind == StormKind::ColdFront
@@ -604,7 +604,7 @@ impl WeatherSystem {
                 if self.make_room_for_priority_cell(child.kind.eviction_priority()) {
                     self.cells.push(child);
                 }
-                self.coupling_cooldown = 95.0;
+                self.coupling_cooldown = 165.0;
             }
         }
 
@@ -630,15 +630,15 @@ impl WeatherSystem {
             self.cyclone_cooldown = self.cyclone_cooldown.max(self.config.cyclone_cooldown_sec);
         }
 
-        // 6. Synoptic spawn budget (configurable max_cells, default 2..9)
-        let target_count = (3.0
-            + self.regime.storm_count_bias()
+        // 6. Synoptic spawn budget (configurable max_cells, default 12; higher baseline so skies stay active)
+        let target_count = (5.0
+            + self.regime.storm_count_bias() * 1.25
             + self.config.storminess_bias * 6.0
             + self.vanilla_rain * 3.0
             + self.vanilla_thunder * 2.0)
             .round() as usize;
         let max_cells = self.config.max_cells.clamp(2, 48);
-        let target_count = target_count.clamp(2, max_cells);
+        let target_count = target_count.clamp(3, max_cells);
 
         self.spawn_cooldown = (self.spawn_cooldown - dt_pos).max(0.0);
         if !anchors.is_empty() && self.cells.len() < target_count && self.spawn_cooldown <= 0.0 {
@@ -646,8 +646,8 @@ impl WeatherSystem {
             let (ax, az) = anchors[anchor_idx];
             self.spawn_cell_near(Vec2::new(ax as f32, az as f32), &sample_wet_ratio);
             let base_cd = match self.regime {
-                SynopticRegime::ZonalStormTrack | SynopticRegime::MonsoonTrough => 45.0,
-                SynopticRegime::CalmRidge | SynopticRegime::BlockingHigh => 70.0,
+                SynopticRegime::ZonalStormTrack | SynopticRegime::MonsoonTrough => 28.0,
+                SynopticRegime::CalmRidge | SynopticRegime::BlockingHigh => 46.0,
             };
             self.spawn_cooldown = (base_cd * self.config.spawn_cooldown_scale).max(4.0);
         }
@@ -660,14 +660,27 @@ impl WeatherSystem {
         let base_dir = Vec2::new(self.base_wind_angle.cos(), self.base_wind_angle.sin());
         let perp = Vec2::new(-base_dir.y, base_dir.x);
 
-        let upwind_dist = 420.0 + self.next_rand_f32() * 520.0;
-        let lateral = (self.next_rand_f32() - 0.5) * 780.0;
-        let center = anchor - base_dir * upwind_dist + perp * lateral;
+        // Try up to 4 candidate spawn positions upwind with spacing dispersion so storms
+        // distribute cleanly across the sky and actually track near players instead of missing laterally.
+        let mut center = anchor;
+        for attempt in 0..4 {
+            let upwind_dist = 300.0 + self.next_rand_f32() * 360.0;
+            let lateral = (self.next_rand_f32() - 0.5) * 480.0;
+            let cand = anchor - base_dir * upwind_dist + perp * lateral;
+            let crowded = self.cells.iter().any(|c| {
+                let min_sep = (c.radius * 0.9).max(160.0);
+                (c.center - cand).length_squared() < min_sep * min_sep
+            });
+            center = cand;
+            if !crowded || attempt == 3 {
+                break;
+            }
+        }
 
         // Check if inside HighPressure subsidence suppression zone
         let suppressed_by_hp = self.cells.iter().any(|c| {
             c.kind == StormKind::HighPressure
-                && (c.center - center).length() < c.radius * 1.35
+                && (c.center - center).length() < c.radius * 1.10
         });
 
         let hp_count = self.count_kind(StormKind::HighPressure);
@@ -687,18 +700,18 @@ impl WeatherSystem {
         let storm_bias = (self.vanilla_rain * 0.25 + self.vanilla_thunder * 0.35 + regime_storm_bias + self.config.storminess_bias)
             .clamp(-0.18, 0.85);
         let hp_prob = match self.regime {
-            SynopticRegime::BlockingHigh => 0.48,
-            SynopticRegime::CalmRidge => 0.35,
-            SynopticRegime::ZonalStormTrack => (0.12 - storm_bias * 0.08).max(0.05),
-            SynopticRegime::MonsoonTrough => (0.10 - storm_bias * 0.06).max(0.04),
+            SynopticRegime::BlockingHigh => 0.34,
+            SynopticRegime::CalmRidge => 0.25,
+            SynopticRegime::ZonalStormTrack => (0.10 - storm_bias * 0.06).max(0.04),
+            SynopticRegime::MonsoonTrough => (0.08 - storm_bias * 0.05).max(0.03),
         };
         let cumulus_prob = match self.regime {
-            SynopticRegime::BlockingHigh => 0.36,
-            SynopticRegime::CalmRidge => 0.38,
-            SynopticRegime::ZonalStormTrack => 0.18,
-            SynopticRegime::MonsoonTrough => 0.16,
+            SynopticRegime::BlockingHigh => 0.30,
+            SynopticRegime::CalmRidge => 0.31,
+            SynopticRegime::ZonalStormTrack => 0.16,
+            SynopticRegime::MonsoonTrough => 0.14,
         };
-        let supercell_boost = (thermal * 0.08).clamp(-0.06, 0.08);
+        let supercell_boost = (thermal * 0.06).clamp(-0.04, 0.06);
         let can_spawn_cyclone = cyc_count < 2
             && self.cyclone_cooldown <= 0.0
             && (self.regime == SynopticRegime::MonsoonTrough
@@ -716,26 +729,27 @@ impl WeatherSystem {
         } else if roll < hp_prob + cumulus_prob {
             StormKind::FairCumulus
         } else if matches!(self.regime, SynopticRegime::BlockingHigh | SynopticRegime::CalmRidge) {
-            // Calm regimes mostly produce HighPressure & FairCumulus; fronts/supercells are rare unless afternoon-heated
-            if front_count < 2 && roll < hp_prob + cumulus_prob + 0.16 {
+            // Calm regimes mostly produce HighPressure, FairCumulus & occasional steady ColdFronts;
+            // supercells stay rare and tied to warm afternoon heating.
+            if front_count < 3 && roll < hp_prob + cumulus_prob + 0.26 {
                 StormKind::ColdFront
-            } else if supercell_count < 2 && (thermal > 0.35 || storm_bias > 0.20) {
+            } else if supercell_count < 1 && (thermal > 0.50 || storm_bias > 0.30) {
                 StormKind::Supercell
             } else {
                 StormKind::FairCumulus
             }
-        } else if can_spawn_cyclone && roll < hp_prob + cumulus_prob + 0.16 {
+        } else if can_spawn_cyclone && roll < hp_prob + cumulus_prob + 0.12 {
             StormKind::Cyclone
-        } else if roll < hp_prob + cumulus_prob + 0.24 && front_count < 2 {
+        } else if roll < hp_prob + cumulus_prob + 0.38 && front_count < 3 {
             StormKind::ColdFront
-        } else if roll < hp_prob + cumulus_prob + 0.42 + supercell_boost && supercell_count < 3 && thermal > -0.35 {
+        } else if roll < hp_prob + cumulus_prob + 0.48 + supercell_boost && supercell_count < 2 && thermal > 0.05 {
             StormKind::Supercell
-        } else if roll < hp_prob + cumulus_prob + 0.60 && squall_count < 2 {
+        } else if roll < hp_prob + cumulus_prob + 0.68 && squall_count < 2 {
             StormKind::SquallLine
         } else if can_spawn_cyclone {
             StormKind::Cyclone
-        } else if squall_count < 2 {
-            StormKind::SquallLine
+        } else if front_count < 3 {
+            StormKind::ColdFront
         } else {
             StormKind::FairCumulus
         };
@@ -771,24 +785,24 @@ impl WeatherSystem {
                 500.0 + self.next_rand_f32() * 400.0,
             ),
             StormKind::ColdFront => (
-                110.0 + scale_roll * 60.0,
-                380.0 + scale_roll * 240.0,
+                140.0 + scale_roll * 70.0,
+                420.0 + scale_roll * 260.0,
                 0.70 + self.next_rand_f32() * 0.35 + self.vanilla_rain * 0.2,
                 0.0,
                 1.8 + self.next_rand_f32() * 1.2,
                 800.0 + self.next_rand_f32() * 450.0,
             ),
             StormKind::Supercell => (
-                95.0 + scale_roll * 70.0,
+                150.0 + scale_roll * 90.0,
                 0.0,
                 0.85 + self.next_rand_f32() * 0.45 + self.vanilla_thunder * 0.25,
                 3.0 + self.next_rand_f32() * 2.5,
                 4.2 + self.next_rand_f32() * 2.2,
-                540.0 + self.next_rand_f32() * 360.0,
+                600.0 + self.next_rand_f32() * 360.0,
             ),
             StormKind::SquallLine => (
-                85.0 + scale_roll * 75.0,
-                220.0 + scale_roll * 220.0,
+                120.0 + scale_roll * 75.0,
+                260.0 + scale_roll * 240.0,
                 0.65 + self.next_rand_f32() * 0.45 + self.vanilla_rain * 0.25,
                 0.0,
                 2.8 + self.next_rand_f32() * 2.0,
@@ -895,7 +909,7 @@ impl WeatherSystem {
                         wind_horiz += (fwd * 5.2 + perp * 2.4) * (eff * w);
                         wind_vert += cell.updraft * eff * w;
                         rain += 0.65 * eff * w;
-                        thunder += 0.35 * eff * w;
+                        thunder += 0.18 * eff * w;
                         pressure_hpa -= 10.5 * eff * w;
                         max_cell_intensity = max_cell_intensity.max(eff * w * 0.85);
                     }
@@ -904,7 +918,9 @@ impl WeatherSystem {
                     let rel = pos_xz - cell.center;
                     let dist = rel.length();
                     if dist < cell.radius {
-                        let t = 1.0 - (dist / cell.radius);
+                        // Broaden the core slightly (powf(0.70)) so noticeable rain & baro drop
+                        // fill most of the visible storm core instead of only the inner center.
+                        let t = (1.0 - (dist / cell.radius)).powf(0.70);
                         let w = t * t * (3.0 - 2.0 * t);
                         let fwd = cell.velocity.normalize_or_zero();
                         let fwd = if fwd.length_squared() > 1e-6 { fwd } else { Vec2::X };
@@ -1128,9 +1144,10 @@ mod tests {
                 saw_regime_change = true;
             }
             assert!(
-                ws.cells.len() <= 9,
-                "cell count {} exceeded cap 9 at step {}",
+                ws.cells.len() <= ws.config.max_cells,
+                "cell count {} exceeded cap {} at step {}",
                 ws.cells.len(),
+                ws.config.max_cells,
                 step_idx
             );
             if step_idx > 400 {

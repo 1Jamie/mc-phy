@@ -226,8 +226,10 @@ public final class WeatherClientState {
 	}
 
 	/**
-	 * Returns the kind (0=Doldrums, 1=SquallLine, 2=Cyclone, -1=none) of the most influential
-	 * storm cell near (camX, camZ), along with its intensity (0..1.5) and normalized distance.
+	 * Returns the kind (1=SquallLine, 2=Cyclone, 4=ColdFront, 5=Supercell, 6=SuperCyclone, -1=none)
+	 * of the most influential active storm cell actually covering (camX, camZ).
+	 * Excludes HighPressure/FairCumulus and uses exact cell radius (plus segment length for fronts)
+	 * so HUD tags and hail match real precipitation and barometric pressure drops.
 	 */
 	public static int getDominantCellKind(float camX, float camZ) {
 		ModPayloads.WeatherSyncPayload p = latest;
@@ -237,17 +239,34 @@ public final class WeatherClientState {
 		int bestKind = -1;
 		float bestScore = 0.0f;
 		for (ModPayloads.StormCellInfo c : p.cells()) {
-			float dx = camX - c.centerX();
-			float dz = camZ - c.centerZ();
-			float reach = c.radius() + c.halfLength() + 120.0f;
-			float dist = (float) Math.hypot(dx, dz);
-			if (dist > reach) {
+			int kind = c.kind();
+			if (kind == 0 || kind == 3) {
+				continue;
+			}
+			float dist;
+			float reach = Math.max(1.0f, c.radius());
+			if ((kind == 1 || kind == 4) && c.halfLength() > 0.0f) {
+				float vLen = (float) Math.hypot(c.velX(), c.velZ());
+				float fwdX = vLen > 1e-4f ? (c.velX() / vLen) : 1.0f;
+				float fwdZ = vLen > 1e-4f ? (c.velZ() / vLen) : 0.0f;
+				float perpX = -fwdZ;
+				float perpZ = fwdX;
+				float relX = camX - c.centerX();
+				float relZ = camZ - c.centerZ();
+				float along = Math.max(-c.halfLength(), Math.min(c.halfLength(), relX * perpX + relZ * perpZ));
+				float closestX = c.centerX() + perpX * along;
+				float closestZ = c.centerZ() + perpZ * along;
+				dist = (float) Math.hypot(camX - closestX, camZ - closestZ);
+			} else {
+				dist = (float) Math.hypot(camX - c.centerX(), camZ - c.centerZ());
+			}
+			if (dist >= reach) {
 				continue;
 			}
 			float score = (1.0f - dist / reach) * Math.max(0.3f, c.intensity());
 			if (score > bestScore) {
 				bestScore = score;
-				bestKind = c.kind();
+				bestKind = kind;
 			}
 		}
 		return bestKind;
