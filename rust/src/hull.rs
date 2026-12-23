@@ -175,7 +175,11 @@ impl HullGrid {
                     } else if is_pocket[idx3] {
                         enclosed_above = true;
                     } else if enclosed_above {
-                        is_pocket[idx3] = true;
+                        let has_floor = (1..gy)
+                            .any(|yy| is_solid[shape.linearize([gx, yy, gz]) as usize]);
+                        if has_floor {
+                            is_pocket[idx3] = true;
+                        }
                     }
                 }
             }
@@ -256,9 +260,21 @@ impl HullGrid {
                         }
                     }
 
+                    let mut breach_cells: Vec<[i32; 3]> = breach_map.into_values().collect();
+                    // A sealed cabin/diving bell whose only exterior openings lie at or below its
+                    // lowest interior level (e.g. a floor moon-pool breach with roof & trapdoor closed)
+                    // traps its air bubble while upright and only vents on capsize.
+                    if max_y > min_y
+                        && !breach_cells.is_empty()
+                        && breach_cells.iter().all(|b| b[1] <= min_y)
+                    {
+                        has_bottom_opening = true;
+                        breach_cells.clear();
+                    }
+
                     compartments.push(Compartment {
                         cells,
-                        breach_cells: breach_map.into_values().collect(),
+                        breach_cells,
                         min_y,
                         max_y,
                         has_bottom_opening,
@@ -267,8 +283,80 @@ impl HullGrid {
             }
         }
 
-        let len_x = (max_bounds[0] - min_bounds[0] + 1).max(1) as f32;
-        let len_z = (max_bounds[2] - min_bounds[2] + 1).max(1) as f32;
+        let bbox_x = (max_bounds[0] - min_bounds[0] + 1).max(1) as f32;
+        let bbox_z = (max_bounds[2] - min_bounds[2] + 1).max(1) as f32;
+        // Measure effective hull beam/length from contiguous hull runs (solid or enclosed interior)
+        // in the lower hull slices so split-hull catamarans/trimarans keep individual pontoon L/B
+        // while hollow monohulls keep their full width. Exclude thin 1-block horizontal foil blades
+        // on multi-level craft so hydrofoil wings are not mistaken for transverse pontoons.
+        let hull_height = (max_bounds[1] - min_bounds[1] + 1).max(1) as u32;
+        let max_hull_gy = (hull_height / 2).clamp(1, 3).min(sy - 2);
+        let is_hull_cell = |gx: u32, gy: u32, gz: u32| -> bool {
+            let idx = shape.linearize([gx, gy, gz]) as usize;
+            if !is_solid[idx] {
+                return !is_exterior[idx];
+            }
+            if hull_height == 1 {
+                return true;
+            }
+            let up_idx = shape.linearize([gx, gy + 1, gz]) as usize;
+            let down_idx = shape.linearize([gx, gy - 1, gz]) as usize;
+            is_solid[up_idx] || is_solid[down_idx] || is_pocket[up_idx]
+        };
+        let mut x_weighted = 0.0f32;
+        let mut x_total = 0.0f32;
+        for gy in 1..=max_hull_gy {
+            for gz in 1..(sz - 1) {
+                let mut run = 0u32;
+                for gx in 1..(sx - 1) {
+                    if is_hull_cell(gx, gy, gz) {
+                        run += 1;
+                    } else if run > 0 {
+                        let r = run as f32;
+                        x_weighted += r * r;
+                        x_total += r;
+                        run = 0;
+                    }
+                }
+                if run > 0 {
+                    let r = run as f32;
+                    x_weighted += r * r;
+                    x_total += r;
+                }
+            }
+        }
+        let mut z_weighted = 0.0f32;
+        let mut z_total = 0.0f32;
+        for gy in 1..=max_hull_gy {
+            for gx in 1..(sx - 1) {
+                let mut run = 0u32;
+                for gz in 1..(sz - 1) {
+                    if is_hull_cell(gx, gy, gz) {
+                        run += 1;
+                    } else if run > 0 {
+                        let r = run as f32;
+                        z_weighted += r * r;
+                        z_total += r;
+                        run = 0;
+                    }
+                }
+                if run > 0 {
+                    let r = run as f32;
+                    z_weighted += r * r;
+                    z_total += r;
+                }
+            }
+        }
+        let len_x = if x_total > 0.0 {
+            x_weighted / x_total
+        } else {
+            bbox_x
+        };
+        let len_z = if z_total > 0.0 {
+            z_weighted / z_total
+        } else {
+            bbox_z
+        };
         // Long narrow hulls (L/B > 2) track straight; square tubs (L/B ~ 1) skid sideways
         let aspect_z_over_x = (len_z / len_x).clamp(0.5, 4.0);
         let aspect_x_over_z = (len_x / len_z).clamp(0.5, 4.0);

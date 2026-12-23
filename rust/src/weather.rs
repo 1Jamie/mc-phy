@@ -118,10 +118,34 @@ pub struct WeatherSample {
     pub pressure_hpa: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherConfig {
+    pub max_cells: usize,
+    pub spawn_cooldown_scale: f32,
+    pub cyclone_cooldown_sec: f32,
+    pub storminess_bias: f32,
+    pub intensity_scale: f32,
+    pub wind_scale: f32,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self {
+            max_cells: 9,
+            spawn_cooldown_scale: 1.0,
+            cyclone_cooldown_sec: 240.0,
+            storminess_bias: 0.0,
+            intensity_scale: 1.0,
+            wind_scale: 1.0,
+        }
+    }
+}
+
 pub struct WeatherSystem {
     pub seed: u64,
     pub sim_time: f32,
     pub day_time_norm: f32,
+    pub config: WeatherConfig,
     pub regime: SynopticRegime,
     pub regime_timer: f32,
     pub next_cell_id: u32,
@@ -131,10 +155,16 @@ pub struct WeatherSystem {
     pub vanilla_rain: f32,
     pub vanilla_thunder: f32,
     pub cells: Vec<StormCell>,
-    spawn_cooldown: f32,
-    cyclone_cooldown: f32,
+    pub(crate) spawn_cooldown: f32,
+    pub(crate) cyclone_cooldown: f32,
     coupling_cooldown: f32,
     rng_state: u64,
+    // Far-field biome ocean mask (e.g. 32x32 @ 128m step = 4096x4096 blocks, zero chunk gen)
+    pub(crate) far_geo_origin_x: i32,
+    pub(crate) far_geo_origin_z: i32,
+    pub(crate) far_geo_step: i32,
+    pub(crate) far_geo_size: usize,
+    pub(crate) far_geo_ocean: Vec<u8>,
 }
 
 impl WeatherSystem {
@@ -156,6 +186,7 @@ impl WeatherSystem {
             seed,
             sim_time: 0.0,
             day_time_norm: 0.25,
+            config: WeatherConfig::default(),
             regime: init_regime,
             regime_timer,
             next_cell_id: 1,
@@ -165,11 +196,44 @@ impl WeatherSystem {
             vanilla_rain: 0.0,
             vanilla_thunder: 0.0,
             cells: Vec::with_capacity(12),
-            spawn_cooldown: 2.0,
-            cyclone_cooldown: 0.0,
+            spawn_cooldown: 10.0,
+            cyclone_cooldown: 120.0,
             coupling_cooldown: 25.0,
             rng_state,
+            far_geo_origin_x: 0,
+            far_geo_origin_z: 0,
+            far_geo_step: 128,
+            far_geo_size: 0,
+            far_geo_ocean: Vec::new(),
         }
+    }
+
+    pub fn set_far_geography(&mut self, origin_x: i32, origin_z: i32, step: i32, size: usize, ocean_mask: &[u8]) {
+        if size == 0 || step <= 0 || ocean_mask.len() < size * size {
+            return;
+        }
+        self.far_geo_origin_x = origin_x;
+        self.far_geo_origin_z = origin_z;
+        self.far_geo_step = step;
+        self.far_geo_size = size;
+        self.far_geo_ocean.clear();
+        self.far_geo_ocean.extend_from_slice(&ocean_mask[..size * size]);
+    }
+
+    #[inline]
+    pub fn sample_far_ocean(&self, world_x: f32, world_z: f32) -> Option<bool> {
+        if self.far_geo_size == 0 || self.far_geo_step <= 0 {
+            return None;
+        }
+        let ix = world_x.floor() as i32;
+        let iz = world_z.floor() as i32;
+        let gx = (ix - self.far_geo_origin_x).div_euclid(self.far_geo_step);
+        let gz = (iz - self.far_geo_origin_z).div_euclid(self.far_geo_step);
+        if gx >= 0 && gz >= 0 && (gx as usize) < self.far_geo_size && (gz as usize) < self.far_geo_size {
+            let idx = (gx as usize) * self.far_geo_size + (gz as usize);
+            return Some(self.far_geo_ocean[idx] != 0);
+        }
+        None
     }
 
     #[inline]
@@ -563,26 +627,29 @@ impl WeatherSystem {
             })
         });
         if cyc_expired {
-            self.cyclone_cooldown = self.cyclone_cooldown.max(240.0);
+            self.cyclone_cooldown = self.cyclone_cooldown.max(self.config.cyclone_cooldown_sec);
         }
 
-        // 6. Synoptic spawn budget (2..9 cells depending on regime + vanilla storminess)
+        // 6. Synoptic spawn budget (configurable max_cells, default 2..9)
         let target_count = (3.0
             + self.regime.storm_count_bias()
+            + self.config.storminess_bias * 6.0
             + self.vanilla_rain * 3.0
             + self.vanilla_thunder * 2.0)
             .round() as usize;
-        let target_count = target_count.clamp(2, 9);
+        let max_cells = self.config.max_cells.clamp(2, 48);
+        let target_count = target_count.clamp(2, max_cells);
 
         self.spawn_cooldown = (self.spawn_cooldown - dt_pos).max(0.0);
         if !anchors.is_empty() && self.cells.len() < target_count && self.spawn_cooldown <= 0.0 {
             let anchor_idx = (self.next_rand_f32() * anchors.len() as f32) as usize % anchors.len();
             let (ax, az) = anchors[anchor_idx];
             self.spawn_cell_near(Vec2::new(ax as f32, az as f32), &sample_wet_ratio);
-            self.spawn_cooldown = match self.regime {
+            let base_cd = match self.regime {
                 SynopticRegime::ZonalStormTrack | SynopticRegime::MonsoonTrough => 45.0,
                 SynopticRegime::CalmRidge | SynopticRegime::BlockingHigh => 70.0,
             };
+            self.spawn_cooldown = (base_cd * self.config.spawn_cooldown_scale).max(4.0);
         }
     }
 
@@ -617,8 +684,8 @@ impl WeatherSystem {
             SynopticRegime::ZonalStormTrack => 0.14,
             SynopticRegime::MonsoonTrough => 0.22,
         };
-        let storm_bias = (self.vanilla_rain * 0.25 + self.vanilla_thunder * 0.35 + regime_storm_bias)
-            .clamp(-0.18, 0.70);
+        let storm_bias = (self.vanilla_rain * 0.25 + self.vanilla_thunder * 0.35 + regime_storm_bias + self.config.storminess_bias)
+            .clamp(-0.18, 0.85);
         let hp_prob = match self.regime {
             SynopticRegime::BlockingHigh => 0.48,
             SynopticRegime::CalmRidge => 0.35,
@@ -657,6 +724,8 @@ impl WeatherSystem {
             } else {
                 StormKind::FairCumulus
             }
+        } else if can_spawn_cyclone && roll < hp_prob + cumulus_prob + 0.16 {
+            StormKind::Cyclone
         } else if roll < hp_prob + cumulus_prob + 0.24 && front_count < 2 {
             StormKind::ColdFront
         } else if roll < hp_prob + cumulus_prob + 0.42 + supercell_boost && supercell_count < 3 && thermal > -0.35 {
@@ -920,11 +989,13 @@ impl WeatherSystem {
             }
         }
 
-        let storminess = (rain * 0.7 + thunder * 0.5 + max_cell_intensity * 0.6).clamp(0.0, 1.4);
+        let i_scale = self.config.intensity_scale;
+        let w_scale = self.config.wind_scale;
+        let storminess = ((rain * 0.7 + thunder * 0.5 + max_cell_intensity * 0.6) * i_scale).clamp(0.0, 1.4);
         let sample = WeatherSample {
-            wind_3d: Vec3::new(wind_horiz.x, wind_vert, wind_horiz.y),
-            rain: rain.clamp(0.0, 1.45),
-            thunder: thunder.clamp(0.0, 1.35),
+            wind_3d: Vec3::new(wind_horiz.x * w_scale, wind_vert * w_scale, wind_horiz.y * w_scale),
+            rain: (rain * i_scale).clamp(0.0, 1.45),
+            thunder: (thunder * i_scale).clamp(0.0, 1.35),
             pressure_hpa: pressure_hpa.clamp(920.0, 1032.0),
         };
         (sample, storminess)

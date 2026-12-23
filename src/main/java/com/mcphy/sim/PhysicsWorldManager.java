@@ -110,10 +110,77 @@ public final class PhysicsWorldManager {
 	private final MemorySegment weatherMetaTimeSeg;
 	private final MemorySegment weatherMetaAngleSeg;
 	private final MemorySegment tetherIdsSeg;
+	private final MemorySegment tetherLensSeg;
 	private final Map<Integer, ModPayloads.TetherEntry> activeTethers = new HashMap<>();
 	private final Map<Integer, Long> tetherBodyA = new HashMap<>();
 	private final Map<Integer, Long> tetherBodyB = new HashMap<>();
 	private final Map<Integer, UUID[]> activeTetherUuids = new HashMap<>();
+	private final Map<UUID, Integer> playerNearestCluster = new HashMap<>();
+	private final Map<Long, Integer> collisionDamageGraceTicks = new HashMap<>();
+
+	public void grantCollisionDamageGrace(long bodyId, int ticks) {
+		if (bodyId != 0L && ticks > 0) {
+			collisionDamageGraceTicks.merge(bodyId, ticks, Math::max);
+		}
+	}
+
+	public static final float LIFELINE_DEFAULT_SLACK = 6.5f;
+	public static final float LIFELINE_MIN_SLACK = 1.5f;
+	public static final float LIFELINE_MAX_SLACK = 20.0f;
+	public static final float LIFELINE_SNAP_DIST = 24.0f;
+	public static final float LIFELINE_REEL_RATE = 0.15f; // 3.0 blocks/s @ 20 TPS
+
+	public static final class PlayerLifeline {
+		public final UUID playerUuid;
+		public final int playerEntityId;
+		public final UUID vesselUuid;
+		public final int vesselEntityId;
+		public final long bodyId;
+		public final net.minecraft.resources.Identifier dimension;
+		public final short lx;
+		public final short ly;
+		public final short lz;
+		public float slackLen = LIFELINE_DEFAULT_SLACK;
+		public boolean taut;
+		public boolean reeling;
+		public boolean hasWrap;
+		public float wrapX;
+		public float wrapY;
+		public float wrapZ;
+		public long lastSyncTick = -100L;
+		public boolean lastSyncedTaut;
+		public boolean lastSyncedReeling;
+		public boolean lastSyncedHasWrap;
+		public float lastSyncedWrapX;
+		public float lastSyncedWrapY;
+		public float lastSyncedWrapZ;
+
+		public PlayerLifeline(
+			UUID playerUuid,
+			int playerEntityId,
+			UUID vesselUuid,
+			int vesselEntityId,
+			long bodyId,
+			net.minecraft.resources.Identifier dimension,
+			short lx,
+			short ly,
+			short lz
+		) {
+			this.playerUuid = playerUuid;
+			this.playerEntityId = playerEntityId;
+			this.vesselUuid = vesselUuid;
+			this.vesselEntityId = vesselEntityId;
+			this.bodyId = bodyId;
+			this.dimension = dimension;
+			this.lx = lx;
+			this.ly = ly;
+			this.lz = lz;
+		}
+	}
+
+	private final Map<UUID, PlayerLifeline> activeLifelines = new HashMap<>();
+	private long lifelineRevision = 0L;
+	private long lifelineTickCounter = 0L;
 	private record SavedTether(
 		UUID uuidA, short lxA, short lyA, short lzA,
 		UUID uuidB, short lxB, short lyB, short lzB,
@@ -144,11 +211,17 @@ public final class PhysicsWorldManager {
 	private Path basinSavePath;
 	private long lastDayTime = Long.MIN_VALUE;
 	private boolean anyPlayerSleeping = false;
+	private final MemorySegment perfTimingsSeg;
+	private final long[] perfTimingsArr = new long[7];
+	private boolean lastPerfEnabled = false;
 	private int tickCounter;
 	private int waveBroadcastAccum = 0;
 	private int activeClusterCount = 0;
 	private final int[] lastClusterOx = new int[MAX_CLUSTERS];
 	private final int[] lastClusterOz = new int[MAX_CLUSTERS];
+	private final int[] lastMacroOx = new int[MAX_CLUSTERS];
+	private final int[] lastMacroOz = new int[MAX_CLUSTERS];
+	private final int[] lastMacroTick = new int[MAX_CLUSTERS];
 	private final int[] clusterCentersX = new int[MAX_CLUSTERS];
 	private final int[] clusterCentersZ = new int[MAX_CLUSTERS];
 	private final float[] regFineBed = new float[REGIONAL_LEN];
@@ -171,6 +244,24 @@ public final class PhysicsWorldManager {
 	private int hfRingParity = 0;
 	private int chunkScanBudget = 0;
 	private boolean pendingBedResync = false;
+	private boolean hasAmbientWaterSample = false;
+	private int lastTerrainBlockCount = -1;
+	private static final int FAR_GEO_SIZE = 32;
+	private static final int FAR_GEO_STEP = 128;
+	private int lastFarGeoCenterX = Integer.MIN_VALUE;
+	private int lastFarGeoCenterZ = Integer.MIN_VALUE;
+	private MemorySegment farGeoSeg;
+	private final Map<Long, VesselTerrainCache> vesselTerrainCache = new HashMap<>();
+
+	private static final class VesselTerrainCache {
+		int cx = Integer.MIN_VALUE;
+		int cy = Integer.MIN_VALUE;
+		int cz = Integer.MIN_VALUE;
+		int lastRefreshTick = -1000;
+		int count = 0;
+		int[] xyz = new int[0];
+		byte[] tiers = new byte[0];
+	}
 
 	private static final int MAX_DEBRIS_CANDIDATES = 2048;
 	private static final int MAX_DEBRIS_EVENTS = 32;
@@ -209,6 +300,16 @@ public final class PhysicsWorldManager {
 	private PhysicsWorldManager(long seed) {
 		this.arena = Arena.ofShared();
 		this.simWorld = PhysicsNative.simCreate(seed);
+		com.mcphy.config.McPhyServerConfig cfg = com.mcphy.config.McPhyServerConfig.load();
+		PhysicsNative.simSetWeatherConfig(
+			this.simWorld,
+			cfg.weatherMaxCells,
+			cfg.weatherSpawnCooldownScale,
+			cfg.weatherCycloneCooldownSec,
+			cfg.weatherStorminessBias,
+			cfg.weatherIntensityScale,
+			cfg.weatherWindScale
+		);
 		this.outBodiesSeg = arena.allocate(PhysicsNative.BODY_TRANSFORM_OUT_LAYOUT.byteSize() * MAX_BODIES, 8);
 		this.outHfPoolSeg = arena.allocate(ValueLayout.JAVA_FLOAT, MAX_HF_FLOATS);
 		this.boundaryHeightSeg = arena.allocate(ValueLayout.JAVA_FLOAT, 1);
@@ -253,8 +354,14 @@ public final class PhysicsWorldManager {
 		PhysicsNative.simSetDebrisConfig(this.simWorld, 128, 128, MAX_DEBRIS_CANDIDATES);
 		this.weatherMetaAngleSeg = arena.allocate(ValueLayout.JAVA_FLOAT);
 		this.tetherIdsSeg = arena.allocate(ValueLayout.JAVA_INT, 128);
+		this.tetherLensSeg = arena.allocate(ValueLayout.JAVA_FLOAT, 128);
+		this.perfTimingsSeg = arena.allocate(PhysicsNative.SIM_PERF_TIMINGS_LAYOUT);
+		this.farGeoSeg = arena.allocate(ValueLayout.JAVA_BYTE, (long) FAR_GEO_SIZE * FAR_GEO_SIZE);
 		java.util.Arrays.fill(lastClusterOx, Integer.MAX_VALUE);
 		java.util.Arrays.fill(lastClusterOz, Integer.MAX_VALUE);
+		java.util.Arrays.fill(lastMacroOx, Integer.MAX_VALUE);
+		java.util.Arrays.fill(lastMacroOz, Integer.MAX_VALUE);
+		java.util.Arrays.fill(lastMacroTick, -10000);
 	}
 
 	public static void initialize() {
@@ -293,6 +400,7 @@ public final class PhysicsWorldManager {
 				if (!mgr.activeTethers.isEmpty()) {
 					ServerPlayNetworking.send(handler.getPlayer(), new ModPayloads.TetherSyncPayload(new ArrayList<>(mgr.activeTethers.values())));
 				}
+				mgr.syncLifelinesToPlayer(handler.getPlayer());
 			}
 		});
 		ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
@@ -301,6 +409,9 @@ public final class PhysicsWorldManager {
 				handler.getPlayer(),
 				mgr != null ? mgr.vessels.values() : java.util.List.of()
 			);
+			if (mgr != null && handler.getPlayer().level() instanceof ServerLevel sl) {
+				mgr.detachLifeline(sl, handler.getPlayer().getUUID(), true, null);
+			}
 		});
 		ServerTickEvents.START_SERVER_TICK.register(server -> {
 			PhysicsWorldManager mgr = INSTANCES.get(server);
@@ -322,6 +433,9 @@ public final class PhysicsWorldManager {
 			}
 			PhysicsWorldManager mgr = INSTANCES.get(newPlayer.level().getServer());
 			if (mgr != null) {
+				if (newPlayer.level() instanceof ServerLevel sl) {
+					mgr.detachLifeline(sl, newPlayer.getUUID(), true, null);
+				}
 				mgr.handlePlayerRespawn(newPlayer);
 			}
 		});
@@ -405,6 +519,7 @@ public final class PhysicsWorldManager {
 	public void removeVessel(long bodyId) {
 		vessels.remove(bodyId);
 		hfRing.remove(bodyId);
+		collisionDamageGraceTicks.remove(bodyId);
 		PhysicsNative.simDisassembleBody(simWorld, bodyId);
 		boolean removedAny = activeTethers.entrySet().removeIf(e -> {
 			long ba = tetherBodyA.getOrDefault(e.getKey(), 0L);
@@ -420,6 +535,47 @@ public final class PhysicsWorldManager {
 		if (removedAny) {
 			broadcastTethersToAll();
 			saveTethers();
+		}
+	}
+
+	/**
+	 * Removes a vessel's native rigid body when its chunk unloads, while preserving any
+	 * active mooring/tow tethers in {@code pendingTethers} so they reattach cleanly on reload.
+	 */
+	public void detachVesselForUnload(long bodyId) {
+		if (bodyId == 0L) {
+			return;
+		}
+		vessels.remove(bodyId);
+		hfRing.remove(bodyId);
+		collisionDamageGraceTicks.remove(bodyId);
+		PhysicsNative.simDisassembleBody(simWorld, bodyId);
+		boolean detachedAny = false;
+		var it = activeTethers.entrySet().iterator();
+		while (it.hasNext()) {
+			var entry = it.next();
+			int tid = entry.getKey();
+			long ba = tetherBodyA.getOrDefault(tid, 0L);
+			long bb = tetherBodyB.getOrDefault(tid, 0L);
+			if (ba == bodyId || bb == bodyId) {
+				ModPayloads.TetherEntry te = entry.getValue();
+				UUID[] uuids = activeTetherUuids.remove(tid);
+				if (uuids != null && uuids[0] != null) {
+					pendingTethers.add(new SavedTether(
+						uuids[0], te.lxA(), te.lyA(), te.lzA(),
+						uuids[1], te.lxB(), te.lyB(), te.lzB(),
+						te.worldBX(), te.worldBY(), te.worldBZ(), te.restLen()
+					));
+				}
+				tetherBodyA.remove(tid);
+				tetherBodyB.remove(tid);
+				PhysicsNative.simRemoveTether(simWorld, tid);
+				it.remove();
+				detachedAny = true;
+			}
+		}
+		if (detachedAny) {
+			broadcastTethersToAll();
 		}
 	}
 
@@ -484,6 +640,248 @@ public final class PhysicsWorldManager {
 			saveTethers();
 		}
 		return id;
+	}
+
+	public static final float WINCH_REEL_RATE = 0.95f;
+
+	public int setPostWinchState(float postX, float postY, float postZ, boolean reeling) {
+		return setPostWinchPower(postX, postY, postZ, reeling ? 15 : 0);
+	}
+
+	/**
+	 * Sets analog redstone winch power (0..15) on all static dock moorings attached to the given post.
+	 * Power 0 stops reeling and restores {@code slack_rest_len}; 1..15 scales reel rate linearly.
+	 */
+	public int setPostWinchPower(float postX, float postY, float postZ, int power) {
+		int p = Math.max(0, Math.min(15, power));
+		float rate = p > 0 ? WINCH_REEL_RATE * (p / 15.0f) : 0.0f;
+		boolean release = (p == 0);
+		int updated = 0;
+		for (ModPayloads.TetherEntry t : activeTethers.values()) {
+			if (t.entityIdB() < 0) {
+				float dx = t.worldBX() - postX;
+				float dy = t.worldBY() - postY;
+				float dz = t.worldBZ() - postZ;
+				if (dx * dx + dy * dy + dz * dz < 0.75f) {
+					PhysicsNative.simSetTetherReel(simWorld, t.id(), rate, release);
+					updated++;
+				}
+			}
+		}
+		return updated;
+	}
+
+	private final Map<Integer, Integer> lastDockWinchPower = new HashMap<>();
+
+	/**
+	 * Samples a coarse 32x32 @ 128-block (4096x4096) ocean/land mask directly from the world's
+	 * pure-math BiomeSource noise — zero chunk loading or generation. Only refreshes when the
+	 * primary anchor moves >= 256 blocks.
+	 */
+	private void syncFarGeography(ServerLevel level) {
+		int cx;
+		int cz;
+		if (!level.players().isEmpty()) {
+			ServerPlayer p = level.players().get(0);
+			cx = (int) Math.floor(p.getX());
+			cz = (int) Math.floor(p.getZ());
+		} else if (!vessels.isEmpty()) {
+			PhysicsVesselEntity v = vessels.values().iterator().next();
+			cx = (int) Math.floor(v.getX());
+			cz = (int) Math.floor(v.getZ());
+		} else {
+			return;
+		}
+		if (lastFarGeoCenterX != Integer.MIN_VALUE) {
+			int dx = cx - lastFarGeoCenterX;
+			int dz = cz - lastFarGeoCenterZ;
+			if (dx * dx + dz * dz < 256 * 256) {
+				return;
+			}
+		}
+		lastFarGeoCenterX = cx;
+		lastFarGeoCenterZ = cz;
+		int halfSpan = (FAR_GEO_SIZE * FAR_GEO_STEP) / 2;
+		int originX = cx - halfSpan;
+		int originZ = cz - halfSpan;
+		var resolver = level.getChunkSource().getGenerator().getBiomeSource()
+			.createUncachedResolver(level.getChunkSource().randomState());
+		int qy = 64 >> 2;
+		for (int gx = 0; gx < FAR_GEO_SIZE; gx++) {
+			int qx = (originX + gx * FAR_GEO_STEP + (FAR_GEO_STEP / 2)) >> 2;
+			int row = gx * FAR_GEO_SIZE;
+			for (int gz = 0; gz < FAR_GEO_SIZE; gz++) {
+				int qz = (originZ + gz * FAR_GEO_STEP + (FAR_GEO_STEP / 2)) >> 2;
+				var biome = resolver.getNoiseBiome(qx, qy, qz);
+				boolean isOcean = biome.is(BiomeTags.IS_OCEAN) || biome.is(BiomeTags.IS_DEEP_OCEAN);
+				farGeoSeg.setAtIndex(ValueLayout.JAVA_BYTE, row + gz, (byte) (isOcean ? 1 : 0));
+			}
+		}
+		PhysicsNative.simSetFarGeography(simWorld, originX, originZ, FAR_GEO_STEP, FAR_GEO_SIZE, farGeoSeg);
+	}
+
+	public static final float WINCH_OVERDRIVE_FORCE_MULT = 2.2f;
+	private final Map<Integer, com.mcphy.block.WinchSwitchBlock.WinchMode> lastDockWinchMode = new HashMap<>();
+	private final Map<Integer, Float> lastDockWinchForceMult = new HashMap<>();
+
+	/**
+	 * Applies explicit 3-state winch control (SLACK / LOCK / REEL), analog redstone speed scaling,
+	 * and inline lit-furnace overdrive to all static dock moorings attached to the given post.
+	 */
+	public int setPostWinchControl(
+		float postX, float postY, float postZ,
+		com.mcphy.block.WinchSwitchBlock.WinchMode mode,
+		int redstonePower,
+		boolean hasLitFurnace
+	) {
+		float rate = switch (mode) {
+			case REEL -> redstonePower > 0 ? WINCH_REEL_RATE * (Math.min(15, redstonePower) / 15.0f) : WINCH_REEL_RATE;
+			case LOCK, SLACK -> 0.0f;
+		};
+		boolean release = (mode == com.mcphy.block.WinchSwitchBlock.WinchMode.SLACK);
+		float forceMult = hasLitFurnace ? WINCH_OVERDRIVE_FORCE_MULT : 1.0f;
+		int updated = 0;
+		for (ModPayloads.TetherEntry t : activeTethers.values()) {
+			if (t.entityIdB() < 0) {
+				float dx = t.worldBX() - postX;
+				float dy = t.worldBY() - postY;
+				float dz = t.worldBZ() - postZ;
+				if (dx * dx + dy * dy + dz * dz < 0.75f) {
+					PhysicsNative.simSetTetherReel(simWorld, t.id(), rate, release);
+					PhysicsNative.simSetTetherForceMult(simWorld, t.id(), forceMult);
+					lastDockWinchMode.put(t.id(), mode);
+					lastDockWinchPower.put(t.id(), redstonePower);
+					lastDockWinchForceMult.put(t.id(), forceMult);
+					updated++;
+				}
+			}
+		}
+		return updated;
+	}
+
+	private void pollDockWinchRedstone(ServerLevel level) {
+		if (activeTethers.isEmpty() || (tickCounter & 3) != 0) {
+			return;
+		}
+		for (ModPayloads.TetherEntry t : activeTethers.values()) {
+			if (t.entityIdB() >= 0) {
+				continue;
+			}
+			BlockPos postPos = BlockPos.containing(t.worldBX(), t.worldBY(), t.worldBZ());
+			if (!level.hasChunk(postPos.getX() >> 4, postPos.getZ() >> 4)) {
+				continue;
+			}
+			int signal = level.getBestNeighborSignal(postPos);
+			com.mcphy.block.WinchSwitchBlock.WinchMode switchMode = null;
+			boolean overdrive = com.mcphy.block.WinchSwitchBlock.hasAdjacentLitFurnace(level, postPos);
+			for (Direction d : Direction.values()) {
+				BlockPos adj = postPos.relative(d);
+				BlockState adjState = level.getBlockState(adj);
+				if (adjState.getBlock() instanceof com.mcphy.block.WinchSwitchBlock) {
+					switchMode = adjState.getValue(com.mcphy.block.WinchSwitchBlock.MODE);
+					signal = Math.max(signal, level.getBestNeighborSignal(adj));
+					if (!overdrive) {
+						overdrive = com.mcphy.block.WinchSwitchBlock.hasAdjacentLitFurnace(level, adj);
+					}
+					break;
+				}
+			}
+			com.mcphy.block.WinchSwitchBlock.WinchMode effectiveMode = switchMode != null
+				? switchMode
+				: (signal > 0 ? com.mcphy.block.WinchSwitchBlock.WinchMode.REEL : com.mcphy.block.WinchSwitchBlock.WinchMode.SLACK);
+			float forceMult = overdrive ? WINCH_OVERDRIVE_FORCE_MULT : 1.0f;
+
+			Integer prevSig = lastDockWinchPower.get(t.id());
+			com.mcphy.block.WinchSwitchBlock.WinchMode prevMode = lastDockWinchMode.get(t.id());
+			Float prevFm = lastDockWinchForceMult.get(t.id());
+			if (prevSig == null || prevSig != signal || prevMode != effectiveMode) {
+				lastDockWinchPower.put(t.id(), signal);
+				lastDockWinchMode.put(t.id(), effectiveMode);
+				float rate = switch (effectiveMode) {
+					case REEL -> (switchMode != null && signal == 0)
+						? WINCH_REEL_RATE
+						: (signal > 0 ? WINCH_REEL_RATE * (Math.min(15, signal) / 15.0f) : 0.0f);
+					case LOCK, SLACK -> 0.0f;
+				};
+				PhysicsNative.simSetTetherReel(simWorld, t.id(), rate, effectiveMode == com.mcphy.block.WinchSwitchBlock.WinchMode.SLACK);
+			}
+			if (prevFm == null || Math.abs(prevFm - forceMult) > 1e-3f) {
+				lastDockWinchForceMult.put(t.id(), forceMult);
+				PhysicsNative.simSetTetherForceMult(simWorld, t.id(), forceMult);
+			}
+		}
+		if (lastDockWinchPower.size() > activeTethers.size() + 8) {
+			lastDockWinchPower.keySet().retainAll(activeTethers.keySet());
+			lastDockWinchMode.keySet().retainAll(activeTethers.keySet());
+			lastDockWinchForceMult.keySet().retainAll(activeTethers.keySet());
+		}
+	}
+
+	/**
+	 * Applies explicit 3-state winch control (SLACK / LOCK / REEL), analog redstone speed scaling,
+	 * and inline lit-furnace overdrive to vessel-to-vessel tethers anchored near (lx, ly, lz) on bodyId.
+	 */
+	public int setVesselBlockWinchControl(
+		long bodyId, int lx, int ly, int lz,
+		com.mcphy.block.WinchSwitchBlock.WinchMode mode,
+		int redstonePower,
+		boolean hasLitFurnace
+	) {
+		float rate = switch (mode) {
+			case REEL -> redstonePower > 0 ? WINCH_REEL_RATE * (Math.min(15, redstonePower) / 15.0f) : WINCH_REEL_RATE;
+			case LOCK, SLACK -> 0.0f;
+		};
+		boolean release = (mode == com.mcphy.block.WinchSwitchBlock.WinchMode.SLACK);
+		float forceMult = hasLitFurnace ? WINCH_OVERDRIVE_FORCE_MULT : 1.0f;
+		int updated = 0;
+		for (ModPayloads.TetherEntry t : activeTethers.values()) {
+			long ba = tetherBodyA.getOrDefault(t.id(), 0L);
+			long bb = tetherBodyB.getOrDefault(t.id(), 0L);
+			boolean match = false;
+			if (ba == bodyId && Math.abs(t.lxA() - lx) <= 2 && Math.abs(t.lyA() - ly) <= 1 && Math.abs(t.lzA() - lz) <= 2) {
+				match = true;
+			} else if (bb == bodyId && Math.abs(t.lxB() - lx) <= 2 && Math.abs(t.lyB() - ly) <= 1 && Math.abs(t.lzB() - lz) <= 2) {
+				match = true;
+			}
+			if (match) {
+				PhysicsNative.simSetTetherReel(simWorld, t.id(), rate, release);
+				PhysicsNative.simSetTetherForceMult(simWorld, t.id(), forceMult);
+				updated++;
+			}
+		}
+		return updated;
+	}
+
+	public int setVesselBlockWinchState(long bodyId, int lx, int ly, int lz, boolean reeling) {
+		return setVesselBlockWinchPower(bodyId, lx, ly, lz, reeling ? 15 : 0);
+	}
+
+	/**
+	 * Sets analog redstone winch power (0..15) on all vessel-to-vessel tethers anchored near a lever on a vessel deck.
+	 * Both coordinates are integer vessel-local block coordinates (rotation-invariant).
+	 * Uses +-2 horizontal and +-1 vertical so levers on thin decks don't grab unrelated ropes on other levels.
+	 * Power 0 stops reeling and restores {@code slack_rest_len}; 1..15 scales reel rate linearly.
+	 */
+	public int setVesselBlockWinchPower(long bodyId, int lx, int ly, int lz, int power) {
+		int p = Math.max(0, Math.min(15, power));
+		float rate = p > 0 ? WINCH_REEL_RATE * (p / 15.0f) : 0.0f;
+		boolean release = (p == 0);
+		int updated = 0;
+		for (ModPayloads.TetherEntry t : activeTethers.values()) {
+			long ba = tetherBodyA.getOrDefault(t.id(), 0L);
+			long bb = tetherBodyB.getOrDefault(t.id(), 0L);
+			boolean match = false;
+			if (ba == bodyId && Math.abs(t.lxA() - lx) <= 2 && Math.abs(t.lyA() - ly) <= 1 && Math.abs(t.lzA() - lz) <= 2) {
+				match = true;
+			} else if (bb == bodyId && Math.abs(t.lxB() - lx) <= 2 && Math.abs(t.lyB() - ly) <= 1 && Math.abs(t.lzB() - lz) <= 2) {
+				match = true;
+			}
+			if (match) {
+				PhysicsNative.simSetTetherReel(simWorld, t.id(), rate, release);
+				updated++;
+			}
+		}
+		return updated;
 	}
 
 	public int removeMooringsNearPost(ServerLevel level, float postX, float postY, float postZ) {
@@ -559,6 +957,276 @@ public final class PhysicsWorldManager {
 		}
 	}
 
+	public boolean hasLifeline(UUID playerId) {
+		return activeLifelines.containsKey(playerId);
+	}
+
+	public PlayerLifeline attachOrReanchorLifeline(
+		ServerLevel level,
+		ServerPlayer player,
+		PhysicsVesselEntity vessel,
+		short lx,
+		short ly,
+		short lz
+	) {
+		PlayerLifeline prev = activeLifelines.remove(player.getUUID());
+		if (prev != null && !player.getAbilities().instabuild) {
+			refundLead(level, player, vessel.getX(), vessel.getY(), vessel.getZ());
+		}
+		net.minecraft.resources.Identifier dim = level.dimension().identifier();
+		PlayerLifeline next = new PlayerLifeline(
+			player.getUUID(),
+			player.getId(),
+			vessel.getUUID(),
+			vessel.getId(),
+			vessel.getBodyId(),
+			dim,
+			lx,
+			ly,
+			lz
+		);
+		activeLifelines.put(player.getUUID(), next);
+		broadcastLifelines(level);
+		return next;
+	}
+
+	/**
+	 * Attaches or re-anchors a personal lifeline to a static world fence/wall/chain post.
+	 * Encoded with {@code bodyId == 0L}, {@code vesselEntityId == -1}, and world coords in {@code wrapX/Y/Z}
+	 * so it reuses the existing {@link ModPayloads.LifelineEntry} wire format unchanged.
+	 */
+	public PlayerLifeline attachOrReanchorWorldLifeline(
+		ServerLevel level,
+		ServerPlayer player,
+		float wx,
+		float wy,
+		float wz
+	) {
+		PlayerLifeline prev = activeLifelines.remove(player.getUUID());
+		if (prev != null && !player.getAbilities().instabuild) {
+			refundLead(level, player, wx, wy, wz);
+		}
+		net.minecraft.resources.Identifier dim = level.dimension().identifier();
+		PlayerLifeline next = new PlayerLifeline(
+			player.getUUID(),
+			player.getId(),
+			new UUID(0L, 0L),
+			-1,
+			0L,
+			dim,
+			(short) 0,
+			(short) 0,
+			(short) 0
+		);
+		next.hasWrap = true;
+		next.wrapX = wx;
+		next.wrapY = wy;
+		next.wrapZ = wz;
+		activeLifelines.put(player.getUUID(), next);
+		broadcastLifelines(level);
+		return next;
+	}
+
+	public int detachLifelinesNearWorldPost(ServerLevel level, float wx, float wy, float wz) {
+		List<UUID> toRemove = new ArrayList<>();
+		for (PlayerLifeline l : activeLifelines.values()) {
+			if (l.bodyId == 0L && l.dimension.equals(level.dimension().identifier())) {
+				float dx = l.wrapX - wx;
+				float dy = l.wrapY - wy;
+				float dz = l.wrapZ - wz;
+				if (dx * dx + dy * dy + dz * dz < 0.75f) {
+					toRemove.add(l.playerUuid);
+				}
+			}
+		}
+		int count = 0;
+		for (UUID uid : toRemove) {
+			if (detachLifeline(level, uid, true, "Lifeline detached — anchor broken")) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	public boolean isLifelineHangingTaut(ServerPlayer player) {
+		PlayerLifeline l = activeLifelines.get(player.getUUID());
+		return l != null && l.taut && (!player.onGround() || player.isInWater());
+	}
+
+	public boolean detachLifeline(ServerLevel level, UUID playerId, boolean refundLead, String reason) {
+		PlayerLifeline removed = activeLifelines.remove(playerId);
+		if (removed == null) {
+			return false;
+		}
+		ServerPlayer player = level.getServer().getPlayerList().getPlayer(playerId);
+		if (refundLead && player != null && !player.getAbilities().instabuild) {
+			refundLead(level, player, player.getX(), player.getY() + 0.5, player.getZ());
+		} else if (refundLead && player == null) {
+			// Offline/disconnect: leave no orphan item on the ground for now.
+		}
+		if (reason != null && player != null) {
+			player.sendOverlayMessage(net.minecraft.network.chat.Component.literal(reason));
+		}
+		ServerLevel targetLevel = level.getServer().getLevel(net.minecraft.resources.ResourceKey.create(
+			net.minecraft.core.registries.Registries.DIMENSION, removed.dimension
+		));
+		if (targetLevel != null) {
+			broadcastLifelines(targetLevel);
+		} else {
+			broadcastLifelines(level);
+		}
+		return true;
+	}
+
+	public int detachLifelinesForVessel(ServerLevel level, long bodyId, boolean refundLeads) {
+		List<UUID> toRemove = new ArrayList<>();
+		for (PlayerLifeline l : activeLifelines.values()) {
+			if (l.bodyId == bodyId) {
+				toRemove.add(l.playerUuid);
+			}
+		}
+		int count = 0;
+		for (UUID uid : toRemove) {
+			if (detachLifeline(level, uid, refundLeads, "Lifeline detached — vessel removed")) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	private static void refundLead(ServerLevel level, ServerPlayer player, double x, double y, double z) {
+		net.minecraft.world.item.ItemStack stack = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.LEAD, 1);
+		if (!player.getInventory().add(stack)) {
+			level.addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(level, x, y, z, stack));
+		}
+	}
+
+	public void syncLifelinesToPlayer(ServerPlayer player) {
+		if (!(player.level() instanceof ServerLevel sl)) {
+			return;
+		}
+		net.minecraft.resources.Identifier dim = sl.dimension().identifier();
+		List<ModPayloads.LifelineEntry> entries = collectLifelineEntries(dim);
+		ServerPlayNetworking.send(player, new ModPayloads.LifelineSyncPayload(lifelineRevision, dim, entries));
+	}
+
+	public void broadcastLifelines(ServerLevel level) {
+		long rev = ++lifelineRevision;
+		net.minecraft.resources.Identifier dim = level.dimension().identifier();
+		List<ModPayloads.LifelineEntry> entries = collectLifelineEntries(dim);
+		ModPayloads.LifelineSyncPayload payload = new ModPayloads.LifelineSyncPayload(rev, dim, entries);
+		for (ServerPlayer player : level.players()) {
+			ServerPlayNetworking.send(player, payload);
+		}
+	}
+
+	private List<ModPayloads.LifelineEntry> collectLifelineEntries(net.minecraft.resources.Identifier dim) {
+		List<ModPayloads.LifelineEntry> list = new ArrayList<>();
+		for (PlayerLifeline l : activeLifelines.values()) {
+			if (l.dimension.equals(dim)) {
+				list.add(new ModPayloads.LifelineEntry(
+					l.playerUuid,
+					l.playerEntityId,
+					l.vesselEntityId,
+					l.bodyId,
+					l.lx,
+					l.ly,
+					l.lz,
+					l.slackLen,
+					l.taut,
+					l.reeling,
+					l.hasWrap,
+					l.wrapX,
+					l.wrapY,
+					l.wrapZ
+				));
+			}
+		}
+		return list;
+	}
+
+	private void tickLifelines(ServerLevel level) {
+		if (activeLifelines.isEmpty()) {
+			return;
+		}
+		lifelineTickCounter++;
+		net.minecraft.resources.Identifier dim = level.dimension().identifier();
+		List<UUID> snapshot = new ArrayList<>(activeLifelines.keySet());
+		boolean needsBroadcast = false;
+		for (UUID uid : snapshot) {
+			PlayerLifeline state = activeLifelines.get(uid);
+			if (state == null || !state.dimension.equals(dim)) {
+				continue;
+			}
+			ServerPlayer player = level.getServer().getPlayerList().getPlayer(uid);
+			if (player == null || !player.isAlive() || player.isRemoved()) {
+				detachLifeline(level, uid, true, null);
+				continue;
+			}
+			if (!(player.level() instanceof ServerLevel playerLevel) || !playerLevel.dimension().identifier().equals(dim)) {
+				detachLifeline(level, uid, true, "Lifeline detached — changed dimension");
+				continue;
+			}
+			boolean snapped;
+			if (state.bodyId == 0L) {
+				BlockPos anchorPos = BlockPos.containing(state.wrapX, state.wrapY, state.wrapZ);
+				if (level.isLoaded(anchorPos) && !com.mcphy.physics.MooringHandler.isMooringPost(level.getBlockState(anchorPos))) {
+					detachLifeline(level, uid, true, "Lifeline detached — anchor broken");
+					continue;
+				}
+				snapped = DeckCollisionHandler.applyServerWorldLifeline(player, state);
+			} else {
+				PhysicsVesselEntity vessel = null;
+				for (PhysicsVesselEntity v : vessels.values()) {
+					if (!v.isRemoved() && v.getBodyId() == state.bodyId && v.level() == level) {
+						vessel = v;
+						break;
+					}
+				}
+				if (vessel == null) {
+					detachLifeline(level, uid, true, "Lifeline detached — vessel gone");
+					continue;
+				}
+				int anchorIdx = vessel.findVoxelIndex(state.lx, state.ly, state.lz);
+				if (anchorIdx < 0) {
+					detachLifeline(level, uid, true, "Lifeline detached — anchor broken");
+					continue;
+				}
+				var anchorVoxel = vessel.getVoxels().get(anchorIdx);
+				if (!com.mcphy.physics.MooringHandler.isLifelineAnchor(net.minecraft.world.level.block.Block.stateById(anchorVoxel.blockStateId()), anchorVoxel.flags())) {
+					detachLifeline(level, uid, true, "Lifeline detached — anchor replaced");
+					continue;
+				}
+				snapped = DeckCollisionHandler.applyServerLifeline(player, vessel, state);
+			}
+			if (snapped) {
+				detachLifeline(level, uid, true, "Lifeline snapped!");
+				continue;
+			}
+			boolean tautChanged = state.taut != state.lastSyncedTaut;
+			boolean reelChanged = state.reeling != state.lastSyncedReeling;
+			boolean wrapChanged = state.hasWrap != state.lastSyncedHasWrap;
+			boolean wrapMoved = state.hasWrap
+				&& (Math.abs(state.wrapX - state.lastSyncedWrapX) > 0.25f
+					|| Math.abs(state.wrapY - state.lastSyncedWrapY) > 0.25f
+					|| Math.abs(state.wrapZ - state.lastSyncedWrapZ) > 0.25f);
+			boolean periodicReel = state.reeling && (lifelineTickCounter - state.lastSyncTick) >= 4L;
+			if (tautChanged || reelChanged || wrapChanged || (wrapMoved && (lifelineTickCounter - state.lastSyncTick) >= 3L) || periodicReel) {
+				state.lastSyncedTaut = state.taut;
+				state.lastSyncedReeling = state.reeling;
+				state.lastSyncedHasWrap = state.hasWrap;
+				state.lastSyncedWrapX = state.wrapX;
+				state.lastSyncedWrapY = state.wrapY;
+				state.lastSyncedWrapZ = state.wrapZ;
+				state.lastSyncTick = lifelineTickCounter;
+				needsBroadcast = true;
+			}
+		}
+		if (needsBroadcast) {
+			broadcastLifelines(level);
+		}
+	}
+
 	public boolean updateVesselVoxels(long bodyId, List<ModPayloads.VoxelEntry> voxels) {
 		if (voxels.isEmpty()) {
 			return false;
@@ -585,6 +1253,24 @@ public final class PhysicsWorldManager {
 		List<ModPayloads.VoxelEntry> voxels = vessel.getVoxels();
 		if (voxels.isEmpty()) {
 			return 0L;
+		}
+		// Never allow two native bodies for the same vessel UUID (prevents overlapping self-destruct on chunk reload)
+		UUID targetUuid = vessel.getUUID();
+		List<Long> staleBodies = null;
+		for (var entry : vessels.entrySet()) {
+			PhysicsVesselEntity existing = entry.getValue();
+			if (existing != null && targetUuid.equals(existing.getUUID())) {
+				if (staleBodies == null) {
+					staleBodies = new ArrayList<>();
+				}
+				staleBodies.add(entry.getKey());
+			}
+		}
+		if (staleBodies != null) {
+			for (long staleId : staleBodies) {
+				com.mcphy.McPhyMod.LOGGER.warn("[mc-phy] Detaching duplicate/stale body {} for vessel UUID {} before rehydrate", staleId, targetUuid);
+				detachVesselForUnload(staleId);
+			}
 		}
 		try (Arena tempArena = Arena.ofConfined()) {
 			MemorySegment originSeg = tempArena.allocate(ValueLayout.JAVA_INT, 3);
@@ -637,6 +1323,7 @@ public final class PhysicsWorldManager {
 
 			PhysicsNative.simSetBodyState(simWorld, bodyId, posSeg, rotSeg, lvSeg, avSeg);
 			vessel.setBodyId(bodyId);
+			grantCollisionDamageGrace(bodyId, 60);
 			registerVessel(bodyId, vessel);
 			return bodyId;
 		}
@@ -708,17 +1395,25 @@ public final class PhysicsWorldManager {
 		}
 
 		boolean prof = PerfProfiler.isEnabled();
+		if (prof != lastPerfEnabled) {
+			lastPerfEnabled = prof;
+			PhysicsNative.simSetPerfEnabled(simWorld, prof);
+		}
 		long tickStartNs = prof ? System.nanoTime() : -1L;
-		long bcastStartNs = -1L;
-		long bedNs = 0L, terrainNs = 0L, simNs = 0L, bcastNs = 0L, deckNs = 0L;
+		long tickStartCpuNs = prof ? PerfProfiler.currentThreadCpuNs() : -1L;
+		long bedNs = 0L, terrainNs = 0L, simNs = 0L, simCpuNs = -1L, bcastNs = 0L, deckNs = 0L;
 
 		syncRegionalBed(overworld);
 		if (prof) {
 			bedNs = System.nanoTime() - tickStartNs;
 		}
 		if (!vessels.isEmpty()) {
+			long tStart = prof ? System.nanoTime() : -1L;
 			syncTerrainColliders();
 			sampleAmbientWaterLevel();
+			if (prof) {
+				terrainNs = System.nanoTime() - tStart;
+			}
 		}
 
 		float rain = overworld.getRainLevel(1.0f);
@@ -731,9 +1426,6 @@ public final class PhysicsWorldManager {
 		float prevDayTimeNorm = (prevDayTime != Long.MIN_VALUE)
 			? (((prevDayTime % 24000L + 24000L) % 24000L) / 24000.0f)
 			: curDayTimeNorm;
-		if (prof) {
-			simNs = System.nanoTime();
-		}
 		boolean sleepingNow = false;
 		for (ServerPlayer sp : overworld.players()) {
 			if (sp.isSleeping()) {
@@ -741,6 +1433,8 @@ public final class PhysicsWorldManager {
 				break;
 			}
 		}
+		long simStartNs = prof ? System.nanoTime() : -1L;
+		long simStartCpuNs = prof ? PerfProfiler.currentThreadCpuNs() : -1L;
 		if (skippedTicks > 1L && anyPlayerSleeping) {
 			PhysicsNative.simAdvanceWeather(
 				simWorld,
@@ -752,33 +1446,34 @@ public final class PhysicsWorldManager {
 			);
 		}
 		anyPlayerSleeping = sleepingNow;
+		syncFarGeography(overworld);
+		pollDockWinchRedstone(overworld);
 		PhysicsNative.simStepWeather(simWorld, 0.05f, boundaryHeightSeg, rain, thunder, curDayTimeNorm);
 		stepDebris(overworld);
 		if (prof) {
-			simNs = System.nanoTime() - simNs;
+			simNs = System.nanoTime() - simStartNs;
+			if (simStartCpuNs >= 0L) {
+				simCpuNs = PerfProfiler.currentThreadCpuNs() - simStartCpuNs;
+			}
 		}
 
 		if (!overworld.players().isEmpty()) {
 			waveBroadcastAccum++;
 			if (waveBroadcastAccum >= WAVE_BROADCAST_INTERVAL_TICKS) {
 				waveBroadcastAccum = 0;
-				if (prof) {
-					bcastStartNs = System.nanoTime();
-				}
+				long bcStart = prof ? System.nanoTime() : -1L;
 				broadcastRegionalWaves(overworld);
 				if (prof) {
-					bcastNs = System.nanoTime() - bcastStartNs;
+					bcastNs += System.nanoTime() - bcStart;
 				}
 			}
 		}
 		if ((tickCounter % 10 == 0 || skippedTicks > 1L) && !overworld.players().isEmpty()) {
-			if (prof) {
-				bcastStartNs = System.nanoTime();
-			}
+			long bcStart = prof ? System.nanoTime() : -1L;
 			broadcastWeather(overworld);
 			syncSnappedTethers(overworld);
 			if (prof) {
-				bcastNs = System.nanoTime() - bcastStartNs;
+				bcastNs += System.nanoTime() - bcStart;
 			}
 		}
 		if ((tickCounter % 600) == 0) {
@@ -789,13 +1484,23 @@ public final class PhysicsWorldManager {
 		}
 
 		if (vessels.isEmpty()) {
+			long dStart = prof ? System.nanoTime() : -1L;
 			for (ServerLevel level : server.getAllLevels()) {
 				DeckCollisionHandler.tickPlayers(level, vessels.values());
 			}
 			if (prof) {
-				deckNs = System.nanoTime() - tickStartNs;
+				deckNs = System.nanoTime() - dStart;
+				long mainCpuNs = tickStartCpuNs >= 0L ? (PerfProfiler.currentThreadCpuNs() - tickStartCpuNs) : -1L;
+				long[] rustArr = null;
+				if (PerfProfiler.shouldFlushServerNext() && PhysicsNative.simReadPerfTimings(simWorld, perfTimingsSeg)) {
+					for (int k = 0; k < 7; k++) {
+						perfTimingsArr[k] = perfTimingsSeg.get(ValueLayout.JAVA_LONG, k * 8L);
+					}
+					rustArr = perfTimingsArr;
+				}
 				PerfProfiler.recordServer(
-					System.nanoTime() - tickStartNs, bedNs, terrainNs, simNs, bcastNs, deckNs, vessels.size());
+					System.nanoTime() - tickStartNs, bedNs, terrainNs, simNs, bcastNs, deckNs,
+					mainCpuNs, simCpuNs, vessels.size(), rustArr);
 			}
 			return;
 		}
@@ -840,14 +1545,9 @@ public final class PhysicsWorldManager {
 			}
 			MemorySegment.copy(outHfPoolSeg, ValueLayout.JAVA_FLOAT, hfByteOffset, hf, 0, hfLen);
 
-			float floodFrac = 0.0f;
-			float floodWaterY = 53.0f;
-			boolean isWreck = false;
-			if (PhysicsNative.simReadFloodState(simWorld, bodyId, floodFracSeg, floodYSeg, isWreckSeg) != 0) {
-				floodFrac = floodFracSeg.get(ValueLayout.JAVA_FLOAT, 0);
-				floodWaterY = floodYSeg.get(ValueLayout.JAVA_FLOAT, 0);
-				isWreck = isWreckSeg.get(ValueLayout.JAVA_BYTE, 0) != 0;
-			}
+			float floodFrac = outBodiesSeg.get(ValueLayout.JAVA_FLOAT, base + 88);
+			float floodWaterY = outBodiesSeg.get(ValueLayout.JAVA_FLOAT, base + 92);
+			boolean isWreck = outBodiesSeg.get(ValueLayout.JAVA_BYTE, base + 96) != 0;
 
 			float seaLevel = boundaryHeightSeg.get(ValueLayout.JAVA_FLOAT, 0);
 			vessel.applySimState(
@@ -863,13 +1563,24 @@ public final class PhysicsWorldManager {
 
 		pollCollisionBreaks(overworld);
 
+		long dStart = prof ? System.nanoTime() : -1L;
 		for (ServerLevel level : server.getAllLevels()) {
 			DeckCollisionHandler.tickPlayers(level, vessels.values());
+			tickLifelines(level);
 		}
 		if (prof) {
-			deckNs = System.nanoTime() - tickStartNs;
+			deckNs = System.nanoTime() - dStart;
+			long mainCpuNs = tickStartCpuNs >= 0L ? (PerfProfiler.currentThreadCpuNs() - tickStartCpuNs) : -1L;
+			long[] rustArr = null;
+			if (PerfProfiler.shouldFlushServerNext() && PhysicsNative.simReadPerfTimings(simWorld, perfTimingsSeg)) {
+				for (int k = 0; k < 7; k++) {
+					perfTimingsArr[k] = perfTimingsSeg.get(ValueLayout.JAVA_LONG, k * 8L);
+				}
+				rustArr = perfTimingsArr;
+			}
 			PerfProfiler.recordServer(
-				System.nanoTime() - tickStartNs, bedNs, terrainNs, simNs, bcastNs, deckNs, vessels.size());
+				System.nanoTime() - tickStartNs, bedNs, terrainNs, simNs, bcastNs, deckNs,
+				mainCpuNs, simCpuNs, vessels.size(), rustArr);
 		}
 	}
 
@@ -943,8 +1654,9 @@ public final class PhysicsWorldManager {
 		int half = REGIONAL_SIZE / 2;
 		int coarseHalfSpan = (COARSE_SIZE * COARSE_STEP) / 2;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-		chunkScanBudget = terrainCache.size() < 64 ? 96 : 4;
-		int panBoostRemaining = 2;
+		chunkScanBudget = terrainCache.size() < 64 ? 16 : 1;
+		int panBoostRemaining = 1;
+		boolean rebuiltOneCluster = false;
 		boolean wasPendingResync = pendingBedResync;
 		pendingBedResync = false;
 
@@ -996,7 +1708,7 @@ public final class PhysicsWorldManager {
 							}
 							long sk = ((long) scx << 32) | (scz & 0xFFFFFFFFL);
 							CachedChunk existing = terrainCache.get(sk);
-							if (existing != null && (tickCounter - existing.lastRefreshTick) < 100
+							if (existing != null && (tickCounter - existing.lastRefreshTick) < 400
 								&& existing.minY <= deepMinY && existing.maxY >= maxY) {
 								continue;
 							}
@@ -1013,14 +1725,18 @@ public final class PhysicsWorldManager {
 				}
 			}
 
-			if (!moved && !wasPendingResync && !panWakeup && ((tickCounter + c * 3) % 20) != 1) {
-				continue;
+			// Only rebuild the 128x128 grid when the cluster actually moved, a block edit requested
+			// resync, or on the lazy 60-tick (3s) cadence — never 3x/sec just from turning the camera.
+			if (!moved && ((tickCounter + c * 17) % 60) != 1) {
+				if (!wasPendingResync || (tickCounter % 20) != 0) {
+					continue;
+				}
 			}
 			if (moved) {
-				// Ensure newly entered 16-block border chunks are scanned in the same tick
-				chunkScanBudget = Math.max(chunkScanBudget, (REGIONAL_SIZE / 16) * 2 + 2);
+				// Amortize newly entered border chunks across ticks to avoid 100ms+ move spikes.
+				chunkScanBudget = Math.max(chunkScanBudget, 2);
 			} else if (panWakeup && panBoostRemaining > 0) {
-				chunkScanBudget += panBoostRemaining;
+				chunkScanBudget += 1;
 				panBoostRemaining = 0;
 			}
 			lastClusterOx[c] = ox;
@@ -1037,7 +1753,7 @@ public final class PhysicsWorldManager {
 					}
 					long sk = ((long) scx << 32) | (scz & 0xFFFFFFFFL);
 					CachedChunk existing = terrainCache.get(sk);
-					if (existing != null && (tickCounter - existing.lastRefreshTick) < 100
+					if (existing != null && (tickCounter - existing.lastRefreshTick) < 400
 						&& existing.minY <= deepMinY && existing.maxY >= maxY) {
 						continue;
 					}
@@ -1066,37 +1782,74 @@ public final class PhysicsWorldManager {
 				scanCandZ[j + 1] = kz;
 				scanCandDistSq[j + 1] = kd;
 			}
+			int scannedThisCluster = 0;
+			long tBed0 = System.nanoTime();
 			for (int i = 0; i < scanCandCount && chunkScanBudget > 0; i++) {
 				getOrScanChunk(level, scanCandX[i], scanCandZ[i], deepMinY, maxY, cursor, false);
+				scannedThisCluster++;
 			}
+			long tBedScan = System.nanoTime();
 
-			for (int x = 0; x < REGIONAL_SIZE; x++) {
-				int wx = ox + x;
-				for (int z = 0; z < REGIONAL_SIZE; z++) {
-					int wz = oz + z;
-					int chunkX = wx >> 4;
-					int chunkZ = wz >> 4;
+			// Fast-out: if cluster did not move, no resync/pan was requested, and no chunks were actually scanned,
+			// skip the 128x128 grid rebuild, overhang probe, BFS, coarse biome lookup, and FFI upload completely.
+			if (!moved && !wasPendingResync && !panWakeup && scannedThisCluster == 0) {
+				continue;
+			}
+			// Never rebuild 2+ clusters in the same tick (prevents stacked 130ms+ pauses).
+			if (rebuiltOneCluster) {
+				pendingBedResync = true;
+				continue;
+			}
+			rebuiltOneCluster = true;
+
+			long tBedCopy0 = System.nanoTime();
+			// Look up each 16x16 chunk once (8x8 = 64 lookups) instead of 16,384 per-column lookups.
+			for (int bx = 0; bx < REGIONAL_SIZE; bx += 16) {
+				int chunkX = (ox + bx) >> 4;
+				for (int bz = 0; bz < REGIONAL_SIZE; bz += 16) {
+					int chunkZ = (oz + bz) >> 4;
 					CachedChunk chunk = level.hasChunk(chunkX, chunkZ)
 						? getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor, false)
 						: null;
-					int idx = x * REGIONAL_SIZE + z;
 					if (chunk != null) {
-						int localIdx = ((wx & 15) << 4) | (wz & 15);
-						fineBed[idx] = chunk.bedY[localIdx];
-						fineSurf[idx] = chunk.surfaceY[localIdx];
-						fineTag[idx] = chunk.waterTag[localIdx];
+						for (int lx = 0; lx < 16; lx++) {
+							int rowBase = (bx + lx) * REGIONAL_SIZE + bz;
+							int localRow = lx << 4;
+							for (int lz = 0; lz < 16; lz++) {
+								int idx = rowBase + lz;
+								int localIdx = localRow | lz;
+								fineBed[idx] = chunk.bedY[localIdx];
+								fineSurf[idx] = chunk.surfaceY[localIdx];
+								fineTag[idx] = chunk.waterTag[localIdx];
+								fineRole[idx] = 0;
+								visited[idx] = false;
+							}
+						}
 					} else {
-						cursor.set(wx, (int) Math.floor(seaLevel), wz);
-						boolean isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
-						fineBed[idx] = isOcean ? (seaLevel - 6.0f) : (seaLevel + 4.0f);
-						fineSurf[idx] = seaLevel;
-						fineTag[idx] = (byte) (isOcean ? 3 : 0);
+						int qx = (ox + bx + 8) >> 2;
+						int qy = ((int) Math.floor(seaLevel)) >> 2;
+						int qz = (oz + bz + 8) >> 2;
+						boolean isOcean = level.getChunkSource().getGenerator().getBiomeSource()
+							.createUncachedResolver(level.getChunkSource().randomState())
+							.getNoiseBiome(qx, qy, qz).is(BiomeTags.IS_OCEAN);
+						float defBed = isOcean ? (seaLevel - 6.0f) : (seaLevel + 4.0f);
+						byte defTag = (byte) (isOcean ? 3 : 0);
+						for (int lx = 0; lx < 16; lx++) {
+							int rowBase = (bx + lx) * REGIONAL_SIZE + bz;
+							for (int lz = 0; lz < 16; lz++) {
+								int idx = rowBase + lz;
+								fineBed[idx] = defBed;
+								fineSurf[idx] = seaLevel;
+								fineTag[idx] = defTag;
+								fineRole[idx] = 0;
+								visited[idx] = false;
+							}
+						}
 					}
-					fineRole[idx] = 0;
-					visited[idx] = false;
 				}
 			}
 
+			long tBedOver0 = System.nanoTime();
 			// Constrained overhang scan: probe up to 3 blocks under thin bridge/pier decks
 			// strictly adjacent (up to 3 blocks wide) to sky-exposed water at nbrSurf,
 			// so bridges don't split ponds while dry terrain never probes underground caves.
@@ -1122,8 +1875,9 @@ public final class PhysicsWorldManager {
 						if (Float.isNaN(nbrSurf)) {
 							continue;
 						}
-						// Gate to 1..3 blocks of bridge deck thickness / overhead clearance above nbrSurf
-						if (fineBed[idx] > nbrSurf + 4.0f || fineBed[idx] < nbrSurf - 0.5f) {
+						// Gate to actual elevated bridge/pier decks (0.8..3.5 blocks above nbrSurf)
+						// so flat beaches/shorelines don't trigger thousands of redundant block lookups.
+						if (fineBed[idx] > nbrSurf + 3.5f || fineBed[idx] < nbrSurf + 0.8f) {
 							continue;
 						}
 						int wz = oz + z;
@@ -1189,6 +1943,7 @@ public final class PhysicsWorldManager {
 				}
 			}
 
+			long tBedBfs0 = System.nanoTime();
 			// Pure 1x1 4-connected BFS over source/waterlogged columns (tag >= 2, |surfaceY step| <= 0.5m).
 			// Flowing tails (tag == 1) are never merged into role == 2 so irrigation trenches stay 100% vanilla.
 			for (int start = 0; start < REGIONAL_LEN; start++) {
@@ -1285,6 +2040,7 @@ public final class PhysicsWorldManager {
 				}
 			}
 
+			long tBedCanal0 = System.nanoTime();
 			// Fill dug-out, sky-exposed channels below sea level (bed <= seaLevel - 0.5)
 			// that are 4-connected to open ocean (role == 3) with real water source blocks
 			// (capped at 48 columns per pass for smooth, lag-free filling) so vanilla physics,
@@ -1304,13 +2060,13 @@ public final class PhysicsWorldManager {
 				int u = queue[canalHead++];
 				int ux = u / REGIONAL_SIZE;
 				int uz = u % REGIONAL_SIZE;
-				int[] nbrs = {
-					ux > 0 ? (ux - 1) * REGIONAL_SIZE + uz : -1,
-					ux + 1 < REGIONAL_SIZE ? (ux + 1) * REGIONAL_SIZE + uz : -1,
-					uz > 0 ? ux * REGIONAL_SIZE + (uz - 1) : -1,
-					uz + 1 < REGIONAL_SIZE ? ux * REGIONAL_SIZE + (uz + 1) : -1
-				};
-				for (int v : nbrs) {
+				for (int dir = 0; dir < 4; dir++) {
+					int v = switch (dir) {
+						case 0 -> ux > 0 ? u - REGIONAL_SIZE : -1;
+						case 1 -> ux + 1 < REGIONAL_SIZE ? u + REGIONAL_SIZE : -1;
+						case 2 -> uz > 0 ? u - 1 : -1;
+						default -> uz + 1 < REGIONAL_SIZE ? u + 1 : -1;
+					};
 					if (v >= 0 && fineRole[v] == 0 && fineTag[v] <= 1 && fineBed[v] <= seaLevel - 0.5f) {
 						int vx = ox + (v / REGIONAL_SIZE);
 						int vz = oz + (v % REGIONAL_SIZE);
@@ -1347,6 +2103,7 @@ public final class PhysicsWorldManager {
 				}
 			}
 
+			long tBedShore0 = System.nanoTime();
 			// Expand shore_mask (role = 1) onto low coastal beaches up to 8 blocks inland
 			// strictly from open-ocean shores (role == 3), never from enclosed ponds/lakes.
 			int shoreHead = 0;
@@ -1368,18 +2125,29 @@ public final class PhysicsWorldManager {
 				int ux = u / REGIONAL_SIZE;
 				int uz = u % REGIONAL_SIZE;
 				float base = fineSurf[u];
-				int[] nbrs = {
-					ux > 0 ? (ux - 1) * REGIONAL_SIZE + uz : -1,
-					ux + 1 < REGIONAL_SIZE ? (ux + 1) * REGIONAL_SIZE + uz : -1,
-					uz > 0 ? ux * REGIONAL_SIZE + (uz - 1) : -1,
-					uz + 1 < REGIONAL_SIZE ? ux * REGIONAL_SIZE + (uz + 1) : -1
-				};
-				for (int v : nbrs) {
-					if (v >= 0 && fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 1.5f) {
-						fineRole[v] = 1;
-						fineSurf[v] = base;
-						shoreDist[v] = d + 1;
-						queue[shoreTail++] = v;
+				int v;
+				if (ux > 0) {
+					v = u - REGIONAL_SIZE;
+					if (fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 1.5f) {
+						fineRole[v] = 1; fineSurf[v] = base; shoreDist[v] = d + 1; queue[shoreTail++] = v;
+					}
+				}
+				if (ux + 1 < REGIONAL_SIZE) {
+					v = u + REGIONAL_SIZE;
+					if (fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 1.5f) {
+						fineRole[v] = 1; fineSurf[v] = base; shoreDist[v] = d + 1; queue[shoreTail++] = v;
+					}
+				}
+				if (uz > 0) {
+					v = u - 1;
+					if (fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 1.5f) {
+						fineRole[v] = 1; fineSurf[v] = base; shoreDist[v] = d + 1; queue[shoreTail++] = v;
+					}
+				}
+				if (uz + 1 < REGIONAL_SIZE) {
+					v = u + 1;
+					if (fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 1.5f) {
+						fineRole[v] = 1; fineSurf[v] = base; shoreDist[v] = d + 1; queue[shoreTail++] = v;
 					}
 				}
 			}
@@ -1406,35 +2174,50 @@ public final class PhysicsWorldManager {
 				int ux = u / REGIONAL_SIZE;
 				int uz = u % REGIONAL_SIZE;
 				float base = fineSurf[u];
-				int[] nbrs = {
-					ux > 0 ? (ux - 1) * REGIONAL_SIZE + uz : -1,
-					ux + 1 < REGIONAL_SIZE ? (ux + 1) * REGIONAL_SIZE + uz : -1,
-					uz > 0 ? ux * REGIONAL_SIZE + (uz - 1) : -1,
-					uz + 1 < REGIONAL_SIZE ? ux * REGIONAL_SIZE + (uz + 1) : -1
-				};
-				for (int v : nbrs) {
-					if (v >= 0 && fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 0.02f) {
-						fineRole[v] = 1;
-						fineSurf[v] = base;
-						shoreDist[v] = d + 1;
-						queue[spoutTail++] = v;
+				int v;
+				if (ux > 0) {
+					v = u - REGIONAL_SIZE;
+					if (fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 0.02f) {
+						fineRole[v] = 1; fineSurf[v] = base; shoreDist[v] = d + 1; queue[spoutTail++] = v;
+					}
+				}
+				if (ux + 1 < REGIONAL_SIZE) {
+					v = u + REGIONAL_SIZE;
+					if (fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 0.02f) {
+						fineRole[v] = 1; fineSurf[v] = base; shoreDist[v] = d + 1; queue[spoutTail++] = v;
+					}
+				}
+				if (uz > 0) {
+					v = u - 1;
+					if (fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 0.02f) {
+						fineRole[v] = 1; fineSurf[v] = base; shoreDist[v] = d + 1; queue[spoutTail++] = v;
+					}
+				}
+				if (uz + 1 < REGIONAL_SIZE) {
+					v = u + 1;
+					if (fineRole[v] == 0 && fineTag[v] == 0 && fineBed[v] <= base + 0.02f) {
+						fineRole[v] = 1; fineSurf[v] = base; shoreDist[v] = d + 1; queue[spoutTail++] = v;
 					}
 				}
 			}
 
-			for (int i = 0; i < REGIONAL_LEN; i++) {
-				regionalBedSeg.setAtIndex(ValueLayout.JAVA_FLOAT, i, fineBed[i]);
-				regionalBaseSurfaceSeg.setAtIndex(ValueLayout.JAVA_FLOAT, i, fineSurf[i]);
-				regionalCellRoleSeg.setAtIndex(ValueLayout.JAVA_BYTE, i, fineRole[i]);
-				regionalWaterPresentSeg.setAtIndex(ValueLayout.JAVA_BYTE, i, fineTag[i]);
-			}
+			MemorySegment.copy(fineBed, 0, regionalBedSeg, ValueLayout.JAVA_FLOAT, 0, REGIONAL_LEN);
+			MemorySegment.copy(fineSurf, 0, regionalBaseSurfaceSeg, ValueLayout.JAVA_FLOAT, 0, REGIONAL_LEN);
+			MemorySegment.copy(fineRole, 0, regionalCellRoleSeg, ValueLayout.JAVA_BYTE, 0, REGIONAL_LEN);
+			MemorySegment.copy(fineTag, 0, regionalWaterPresentSeg, ValueLayout.JAVA_BYTE, 0, REGIONAL_LEN);
 
+			long tBedCoarse0 = System.nanoTime();
 			int halfStep = COARSE_STEP / 2;
 			float[] cBed = this.regCoarseBed;
 			float[] cSurf = this.regCoarseSurf;
 			boolean[] cWet = this.regCoarseWet;
 			boolean[] cVis = this.regCoarseVisited;
 			int[] cQueue = this.regCoarseQueue;
+			// Lazy 12x12 coarse biome cache (4x4 cell stride, max 144 calls) so missing/unloaded
+			// coarse cells never trigger 1,500+ slow level.getBiome() calls (was ~58ms per rebuild).
+			byte[] coarseBiomeOcean = null;
+			net.minecraft.world.level.biome.BiomeResolver coarseBiomeResolver = null;
+			int coarseQy = ((int) Math.floor(seaLevel)) >> 2;
 			for (int x = 0; x < COARSE_SIZE; x++) {
 				int wx0 = cox + x * COARSE_STEP;
 				int wx = wx0 + halfStep;
@@ -1474,15 +2257,41 @@ public final class PhysicsWorldManager {
 								cWet[cidx] = false;
 							}
 						} else {
-							cursor.set(wx, (int) Math.floor(seaLevel), wz);
-							boolean isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
+							if (coarseBiomeOcean == null) {
+								coarseBiomeOcean = new byte[12 * 12];
+								coarseBiomeResolver = level.getChunkSource().getGenerator().getBiomeSource()
+									.createUncachedResolver(level.getChunkSource().randomState());
+							}
+							int bi = (x >> 2) * 12 + (z >> 2);
+							byte cached = coarseBiomeOcean[bi];
+							if (cached == 0) {
+								int bwx = cox + ((x >> 2) * 4 + 2) * COARSE_STEP;
+								int bwz = coz + ((z >> 2) * 4 + 2) * COARSE_STEP;
+								boolean oc = coarseBiomeResolver.getNoiseBiome(bwx >> 2, coarseQy, bwz >> 2).is(BiomeTags.IS_OCEAN);
+								cached = (byte) (oc ? 2 : 1);
+								coarseBiomeOcean[bi] = cached;
+							}
+							boolean isOcean = cached == 2;
 							cBed[cidx] = isOcean ? (seaLevel - 6.0f) : (seaLevel + 4.0f);
 							cSurf[cidx] = seaLevel;
 							cWet[cidx] = isOcean;
 						}
 					} else {
-						cursor.set(wx, (int) Math.floor(seaLevel), wz);
-						boolean isOcean = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
+						if (coarseBiomeOcean == null) {
+							coarseBiomeOcean = new byte[12 * 12];
+							coarseBiomeResolver = level.getChunkSource().getGenerator().getBiomeSource()
+								.createUncachedResolver(level.getChunkSource().randomState());
+						}
+						int bi = (x >> 2) * 12 + (z >> 2);
+						byte cached = coarseBiomeOcean[bi];
+						if (cached == 0) {
+							int bwx = cox + ((x >> 2) * 4 + 2) * COARSE_STEP;
+							int bwz = coz + ((z >> 2) * 4 + 2) * COARSE_STEP;
+							boolean oc = coarseBiomeResolver.getNoiseBiome(bwx >> 2, coarseQy, bwz >> 2).is(BiomeTags.IS_OCEAN);
+							cached = (byte) (oc ? 2 : 1);
+							coarseBiomeOcean[bi] = cached;
+						}
+						boolean isOcean = cached == 2;
 						cBed[cidx] = isOcean ? (seaLevel - 6.0f) : (seaLevel + 4.0f);
 						cSurf[cidx] = seaLevel;
 						cWet[cidx] = isOcean;
@@ -1492,6 +2301,7 @@ public final class PhysicsWorldManager {
 					regionalCoarseWaterSeg.setAtIndex(ValueLayout.JAVA_BYTE, cidx, (byte) 0);
 				}
 			}
+			long tBedCoarseBfs0 = System.nanoTime();
 			// Geometric 4-connected BFS on Tier 2 coarse grid so coastal cliff cells connected
 			// to open ocean stay active (2) instead of dropping to inland (1) or dry (0).
 			for (int start = 0; start < COARSE_LEN; start++) {
@@ -1557,60 +2367,98 @@ public final class PhysicsWorldManager {
 				}
 			}
 
-			// Tier-0 map-scale macro ocean map (64x64 chunks = 1024x1024 blocks, 1 cell per chunk,
-			// sampled purely via biome for unloaded chunks so it reaches far past visual range).
+			long tBedMacro0 = System.nanoTime();
+			// Tier-0 map-scale macro ocean map (64x64 chunks = 1024x1024 blocks, 1 cell per chunk).
+			// Rebuild only when moving >= 128 blocks (8 chunks) or every 400 ticks, and sample
+			// unloaded biome noise on a 4x4 chunk stride (256 calls instead of 4,096 — 16x cheaper).
 			int macroHalfSpan = (MACRO_SIZE * MACRO_STEP) / 2;
 			int mox = Math.floorDiv(cx - macroHalfSpan, 16) * 16;
 			int moz = Math.floorDiv(cz - macroHalfSpan, 16) * 16;
-			for (int x = 0; x < MACRO_SIZE; x++) {
-				int wx = mox + x * MACRO_STEP + 8;
-				for (int z = 0; z < MACRO_SIZE; z++) {
-					int wz = moz + z * MACRO_STEP + 8;
-					long midx = (long) x * MACRO_SIZE + z;
-					boolean isWet = false;
-					float macroBed = seaLevel + 4.0f;
-					int chunkX = wx >> 4;
-					int chunkZ = wz >> 4;
-					if (level.hasChunk(chunkX, chunkZ)) {
-						CachedChunk chunk = getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor, false);
-						if (chunk != null) {
-							int mWetCount = 0;
-							float mBedSum = 0.0f;
-							for (int i = 0; i < 256; i++) {
-								if (chunk.waterTag[i] >= 1) {
-									mWetCount++;
-									mBedSum += chunk.bedY[i];
+			boolean macroMoved = Math.abs(mox - lastMacroOx[c]) >= 128 || Math.abs(moz - lastMacroOz[c]) >= 128;
+			if (lastMacroTick[c] == 0 || macroMoved || (tickCounter - lastMacroTick[c]) >= 400) {
+				lastMacroOx[c] = mox;
+				lastMacroOz[c] = moz;
+				lastMacroTick[c] = Math.max(1, tickCounter);
+				var macroBiomeResolver = level.getChunkSource().getGenerator().getBiomeSource()
+					.createUncachedResolver(level.getChunkSource().randomState());
+				int macroQy = ((int) Math.floor(seaLevel)) >> 2;
+				// Pre-sample unloaded biome wetness on a 16x16 coarse lattice (64m spacing)
+				boolean[] coarseWet = new boolean[16 * 16];
+				for (int bx = 0; bx < 16; bx++) {
+					int bwx = mox + (bx * 4 + 2) * MACRO_STEP;
+					for (int bz = 0; bz < 16; bz++) {
+						int bwz = moz + (bz * 4 + 2) * MACRO_STEP;
+						var b = macroBiomeResolver.getNoiseBiome(bwx >> 2, macroQy, bwz >> 2);
+						coarseWet[bx * 16 + bz] = b.is(BiomeTags.IS_OCEAN) || b.is(BiomeTags.IS_DEEP_OCEAN);
+					}
+				}
+				for (int x = 0; x < MACRO_SIZE; x++) {
+					int wx = mox + x * MACRO_STEP + 8;
+					int bx = x >> 2;
+					for (int z = 0; z < MACRO_SIZE; z++) {
+						int wz = moz + z * MACRO_STEP + 8;
+						long midx = (long) x * MACRO_SIZE + z;
+						boolean isWet = false;
+						float macroBed = seaLevel + 4.0f;
+						int chunkX = wx >> 4;
+						int chunkZ = wz >> 4;
+						if (level.hasChunk(chunkX, chunkZ)) {
+							CachedChunk chunk = getOrScanChunk(level, chunkX, chunkZ, deepMinY, maxY, cursor, false);
+							if (chunk != null) {
+								int mWetCount = 0;
+								float mBedSum = 0.0f;
+								for (int i = 0; i < 256; i++) {
+									if (chunk.waterTag[i] >= 1) {
+										mWetCount++;
+										mBedSum += chunk.bedY[i];
+									}
 								}
-							}
-							if (mWetCount > 0) {
-								isWet = true;
-								macroBed = mBedSum / mWetCount;
+								if (mWetCount > 0) {
+									isWet = true;
+									macroBed = mBedSum / mWetCount;
+								}
+							} else {
+								isWet = coarseWet[bx * 16 + (z >> 2)];
+								macroBed = isWet ? (seaLevel - 6.0f) : (seaLevel + 4.0f);
 							}
 						} else {
-							cursor.set(wx, (int) Math.floor(seaLevel), wz);
-							isWet = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
+							isWet = coarseWet[bx * 16 + (z >> 2)];
 							macroBed = isWet ? (seaLevel - 6.0f) : (seaLevel + 4.0f);
 						}
-					} else {
-						cursor.set(wx, (int) Math.floor(seaLevel), wz);
-						isWet = level.getBiome(cursor).is(BiomeTags.IS_OCEAN);
-						macroBed = isWet ? (seaLevel - 6.0f) : (seaLevel + 4.0f);
+						regionalMacroBedSeg.setAtIndex(ValueLayout.JAVA_FLOAT, midx, macroBed);
+						regionalMacroWaterSeg.setAtIndex(ValueLayout.JAVA_BYTE, midx, (byte) (isWet ? 2 : 0));
 					}
-					regionalMacroBedSeg.setAtIndex(ValueLayout.JAVA_FLOAT, midx, macroBed);
-					regionalMacroWaterSeg.setAtIndex(ValueLayout.JAVA_BYTE, midx, (byte) (isWet ? 2 : 0));
 				}
+				PhysicsNative.simUpdateRegionalClusterMacro(
+					simWorld, c, mox, moz,
+					regionalMacroBedSeg, regionalMacroWaterSeg, MACRO_LEN, seaLevel
+				);
 			}
-
-			PhysicsNative.simUpdateRegionalClusterMacro(
-				simWorld, c, mox, moz,
-				regionalMacroBedSeg, regionalMacroWaterSeg, MACRO_LEN, seaLevel
-			);
+			long tBedFfi0 = System.nanoTime();
 			PhysicsNative.simUpdateRegionalClusterBed(
 				simWorld, c, ox, oz,
 				regionalBedSeg, regionalBaseSurfaceSeg, regionalCellRoleSeg, regionalWaterPresentSeg, REGIONAL_LEN,
 				cox, coz, regionalCoarseBedSeg, regionalCoarseBaseSurfaceSeg, regionalCoarseWaterSeg, COARSE_LEN,
 				seaLevel
 			);
+			long tBedEnd = System.nanoTime();
+			double bedTotalMs = (tBedEnd - tBed0) / 1_000_000.0;
+			if (bedTotalMs >= 100.0 && PerfProfiler.isEnabled()) {
+				com.mcphy.McPhyMod.LOGGER.info(String.format(
+					"[mc-phy-bed-spike] c=%d moved=%s scanCnt=%d | tot=%.1f (sc=%.1f cp=%.1f ov=%.1f fbfs=%.1f can=%.1f sh=%.1f crs=%.1f cbfs=%.1f mac=%.1f ffi=%.1f)",
+					c, moved, scanCandCount, bedTotalMs,
+					(tBedScan - tBed0) / 1e6,
+					(tBedOver0 - tBedCopy0) / 1e6,
+					(tBedBfs0 - tBedOver0) / 1e6,
+					(tBedCanal0 - tBedBfs0) / 1e6,
+					(tBedShore0 - tBedCanal0) / 1e6,
+					(tBedCoarse0 - tBedShore0) / 1e6,
+					(tBedCoarseBfs0 - tBedCoarse0) / 1e6,
+					(tBedMacro0 - tBedCoarseBfs0) / 1e6,
+					(tBedFfi0 - tBedMacro0) / 1e6,
+					(tBedEnd - tBedFfi0) / 1e6
+				));
+			}
 		}
 	}
 
@@ -1662,12 +2510,10 @@ public final class PhysicsWorldManager {
 			return cached;
 		}
 		if (!required && chunkScanBudget <= 0) {
-			pendingBedResync = true;
+			if (cached == null) {
+				pendingBedResync = true;
+			}
 			return cached; // returns stale cached if expired, or null if never scanned yet
-		}
-		if (cached != null && !required && chunkScanBudget <= 0) {
-			pendingBedResync = true;
-			return cached;
 		}
 		chunkScanBudget--;
 		boolean isNew = false;
@@ -1789,7 +2635,43 @@ public final class PhysicsWorldManager {
 		}
 		float seaLevel = boundaryHeightSeg.get(ValueLayout.JAVA_FLOAT, 0);
 
+		// Assign each player to exactly ONE wave cluster (nearest, with ~12% hysteresis)
+		// so overlapping cluster radii never ping-pong the client's SNAPSHOT_QUEUE and Sodium chunks.
+		Map<UUID, Integer> assignedCluster = new HashMap<>(level.players().size() * 2);
+		boolean[] clusterHasPlayers = new boolean[activeClusterCount];
+		for (ServerPlayer player : level.players()) {
+			int px = (int) Math.floor(player.getX());
+			int pz = (int) Math.floor(player.getZ());
+			int bestC = 0;
+			long bestDistSq = Long.MAX_VALUE;
+			for (int c = 0; c < activeClusterCount; c++) {
+				long dx = px - clusterCentersX[c];
+				long dz = pz - clusterCentersZ[c];
+				long d2 = dx * dx + dz * dz;
+				if (d2 < bestDistSq) {
+					bestDistSq = d2;
+					bestC = c;
+				}
+			}
+			Integer prevC = playerNearestCluster.get(player.getUUID());
+			if (prevC != null && prevC >= 0 && prevC < activeClusterCount && prevC != bestC) {
+				long pdx = px - clusterCentersX[prevC];
+				long pdz = pz - clusterCentersZ[prevC];
+				long prevDistSq = pdx * pdx + pdz * pdz;
+				// Stay with previous cluster unless another cluster is clearly closer
+				if (prevDistSq <= bestDistSq + (bestDistSq >> 2) + 256L) {
+					bestC = prevC;
+				}
+			}
+			playerNearestCluster.put(player.getUUID(), bestC);
+			assignedCluster.put(player.getUUID(), bestC);
+			clusterHasPlayers[bestC] = true;
+		}
+
 		for (int c = 0; c < activeClusterCount; c++) {
+			if (!clusterHasPlayers[c]) {
+				continue;
+			}
 			int count = PhysicsNative.simReadRegionalClusterWaves(
 				simWorld, c,
 				regionalOutHSeg, regionalOutBedSeg, regionalOutRoleSeg, REGIONAL_LEN,
@@ -1860,13 +2742,9 @@ public final class PhysicsWorldManager {
 				ch, coarseWetMask,
 				mh, macroWetMask
 			);
-			int centerX = clusterCentersX[c];
-			int centerZ = clusterCentersZ[c];
 			for (ServerPlayer player : level.players()) {
-				int dx = (int) Math.floor(player.getX()) - centerX;
-				int dz = (int) Math.floor(player.getZ()) - centerZ;
-				// Only send this cluster to players within its horizon (or nearest cluster)
-				if (activeClusterCount == 1 || (dx * dx + dz * dz) <= (140 * 140)) {
+				Integer assigned = assignedCluster.get(player.getUUID());
+				if (assigned != null && assigned == c) {
 					ServerPlayNetworking.send(player, payload);
 				}
 			}
@@ -1877,13 +2755,17 @@ public final class PhysicsWorldManager {
 		if (activeTethers.isEmpty()) {
 			return;
 		}
-		int count = PhysicsNative.simGetTethers(simWorld, tetherIdsSeg, 128);
-		java.util.Set<Integer> live = new java.util.HashSet<>(count);
+		int count = PhysicsNative.simGetTetherLengths(simWorld, tetherIdsSeg, tetherLensSeg, 128);
+		java.util.Map<Integer, Float> liveLens = new java.util.HashMap<>(count);
 		for (int i = 0; i < count; i++) {
-			live.add(tetherIdsSeg.getAtIndex(ValueLayout.JAVA_INT, i));
+			liveLens.put(
+				tetherIdsSeg.getAtIndex(ValueLayout.JAVA_INT, i),
+				tetherLensSeg.getAtIndex(ValueLayout.JAVA_FLOAT, i)
+			);
 		}
+		boolean anyChanged = false;
 		boolean anySnapped = activeTethers.entrySet().removeIf(e -> {
-			if (!live.contains(e.getKey())) {
+			if (!liveLens.containsKey(e.getKey())) {
 				long ba = tetherBodyA.getOrDefault(e.getKey(), 0L);
 				PhysicsVesselEntity va = vessels.get(ba);
 				if (va != null) {
@@ -1901,8 +2783,24 @@ public final class PhysicsWorldManager {
 			}
 			return false;
 		});
-		if (anySnapped) {
+		for (var e : activeTethers.entrySet()) {
+			Float liveLen = liveLens.get(e.getKey());
+			ModPayloads.TetherEntry old = e.getValue();
+			if (liveLen != null && Math.abs(liveLen - old.restLen()) > 0.04f) {
+				e.setValue(new ModPayloads.TetherEntry(
+					old.id(),
+					old.entityIdA(), old.lxA(), old.lyA(), old.lzA(),
+					old.entityIdB(), old.lxB(), old.lyB(), old.lzB(),
+					old.worldBX(), old.worldBY(), old.worldBZ(),
+					liveLen
+				));
+				anyChanged = true;
+			}
+		}
+		if (anySnapped || anyChanged) {
 			broadcastTethers(overworld);
+		}
+		if (anySnapped) {
 			saveTethers();
 		}
 	}
@@ -2163,6 +3061,15 @@ public final class PhysicsWorldManager {
 		wd.setThundering(false);
 		overworld.setRainLevel(0.0f);
 		overworld.setThunderLevel(0.0f);
+		// Notify clients explicitly: setting rainLevel/thunderLevel directly on ServerLevel
+		// prevents advanceWeatherCycle from seeing a delta and sending STOP_RAINING / level changes.
+		var playerList = overworld.getServer().getPlayerList();
+		playerList.broadcastAll(new net.minecraft.network.protocol.game.ClientboundGameEventPacket(
+			net.minecraft.network.protocol.game.ClientboundGameEventPacket.STOP_RAINING, 0.0f));
+		playerList.broadcastAll(new net.minecraft.network.protocol.game.ClientboundGameEventPacket(
+			net.minecraft.network.protocol.game.ClientboundGameEventPacket.RAIN_LEVEL_CHANGE, 0.0f));
+		playerList.broadcastAll(new net.minecraft.network.protocol.game.ClientboundGameEventPacket(
+			net.minecraft.network.protocol.game.ClientboundGameEventPacket.THUNDER_LEVEL_CHANGE, 0.0f));
 	}
 
 	public void clearWeatherCells(ServerLevel overworld) {
@@ -2653,13 +3560,12 @@ public final class PhysicsWorldManager {
 	}
 
 	private void sampleAmbientWaterLevel() {
+		if (hasAmbientWaterSample && (tickCounter & 3) != 0) {
+			return;
+		}
 		double sumY = 0.0;
 		int samples = 0;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-		chunkScanBudget = terrainCache.size() < 64 ? 96 : 4;
-		int panBoostRemaining = 2;
-		boolean wasPendingResync = pendingBedResync;
-		pendingBedResync = false;
 		BlockPos.MutableBlockPos above = new BlockPos.MutableBlockPos();
 
 		for (PhysicsVesselEntity vessel : vessels.values()) {
@@ -2692,59 +3598,115 @@ public final class PhysicsWorldManager {
 
 		if (samples > 0) {
 			boundaryHeightSeg.set(ValueLayout.JAVA_FLOAT, 0, (float) (sumY / samples));
+			hasAmbientWaterSample = true;
 		}
 	}
 
 	private void syncTerrainColliders() {
+		if (vesselTerrainCache.size() > vessels.size() + 8) {
+			vesselTerrainCache.keySet().retainAll(vessels.keySet());
+		}
+
 		int count = 0;
+		boolean anyChanged = false;
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-		chunkScanBudget = terrainCache.size() < 64 ? 96 : 4;
-		int panBoostRemaining = 2;
-		boolean wasPendingResync = pendingBedResync;
-		pendingBedResync = false;
 		BlockPos.MutableBlockPos neighbor = new BlockPos.MutableBlockPos();
 
 		for (PhysicsVesselEntity vessel : vessels.values()) {
 			if (vessel.isRemoved() || !(vessel.level() instanceof ServerLevel level)) {
 				continue;
 			}
+			long bodyId = vessel.getBodyId();
 			int cx = (int) Math.floor(vessel.getX());
 			int cy = (int) Math.floor(vessel.getY());
 			int cz = (int) Math.floor(vessel.getZ());
 
-			for (int x = cx - 8; x <= cx + 8 && count < MAX_TERRAIN_BLOCKS; x++) {
-				for (int y = cy - 6; y <= cy + 4 && count < MAX_TERRAIN_BLOCKS; y++) {
-					for (int z = cz - 8; z <= cz + 8 && count < MAX_TERRAIN_BLOCKS; z++) {
-						cursor.set(x, y, z);
-						BlockState state = level.getBlockState(cursor);
-						if (state.getCollisionShape(level, cursor).isEmpty()) {
-							continue;
-						}
-						boolean exposed = false;
-						for (Direction dir : Direction.values()) {
-							neighbor.setWithOffset(cursor, dir);
-							if (level.getBlockState(neighbor).getCollisionShape(level, neighbor).isEmpty()) {
-								exposed = true;
-								break;
+			VesselTerrainCache vc = vesselTerrainCache.computeIfAbsent(bodyId, k -> new VesselTerrainCache());
+			int stagger = (int) (Math.abs(bodyId) % 15);
+			boolean moved = cx != vc.cx || cy != vc.cy || cz != vc.cz;
+			boolean due = (tickCounter - vc.lastRefreshTick) >= 15 && (tickCounter % 15) == stagger;
+			if (moved || due || vc.lastRefreshTick < 0) {
+				vc.cx = cx;
+				vc.cy = cy;
+				vc.cz = cz;
+				vc.lastRefreshTick = tickCounter;
+				int prevCount = vc.count;
+				int found = 0;
+				int maxForVessel = MAX_TERRAIN_BLOCKS - count;
+				int[] xyz = vc.xyz;
+				byte[] tiers = vc.tiers;
+
+				for (int x = cx - 8; x <= cx + 8 && found < maxForVessel; x++) {
+					for (int y = cy - 6; y <= cy + 4 && found < maxForVessel; y++) {
+						for (int z = cz - 8; z <= cz + 8 && found < maxForVessel; z++) {
+							cursor.set(x, y, z);
+							BlockState state = level.getBlockState(cursor);
+							if (state.getCollisionShape(level, cursor).isEmpty()) {
+								continue;
 							}
-						}
-						if (exposed) {
-							long idx = count * 3L;
-							terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, idx, x);
-							terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, idx + 1, y);
-							terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, idx + 2, z);
-							terrainTiersSeg.setAtIndex(ValueLayout.JAVA_BYTE, count, PhysicsHelmBlock.classifyMaterialTier(state));
-							count++;
+							boolean exposed = false;
+							for (Direction dir : Direction.values()) {
+								neighbor.setWithOffset(cursor, dir);
+								if (level.getBlockState(neighbor).getCollisionShape(level, neighbor).isEmpty()) {
+									exposed = true;
+									break;
+								}
+							}
+							if (exposed) {
+								if (found >= tiers.length) {
+									int newCap = Math.max(64, tiers.length * 2);
+									tiers = java.util.Arrays.copyOf(tiers, newCap);
+									xyz = java.util.Arrays.copyOf(xyz, newCap * 3);
+								}
+								int base = found * 3;
+								xyz[base] = x;
+								xyz[base + 1] = y;
+								xyz[base + 2] = z;
+								tiers[found] = PhysicsHelmBlock.classifyMaterialTier(state);
+								found++;
+							}
 						}
 					}
 				}
+				vc.xyz = xyz;
+				vc.tiers = tiers;
+				vc.count = found;
+				if (found > 0 || prevCount > 0) {
+					anyChanged = true;
+				}
 			}
+
+			int copyN = Math.min(vc.count, MAX_TERRAIN_BLOCKS - count);
+			for (int i = 0; i < copyN; i++) {
+				long dst = (count + i) * 3L;
+				int src = i * 3;
+				terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, dst, vc.xyz[src]);
+				terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, dst + 1, vc.xyz[src + 1]);
+				terrainBlocksSeg.setAtIndex(ValueLayout.JAVA_INT, dst + 2, vc.xyz[src + 2]);
+				terrainTiersSeg.setAtIndex(ValueLayout.JAVA_BYTE, count + i, vc.tiers[i]);
+			}
+			count += copyN;
 		}
 
-		PhysicsNative.simUpdateTerrainWithTiers(simWorld, terrainBlocksSeg, terrainTiersSeg, count);
+		if (anyChanged || count != lastTerrainBlockCount) {
+			lastTerrainBlockCount = count;
+			PhysicsNative.simUpdateTerrainWithTiers(simWorld, terrainBlocksSeg, terrainTiersSeg, count);
+		}
 	}
 
 	private void pollCollisionBreaks(ServerLevel level) {
+		if (!collisionDamageGraceTicks.isEmpty()) {
+			var it = collisionDamageGraceTicks.entrySet().iterator();
+			while (it.hasNext()) {
+				var e = it.next();
+				int left = e.getValue() - 1;
+				if (left <= 0) {
+					it.remove();
+				} else {
+					e.setValue(left);
+				}
+			}
+		}
 		int n = PhysicsNative.simReadCollisionBreaks(simWorld, collisionBreaksSeg, 64);
 		if (n <= 0) {
 			return;
@@ -2754,6 +3716,9 @@ public final class PhysicsWorldManager {
 		for (int i = 0; i < n; i++) {
 			long base = i * stride;
 			long bodyId = collisionBreaksSeg.get(ValueLayout.JAVA_LONG, base);
+			if (collisionDamageGraceTicks.containsKey(bodyId)) {
+				continue;
+			}
 			int lx = collisionBreaksSeg.get(ValueLayout.JAVA_SHORT, base + 8);
 			int ly = collisionBreaksSeg.get(ValueLayout.JAVA_SHORT, base + 10);
 			int lz = collisionBreaksSeg.get(ValueLayout.JAVA_SHORT, base + 12);

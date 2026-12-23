@@ -618,6 +618,10 @@ public final class DeckCollisionHandler {
 				}
 			}
 		}
+		PhysicsWorldManager graceMgr = PhysicsWorldManager.get(level.getServer());
+		if (graceMgr != null && vessel.getBodyId() != 0L) {
+			graceMgr.grantCollisionDamageGrace(vessel.getBodyId(), 40);
+		}
 
 		vessel.syncToPlayer(player);
 
@@ -869,6 +873,15 @@ public final class DeckCollisionHandler {
 					if ((v.flags() & 1) == 0) {
 						continue;
 					}
+					float dx = localPos.x - v.lx();
+					float dz = localPos.z - v.lz();
+					if (dx < -0.5f - halfW || dx > 0.5f + halfW || dz < -0.5f - halfW || dz > 0.5f + halfW) {
+						continue;
+					}
+					float dy = localPos.y - v.ly();
+					if (dy > 1.25f || dy < -fallSlack - 0.55f) {
+						continue;
+					}
 					BlockState bs = Block.stateById(v.blockStateId());
 					var colShape = bs.getCollisionShape(level, BlockPos.ZERO);
 					if (colShape.isEmpty()) {
@@ -896,6 +909,14 @@ public final class DeckCollisionHandler {
 					boolean pushed = false;
 					for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
 						if ((v.flags() & 1) == 0) {
+							continue;
+						}
+						float dx = localPos.x - v.lx();
+						float dz = localPos.z - v.lz();
+						if (dx < -0.5f - halfW || dx > 0.5f + halfW || dz < -0.5f - halfW || dz > 0.5f + halfW) {
+							continue;
+						}
+						if (v.ly() + 1.0f <= localPos.y + 0.04f || v.ly() - 0.5f >= localPos.y + entHeight - 0.02f) {
 							continue;
 						}
 						BlockState bs = Block.stateById(v.blockStateId());
@@ -962,6 +983,14 @@ public final class DeckCollisionHandler {
 				// Depenetrate horizontally against walls/rails
 				for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
 					if ((v.flags() & 1) == 0) {
+						continue;
+					}
+					float dx = localPos.x - v.lx();
+					float dz = localPos.z - v.lz();
+					if (dx < -0.5f - halfW || dx > 0.5f + halfW || dz < -0.5f - halfW || dz > 0.5f + halfW) {
+						continue;
+					}
+					if (v.ly() + 1.0f <= localPos.y + 0.08f || v.ly() - 0.5f >= localPos.y + entHeight - 0.02f) {
 						continue;
 					}
 					BlockState bs = Block.stateById(v.blockStateId());
@@ -1066,6 +1095,15 @@ public final class DeckCollisionHandler {
 				float bestTop = Float.NEGATIVE_INFINITY;
 				for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
 					if ((v.flags() & 1) == 0) {
+						continue;
+					}
+					float dx = localPos.x - v.lx();
+					float dz = localPos.z - v.lz();
+					if (dx < -0.5f - halfW || dx > 0.5f + halfW || dz < -0.5f - halfW || dz > 0.5f + halfW) {
+						continue;
+					}
+					float dy = localPos.y - v.ly();
+					if (dy > 1.25f || dy < -fallSlack - 0.55f) {
 						continue;
 					}
 					BlockState bs = Block.stateById(v.blockStateId());
@@ -1194,6 +1232,7 @@ public final class DeckCollisionHandler {
 
 	public static void onClientDisconnect() {
 		CLIENT_ANCHORS.clear();
+		clearClientLifelines();
 	}
 
 	public static void tickClientPlayer(Player player) {
@@ -1554,12 +1593,14 @@ public final class DeckCollisionHandler {
 				(float) (entity.getY() - vessel.getY()),
 				(float) (entity.getZ() - vessel.getZ())
 			).rotate(invRot).add(vessel.getComLocal());
-			float headOffset = (entity instanceof Player p && p.isShiftKeyDown()) ? 1.40f : 1.70f;
+			// Match vanilla LivingEntity.onClimbable() which checks the entity's feet blockPosition()
+			// (plus a small 0.05m ship-motion margin) instead of grabbing at head height or 0.75m away.
+			float footY = local.y + 0.05f;
 			for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
-				if (Math.abs(local.x - v.lx()) <= 0.75f
-					&& Math.abs(local.z - v.lz()) <= 0.75f
-					&& local.y + headOffset >= v.ly() - 0.5f
-					&& local.y <= v.ly() + 0.5f) {
+				if (Math.abs(local.x - v.lx()) <= 0.55f
+					&& Math.abs(local.z - v.lz()) <= 0.55f
+					&& footY >= v.ly() - 0.5f
+					&& footY <= v.ly() + 0.5f) {
 					BlockState bs = Block.stateById(v.blockStateId());
 					if (bs.is(BlockTags.CLIMBABLE)) {
 						return true;
@@ -1722,7 +1763,22 @@ public final class DeckCollisionHandler {
 				.add(com);
 		} else {
 			boolean allowStepSnap = !swimmingOutside && player.getDeltaMovement().y <= 0.15;
-			startLocal = new Vector3f(curLocal.x, curLocal.y + (allowStepSnap ? 0.35f : 0.0f), curLocal.z);
+			float startY = curLocal.y + (allowStepSnap ? 0.35f : 0.0f);
+			if (!swimmingOutside) {
+				// When landing unbound (e.g. jumping off a pier onto a deck), sweep from the
+				// player's actual previous-tick height so fast downward motion never tunnels past
+				// the deck surface's 0.42-block floor-catch window.
+				Vector3f prevLocal = new Vector3f(
+					(float) (player.xo - vessel.getX()),
+					(float) (player.yo - vessel.getY()),
+					(float) (player.zo - vessel.getZ())
+				).rotate(invRot).add(com);
+				float dropFromPrev = prevLocal.y - curLocal.y;
+				if (dropFromPrev > 0.0f && dropFromPrev <= 3.5f) {
+					startY = Math.max(startY, prevLocal.y);
+				}
+			}
+			startLocal = new Vector3f(curLocal.x, startY, curLocal.z);
 		}
 
 		float playerHeight = player.isShiftKeyDown() ? 1.48f : 1.78f;
@@ -1773,9 +1829,25 @@ public final class DeckCollisionHandler {
 		rz = zRes[0];
 		boolean hitWallZ = zRes[1] > 0.5f;
 
-		// On a ladder in a tight 1x1 hatch, horizontal ship motion (especially 5+ kts) can clip the rim;
-		// align into the open climbable shaft column for both climbing up and descending through the hatch.
-		if (onLadder && dy > 0.0f && hitCeiling) {
+		// Diagonal landing catch: when running and jumping off a pier/edge onto a deck (or moving
+		// horizontally into a deck block mid-fall), the initial Y sweep at (startLocal.x, startLocal.z)
+		// can miss the deck because the player wasn't over it yet at the start of the tick.
+		if (!hitFloor && !onLadder && dy < 0.0f
+			&& (Math.abs(rx - startLocal.x) > 1e-4f || Math.abs(rz - startLocal.z) > 1e-4f)) {
+			float[] landY = sweepLocalY(player, vessel, rx, startLocal.y, rz, dy, playerHeight);
+			if (landY[1] > 0.5f && landY[0] > ry) {
+				ry = landY[0];
+				hitFloor = true;
+			}
+		}
+
+		// On a ladder in a tight 1x1 hatch on a moving ship, horizontal lag (especially over TCP
+		// on dedicated servers above ~6 kts) can clip the rim; align into the open climbable shaft
+		// column with a speed-scaled margin while keeping stationary/slow ships 100% pure vanilla.
+		float vesselSpeedSq = vessel.getLinVel().lengthSquared();
+		boolean vesselMoving = vesselSpeedSq > 0.25f;
+		float lagMargin = vesselMoving ? Math.min(0.50f, (float) Math.sqrt(vesselSpeedSq) * 0.09f) : 0.0f;
+		if (vesselMoving && onLadder && (dy > 0.0f && hitCeiling || (hitWallX || hitWallZ))) {
 			Vector3f centered = depenetrateLocalXZ(player, vessel, new Vector3f(rx, startLocal.y + dy, rz), playerHeight);
 			float[] retryY = sweepLocalY(player, vessel, centered.x, startLocal.y, centered.z, dy, playerHeight);
 			if (retryY[2] <= 0.5f) {
@@ -1785,13 +1857,14 @@ public final class DeckCollisionHandler {
 				hitFloor = retryY[1] > 0.5f;
 				hitCeiling = false;
 			} else {
+				float upTol = 0.85f + lagMargin;
 				float bestD2 = Float.MAX_VALUE;
 				float ladX = rx;
 				float ladZ = rz;
 				boolean foundLadder = false;
 				for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
-					if (Math.abs(rx - v.lx()) <= 0.85f
-						&& Math.abs(rz - v.lz()) <= 0.85f
+					if (Math.abs(rx - v.lx()) <= upTol
+						&& Math.abs(rz - v.lz()) <= upTol
 						&& startLocal.y + playerHeight >= v.ly() - 0.5f
 						&& startLocal.y <= v.ly() + 0.5f) {
 						BlockState bs = Block.stateById(v.blockStateId());
@@ -1817,11 +1890,10 @@ public final class DeckCollisionHandler {
 					}
 				}
 			}
-		} else if (dy < -0.005f && hitFloor) {
-			// Descending into a 1x1 ladder hatch: only align if player is already directly over the
-			// hatch (<= 0.52m from ladder center, or <= 0.75m if already on the ladder) so walking past
-			// a hatch on deck never pulls players sideways into the hole.
-			float xzTol = onLadder ? 0.75f : 0.52f;
+		} else if (vesselMoving && dy < -0.005f && hitFloor) {
+			// Descending into a 1x1 ladder hatch: scale tolerance with vessel speed so TCP
+			// lag above ~4-5 kts never snags you on the rim while keeping docked/slow ships untouched.
+			float xzTol = onLadder ? (0.80f + lagMargin) : (0.58f + lagMargin * 0.7f);
 			float bestD2 = Float.MAX_VALUE;
 			float ladX = rx;
 			float ladZ = rz;
@@ -1855,10 +1927,9 @@ public final class DeckCollisionHandler {
 			}
 		}
 
-		// Standard 0.60m step-up when blocked horizontally while grounded, or when stepping off the
-		// top of a ladder onto the deck (skip while actively descending into a hatch).
-		boolean allowLadderExitStep = onLadder && dy >= -0.02f && !hitCeiling;
-		if ((hitWallX || hitWallZ) && ((!onLadder && (hitFloor || player.onGround())) || allowLadderExitStep)) {
+		// Standard 0.60m step-up when blocked horizontally while grounded (never on ladders,
+		// where vanilla smoothly auto-climbs at vy = 0.16 over the lip instead of snapping up 0.60m).
+		if (!onLadder && (hitWallX || hitWallZ) && (hitFloor || player.onGround())) {
 			float sx = startLocal.x;
 			float sy = ry;
 			float sz = startLocal.z;
@@ -1940,8 +2011,21 @@ public final class DeckCollisionHandler {
 			if (!hitFloor) {
 				nextGrace = 0;
 				Vec3 ladderVel = player.getDeltaMovement();
-				double ladderDamp = player.isShiftKeyDown() ? 0.30 : 0.55;
-				player.setDeltaMovement(ladderVel.x * ladderDamp, ladderVel.y, ladderVel.z * ladderDamp);
+				// Exact vanilla LivingEntity.handleOnClimbable() velocity bounds:
+				// horizontal clamped to [-0.15, 0.15], descent clamped to -0.15 (0.0 while sneaking),
+				// and auto-climb into a deck lip / wall at 0.16 (0.20 * 0.80 vanilla post-drag).
+				double vx = Math.max(-0.15, Math.min(0.15, ladderVel.x));
+				double vz = Math.max(-0.15, Math.min(0.15, ladderVel.z));
+				double vy = Math.max(ladderVel.y, -0.15);
+				if (vy < 0.0 && player.isShiftKeyDown()) {
+					vy = 0.0;
+				}
+				boolean wantAutoClimb = (ladderVel.x * ladderVel.x + ladderVel.z * ladderVel.z) > 0.0025
+					|| ladderVel.y > 0.0;
+				if ((hitWallX || hitWallZ) && !hitCeiling && !player.isShiftKeyDown() && wantAutoClimb) {
+					vy = Math.max(vy, 0.16);
+				}
+				player.setDeltaMovement(vx, vy, vz);
 			}
 		}
 
@@ -2084,7 +2168,7 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
-			if (bs.is(BlockTags.CLIMBABLE)) {
+			if (bs.is(BlockTags.CLIMBABLE) || isPassThroughOpenDoorOrHatch(bs, vessel)) {
 				continue;
 			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
@@ -2102,6 +2186,20 @@ public final class DeckCollisionHandler {
 			if (bMaxY >= ly - 0.85f && bMaxY <= ly + 0.35f) {
 				return true;
 			}
+		}
+		return false;
+	}
+
+	private static boolean isPassThroughOpenDoorOrHatch(BlockState bs, PhysicsVesselEntity vessel) {
+		if (vessel.getLinVel().lengthSquared() <= 0.25f) {
+			return false;
+		}
+		Block b = bs.getBlock();
+		if (b instanceof net.minecraft.world.level.block.TrapDoorBlock) {
+			return bs.getValue(net.minecraft.world.level.block.TrapDoorBlock.OPEN);
+		}
+		if (b instanceof net.minecraft.world.level.block.DoorBlock) {
+			return bs.getValue(net.minecraft.world.level.block.DoorBlock.OPEN);
 		}
 		return false;
 	}
@@ -2129,31 +2227,33 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
-			if (bs.is(BlockTags.CLIMBABLE)) {
+			if (bs.is(BlockTags.CLIMBABLE) || isPassThroughOpenDoorOrHatch(bs, vessel)) {
 				continue;
 			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;
 			}
-			float bMinX = (v.lx() - 0.5f) + (float) colShape.min(Direction.Axis.X);
-			float bMaxX = (v.lx() - 0.5f) + (float) colShape.max(Direction.Axis.X);
-			float bMinZ = (v.lz() - 0.5f) + (float) colShape.min(Direction.Axis.Z);
-			float bMaxZ = (v.lz() - 0.5f) + (float) colShape.max(Direction.Axis.Z);
-			if (maxPX <= bMinX || minPX >= bMaxX || maxPZ <= bMinZ || minPZ >= bMaxZ) {
-				continue;
-			}
-			float bMinY = (v.ly() - 0.5f) + (float) colShape.min(Direction.Axis.Y);
-			float bMaxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
-			if (dy <= 0.0f) {
-				if ((bMaxY <= ly + 0.08f || (bMinY < ly && bMaxY <= ly + 0.42f)) && bMaxY > targetY) {
-					targetY = bMaxY;
-					hitFloor = true;
+			for (net.minecraft.world.phys.AABB box : colShape.toAabbs()) {
+				float bMinX = (v.lx() - 0.5f) + (float) box.minX;
+				float bMaxX = (v.lx() - 0.5f) + (float) box.maxX;
+				float bMinZ = (v.lz() - 0.5f) + (float) box.minZ;
+				float bMaxZ = (v.lz() - 0.5f) + (float) box.maxZ;
+				if (maxPX <= bMinX || minPX >= bMaxX || maxPZ <= bMinZ || minPZ >= bMaxZ) {
+					continue;
 				}
-			} else {
-				if (bMinY >= ly + playerHeight - 0.08f && bMinY < targetY + playerHeight) {
-					targetY = bMinY - playerHeight;
-					hitCeiling = true;
+				float bMinY = (v.ly() - 0.5f) + (float) box.minY;
+				float bMaxY = (v.ly() - 0.5f) + (float) box.maxY;
+				if (dy <= 0.0f) {
+					if ((bMaxY <= ly + 0.08f || (bMinY < ly && bMaxY <= ly + 0.42f)) && bMaxY > targetY) {
+						targetY = bMaxY;
+						hitFloor = true;
+					}
+				} else {
+					if (bMinY >= ly + playerHeight - 0.08f && bMinY < targetY + playerHeight) {
+						targetY = bMinY - playerHeight;
+						hitCeiling = true;
+					}
 				}
 			}
 		}
@@ -2172,7 +2272,7 @@ public final class DeckCollisionHandler {
 		float targetX = lx + dx;
 		boolean hit = false;
 		float eps = 1e-3f;
-		float minPY = ly + 0.03f;
+		float minPY = ly + 0.08f;
 		float maxPY = ly + playerHeight - 0.02f;
 		float minPZ = lz - PLAYER_HALF_WIDTH + eps;
 		float maxPZ = lz + PLAYER_HALF_WIDTH - eps;
@@ -2182,31 +2282,33 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
-			if (bs.is(BlockTags.CLIMBABLE)) {
+			if (bs.is(BlockTags.CLIMBABLE) || isPassThroughOpenDoorOrHatch(bs, vessel)) {
 				continue;
 			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;
 			}
-			float bMinY = (v.ly() - 0.5f) + (float) colShape.min(Direction.Axis.Y);
-			float bMaxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
-			float bMinZ = (v.lz() - 0.5f) + (float) colShape.min(Direction.Axis.Z);
-			float bMaxZ = (v.lz() - 0.5f) + (float) colShape.max(Direction.Axis.Z);
-			if (maxPY <= bMinY || minPY >= bMaxY || maxPZ <= bMinZ || minPZ >= bMaxZ) {
-				continue;
-			}
-			float bMinX = (v.lx() - 0.5f) + (float) colShape.min(Direction.Axis.X);
-			float bMaxX = (v.lx() - 0.5f) + (float) colShape.max(Direction.Axis.X);
-			if (dx > 0.0f) {
-				if (bMinX >= lx + PLAYER_HALF_WIDTH - 0.05f && bMinX < targetX + PLAYER_HALF_WIDTH) {
-					targetX = bMinX - PLAYER_HALF_WIDTH;
-					hit = true;
+			for (net.minecraft.world.phys.AABB box : colShape.toAabbs()) {
+				float bMinY = (v.ly() - 0.5f) + (float) box.minY;
+				float bMaxY = (v.ly() - 0.5f) + (float) box.maxY;
+				float bMinZ = (v.lz() - 0.5f) + (float) box.minZ;
+				float bMaxZ = (v.lz() - 0.5f) + (float) box.maxZ;
+				if (maxPY <= bMinY || minPY >= bMaxY || maxPZ <= bMinZ || minPZ >= bMaxZ) {
+					continue;
 				}
-			} else if (dx < 0.0f) {
-				if (bMaxX <= lx - PLAYER_HALF_WIDTH + 0.05f && bMaxX > targetX - PLAYER_HALF_WIDTH) {
-					targetX = bMaxX + PLAYER_HALF_WIDTH;
-					hit = true;
+				float bMinX = (v.lx() - 0.5f) + (float) box.minX;
+				float bMaxX = (v.lx() - 0.5f) + (float) box.maxX;
+				if (dx > 0.0f) {
+					if (bMinX >= lx + PLAYER_HALF_WIDTH - 0.06f && bMinX < targetX + PLAYER_HALF_WIDTH) {
+						targetX = bMinX - PLAYER_HALF_WIDTH;
+						hit = true;
+					}
+				} else if (dx < 0.0f) {
+					if (bMaxX <= lx - PLAYER_HALF_WIDTH + 0.06f && bMaxX > targetX - PLAYER_HALF_WIDTH) {
+						targetX = bMaxX + PLAYER_HALF_WIDTH;
+						hit = true;
+					}
 				}
 			}
 		}
@@ -2225,7 +2327,7 @@ public final class DeckCollisionHandler {
 		float targetZ = lz + dz;
 		boolean hit = false;
 		float eps = 1e-3f;
-		float minPY = ly + 0.03f;
+		float minPY = ly + 0.08f;
 		float maxPY = ly + playerHeight - 0.02f;
 		float minPX = lx - PLAYER_HALF_WIDTH + eps;
 		float maxPX = lx + PLAYER_HALF_WIDTH - eps;
@@ -2235,31 +2337,33 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
-			if (bs.is(BlockTags.CLIMBABLE)) {
+			if (bs.is(BlockTags.CLIMBABLE) || isPassThroughOpenDoorOrHatch(bs, vessel)) {
 				continue;
 			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;
 			}
-			float bMinY = (v.ly() - 0.5f) + (float) colShape.min(Direction.Axis.Y);
-			float bMaxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
-			float bMinX = (v.lx() - 0.5f) + (float) colShape.min(Direction.Axis.X);
-			float bMaxX = (v.lx() - 0.5f) + (float) colShape.max(Direction.Axis.X);
-			if (maxPY <= bMinY || minPY >= bMaxY || maxPX <= bMinX || minPX >= bMaxX) {
-				continue;
-			}
-			float bMinZ = (v.lz() - 0.5f) + (float) colShape.min(Direction.Axis.Z);
-			float bMaxZ = (v.lz() - 0.5f) + (float) colShape.max(Direction.Axis.Z);
-			if (dz > 0.0f) {
-				if (bMinZ >= lz + PLAYER_HALF_WIDTH - 0.05f && bMinZ < targetZ + PLAYER_HALF_WIDTH) {
-					targetZ = bMinZ - PLAYER_HALF_WIDTH;
-					hit = true;
+			for (net.minecraft.world.phys.AABB box : colShape.toAabbs()) {
+				float bMinY = (v.ly() - 0.5f) + (float) box.minY;
+				float bMaxY = (v.ly() - 0.5f) + (float) box.maxY;
+				float bMinX = (v.lx() - 0.5f) + (float) box.minX;
+				float bMaxX = (v.lx() - 0.5f) + (float) box.maxX;
+				if (maxPY <= bMinY || minPY >= bMaxY || maxPX <= bMinX || minPX >= bMaxX) {
+					continue;
 				}
-			} else if (dz < 0.0f) {
-				if (bMaxZ <= lz - PLAYER_HALF_WIDTH + 0.05f && bMaxZ > targetZ - PLAYER_HALF_WIDTH) {
-					targetZ = bMaxZ + PLAYER_HALF_WIDTH;
-					hit = true;
+				float bMinZ = (v.lz() - 0.5f) + (float) box.minZ;
+				float bMaxZ = (v.lz() - 0.5f) + (float) box.maxZ;
+				if (dz > 0.0f) {
+					if (bMinZ >= lz + PLAYER_HALF_WIDTH - 0.06f && bMinZ < targetZ + PLAYER_HALF_WIDTH) {
+						targetZ = bMinZ - PLAYER_HALF_WIDTH;
+						hit = true;
+					}
+				} else if (dz < 0.0f) {
+					if (bMaxZ <= lz - PLAYER_HALF_WIDTH + 0.06f && bMaxZ > targetZ - PLAYER_HALF_WIDTH) {
+						targetZ = bMaxZ + PLAYER_HALF_WIDTH;
+						hit = true;
+					}
 				}
 			}
 		}
@@ -2277,37 +2381,446 @@ public final class DeckCollisionHandler {
 				continue;
 			}
 			BlockState bs = Block.stateById(v.blockStateId());
-			if (bs.is(BlockTags.CLIMBABLE)) {
+			if (bs.is(BlockTags.CLIMBABLE) || isPassThroughOpenDoorOrHatch(bs, vessel)) {
 				continue;
 			}
 			var colShape = bs.getCollisionShape(player.level(), BlockPos.ZERO);
 			if (colShape.isEmpty()) {
 				continue;
 			}
-			float bMinY = (v.ly() - 0.5f) + (float) colShape.min(Direction.Axis.Y);
-			float bMaxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
-			if (bMaxY <= localPos.y + 0.05f || bMinY >= localPos.y + playerHeight - 0.02f) {
-				continue;
-			}
-			float minX = (v.lx() - 0.5f) + (float) colShape.min(Direction.Axis.X) - PLAYER_HALF_WIDTH;
-			float maxX = (v.lx() - 0.5f) + (float) colShape.max(Direction.Axis.X) + PLAYER_HALF_WIDTH;
-			float minZ = (v.lz() - 0.5f) + (float) colShape.min(Direction.Axis.Z) - PLAYER_HALF_WIDTH;
-			float maxZ = (v.lz() - 0.5f) + (float) colShape.max(Direction.Axis.Z) + PLAYER_HALF_WIDTH;
-			if (localPos.x <= minX || localPos.x >= maxX || localPos.z <= minZ || localPos.z >= maxZ) {
-				continue;
-			}
-			float pushNegX = minX - localPos.x;
-			float pushPosX = maxX - localPos.x;
-			float pushNegZ = minZ - localPos.z;
-			float pushPosZ = maxZ - localPos.z;
-			float bestX = Math.abs(pushNegX) < Math.abs(pushPosX) ? pushNegX : pushPosX;
-			float bestZ = Math.abs(pushNegZ) < Math.abs(pushPosZ) ? pushNegZ : pushPosZ;
-			if (Math.abs(bestX) < Math.abs(bestZ)) {
-				localPos.x += bestX;
-			} else {
-				localPos.z += bestZ;
+			for (net.minecraft.world.phys.AABB box : colShape.toAabbs()) {
+				float bMinY = (v.ly() - 0.5f) + (float) box.minY;
+				float bMaxY = (v.ly() - 0.5f) + (float) box.maxY;
+				if (bMaxY <= localPos.y + 0.08f || bMinY >= localPos.y + playerHeight - 0.02f) {
+					continue;
+				}
+				// Leave a tiny 0.01m outward clearance so floating-point rounding or 1-tick
+				// client/server ship lag at 6+ kts doesn't glue the player back onto the wall face.
+				float pad = PLAYER_HALF_WIDTH + 0.01f;
+				float minX = (v.lx() - 0.5f) + (float) box.minX - pad;
+				float maxX = (v.lx() - 0.5f) + (float) box.maxX + pad;
+				float minZ = (v.lz() - 0.5f) + (float) box.minZ - pad;
+				float maxZ = (v.lz() - 0.5f) + (float) box.maxZ + pad;
+				if (localPos.x <= minX || localPos.x >= maxX || localPos.z <= minZ || localPos.z >= maxZ) {
+					continue;
+				}
+				// If only the player's head clipped into an overhead ceiling/closed trapdoor,
+				// push straight down beneath it instead of shoving sideways into adjacent deck blocks.
+				float headOverlap = (localPos.y + playerHeight) - bMinY;
+				float pushNegX = minX - localPos.x;
+				float pushPosX = maxX - localPos.x;
+				float pushNegZ = minZ - localPos.z;
+				float pushPosZ = maxZ - localPos.z;
+				float bestX = Math.abs(pushNegX) < Math.abs(pushPosX) ? pushNegX : pushPosX;
+				float bestZ = Math.abs(pushNegZ) < Math.abs(pushPosZ) ? pushNegZ : pushPosZ;
+				if (headOverlap > 0.0f && headOverlap <= 0.45f
+					&& headOverlap < Math.abs(bestX) && headOverlap < Math.abs(bestZ)) {
+					localPos.y = bMinY - playerHeight;
+					continue;
+				}
+				if (Math.abs(bestX) < Math.abs(bestZ)) {
+					localPos.x += bestX;
+				} else {
+					localPos.z += bestZ;
+				}
 			}
 		}
 		return localPos;
+	}
+
+	// ---- Player Lifeline (Server-Authoritative Unilateral Constraint + Client Read-Only Cache) ----
+
+	private static long clientLifelineRevision = -1L;
+	private static net.minecraft.resources.Identifier clientLifelineDim = null;
+	private static volatile java.util.List<ModPayloads.LifelineEntry> clientLifelines = java.util.List.of();
+
+	public record ClientLifelineStatus(
+		ModPayloads.LifelineEntry entry,
+		float dist,
+		float slackLen,
+		boolean taut,
+		boolean reeling
+	) {
+	}
+
+	public static void updateClientLifelines(ModPayloads.LifelineSyncPayload payload) {
+		if (payload == null) {
+			return;
+		}
+		if (clientLifelineDim != null && !clientLifelineDim.equals(payload.dimension())) {
+			clientLifelineRevision = -1L;
+		}
+		if (payload.revision() <= clientLifelineRevision) {
+			return;
+		}
+		clientLifelineRevision = payload.revision();
+		clientLifelineDim = payload.dimension();
+		clientLifelines = payload.lifelines();
+	}
+
+	public static void clearClientLifelines() {
+		clientLifelineRevision = -1L;
+		clientLifelineDim = null;
+		clientLifelines = java.util.List.of();
+	}
+
+	public static java.util.List<ModPayloads.LifelineEntry> getClientLifelines() {
+		return clientLifelines;
+	}
+
+	public static ClientLifelineStatus getLocalPlayerLifeline(Player player) {
+		if (player == null || player.level() == null || clientLifelines.isEmpty()) {
+			return null;
+		}
+		if (clientLifelineDim != null && !player.level().dimension().identifier().equals(clientLifelineDim)) {
+			return null;
+		}
+		for (ModPayloads.LifelineEntry entry : clientLifelines) {
+			if (!entry.playerUuid().equals(player.getUUID())) {
+				continue;
+			}
+			float dist;
+			if (entry.bodyId() == 0L) {
+				float dx = (float) player.getX() - entry.wrapX();
+				float dy = (float) (player.getY() + 0.9) - entry.wrapY();
+				float dz = (float) player.getZ() - entry.wrapZ();
+				dist = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+				return new ClientLifelineStatus(entry, dist, entry.slackLen(), entry.taut() || dist > entry.slackLen(), entry.reeling());
+			}
+			if (!(player.level().getEntity(entry.vesselEntityId()) instanceof PhysicsVesselEntity vessel) || vessel.isRemoved()) {
+				return null;
+			}
+			Vector3f com = vessel.getComLocal();
+			Vector3f anchorWorld = new Vector3f(
+				entry.lx() - com.x,
+				entry.ly() - com.y,
+				entry.lz() - com.z
+			).rotate(vessel.getInterpolatedRotation(1.0f, new Quaternionf()))
+				.add((float) vessel.getInterpolatedX(1.0f), (float) vessel.getInterpolatedY(1.0f), (float) vessel.getInterpolatedZ(1.0f));
+			if (entry.hasWrap()) {
+				Vector3f pWrap = new Vector3f(
+					entry.wrapX() - com.x,
+					entry.wrapY() - com.y,
+					entry.wrapZ() - com.z
+				).rotate(vessel.getInterpolatedRotation(1.0f, new Quaternionf()))
+					.add((float) vessel.getInterpolatedX(1.0f), (float) vessel.getInterpolatedY(1.0f), (float) vessel.getInterpolatedZ(1.0f));
+				float wx = (float) player.getX() - pWrap.x;
+				float wy = (float) (player.getY() + 0.9) - pWrap.y;
+				float wz = (float) player.getZ() - pWrap.z;
+				dist = anchorWorld.distance(pWrap) + (float) Math.sqrt(wx * wx + wy * wy + wz * wz);
+			} else {
+				float dx = (float) player.getX() - anchorWorld.x;
+				float dy = (float) (player.getY() + 0.9) - anchorWorld.y;
+				float dz = (float) player.getZ() - anchorWorld.z;
+				dist = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+			}
+			return new ClientLifelineStatus(entry, dist, entry.slackLen(), entry.taut() || dist > entry.slackLen(), entry.reeling());
+		}
+		return null;
+	}
+
+	/**
+	 * Server-authoritative unilateral tension-only damped spring constraint for a player lifeline.
+	 * Returns true if the lifeline exceeded the snap distance and should be detached.
+	 */
+	public static boolean applyServerLifeline(
+		ServerPlayer player,
+		PhysicsVesselEntity vessel,
+		PhysicsWorldManager.PlayerLifeline state
+	) {
+		final float dt = 0.05f;
+		final float kSpring = 0.08f;
+		final float cDamp = 0.35f;
+		final float maxRadialDv = 0.35f;
+		final float maxTangentialDv = 0.18f;
+
+		Vector3f com = vessel.getComLocal();
+		Quaternionf rot = vessel.getRotation();
+		Quaternionf invRot = new Quaternionf(rot).invert();
+		Vector3f vPos = new Vector3f((float) vessel.getX(), (float) vessel.getY(), (float) vessel.getZ());
+
+		Vector3f anchorLocal = new Vector3f(state.lx, state.ly, state.lz);
+		Vector3f waistLocal = new Vector3f(
+			(float) player.getX(),
+			(float) (player.getY() + 0.9),
+			(float) player.getZ()
+		).sub(vPos).rotate(invRot).add(com);
+
+		// Single-level ship-local wrap/hang point solver so ropes draped over a deck edge,
+		// railing, or upper crossbeam pull UP and OVER the rim instead of pinning under deck.
+		float wrappedLen = 0.0f;
+		Vector3f pullLocal = anchorLocal;
+		float directDist = anchorLocal.distance(waistLocal);
+		Vector3f wrapLocal = null;
+		if (directDist >= 0.8f) {
+			wrapLocal = findLifelineWrapPoint(player.level(), vessel, state.lx, state.ly, state.lz, anchorLocal, waistLocal);
+		}
+		if (wrapLocal != null) {
+			state.hasWrap = true;
+			state.wrapX = wrapLocal.x;
+			state.wrapY = wrapLocal.y;
+			state.wrapZ = wrapLocal.z;
+			pullLocal = wrapLocal;
+			wrappedLen = anchorLocal.distance(wrapLocal);
+		} else {
+			state.hasWrap = false;
+		}
+
+		Vector3f rAnchor = new Vector3f(pullLocal).sub(com).rotate(rot);
+		Vector3f anchorWorld = new Vector3f(vPos).add(rAnchor);
+
+		float dx = (float) player.getX() - anchorWorld.x;
+		float dy = (float) (player.getY() + 0.9) - anchorWorld.y;
+		float dz = (float) player.getZ() - anchorWorld.z;
+		float segDist = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+		float dist = wrappedLen + segDist;
+
+		if (dist > PhysicsWorldManager.LIFELINE_SNAP_DIST) {
+			return true;
+		}
+
+		// Reset slack length ONLY when confirmed back aboard the attached vessel.
+		AnchorState anchor = SERVER_ANCHORS.get(player.getUUID());
+		boolean aboardAttached = false;
+		if (anchor != null && anchor.bodyId == state.bodyId && !vessel.isRemoved()) {
+			Vector3f localPos = new Vector3f(
+				(float) (player.getX() - vessel.getX()),
+				(float) (player.getY() - vessel.getY()),
+				(float) (player.getZ() - vessel.getZ())
+			).rotate(invRot).add(com);
+			aboardAttached = hasLocalFloorSupport(player, vessel, localPos.x, localPos.y, localPos.z);
+		}
+		boolean jumpHeld = player.getLastClientInput().jump();
+		boolean sneakHeld = player.getLastClientInput().shift();
+		Vector3f anchorWorldForCheck = new Vector3f(anchorLocal).sub(com).rotate(rot).add(vPos);
+		boolean anchorAbove = anchorWorldForCheck.y > player.getY() + 1.4f;
+		if (aboardAttached && !jumpHeld) {
+			state.slackLen = PhysicsWorldManager.LIFELINE_DEFAULT_SLACK;
+			state.reeling = false;
+		} else {
+			boolean canAdjust = !player.onGround() || player.isInWater() || (jumpHeld && anchorAbove);
+			boolean canReel = canAdjust && jumpHeld && !sneakHeld;
+			boolean canPayOut = (!player.onGround() || player.isInWater()) && sneakHeld && !jumpHeld;
+			state.reeling = canReel && state.slackLen > PhysicsWorldManager.LIFELINE_MIN_SLACK;
+			if (state.reeling) {
+				float rate = segDist < effSlackForRate(state, wrappedLen)
+					? PhysicsWorldManager.LIFELINE_REEL_RATE * 2.5f
+					: PhysicsWorldManager.LIFELINE_REEL_RATE;
+				state.slackLen = Math.max(
+					PhysicsWorldManager.LIFELINE_MIN_SLACK,
+					state.slackLen - rate
+				);
+			} else if (canPayOut && state.slackLen < PhysicsWorldManager.LIFELINE_MAX_SLACK) {
+				state.slackLen = Math.min(
+					PhysicsWorldManager.LIFELINE_MAX_SLACK,
+					state.slackLen + PhysicsWorldManager.LIFELINE_REEL_RATE
+				);
+			}
+		}
+
+		float effSlack = Math.max(0.5f, state.slackLen - wrappedLen);
+		float ext = Math.max(0.0f, segDist - effSlack);
+		state.taut = ext > 0.0f;
+		if (!state.taut || segDist < 1e-4f) {
+			return false;
+		}
+
+		// Fall protection is tied to the taut STATE, even if tension briefly zeroes via damping.
+		player.fallDistance = 0.0f;
+
+		float invDist = 1.0f / segDist;
+		float rx = dx * invDist;
+		float ry = dy * invDist;
+		float rz = dz * invDist;
+
+		// Anchor world velocity including rotational lever arm: v_a = v_COM + omega x r
+		Vector3f vAngCrossR = new Vector3f(vessel.getAngVel()).cross(rAnchor);
+		Vector3f vAnchorTick = new Vector3f(vessel.getLinVel()).add(vAngCrossR).mul(dt);
+
+		Vec3 vp = player.getDeltaMovement();
+		float rvx = (float) vp.x - vAnchorTick.x;
+		float rvy = (float) vp.y - vAnchorTick.y;
+		float rvz = (float) vp.z - vAnchorTick.z;
+		float vRelRadial = rvx * rx + rvy * ry + rvz * rz;
+
+		// Tension-only unilateral damped spring: T = clamp(0, T_max, k*x + c*v_r)
+		// Add a crisp pull floor while actively reeling so water drag never stalls a deck rescue.
+		float reelFloor = state.reeling ? 0.16f : 0.0f;
+		float tension = Math.max(0.0f, Math.min(maxRadialDv, Math.max(reelFloor, kSpring * ext) + cDamp * vRelRadial));
+
+		// Separate bounded tangential carry correction so moving vessels tow dangling players smoothly.
+		float vAnchorRad = vAnchorTick.x * rx + vAnchorTick.y * ry + vAnchorTick.z * rz;
+		float vpRad = (float) (vp.x * rx + vp.y * ry + vp.z * rz);
+		float tanGain = Math.min(0.28f, 0.08f + 0.06f * ext);
+		float dtx = ((vAnchorTick.x - vAnchorRad * rx) - ((float) vp.x - vpRad * rx)) * tanGain;
+		float dty = ((vAnchorTick.y - vAnchorRad * ry) - ((float) vp.y - vpRad * ry)) * tanGain;
+		float dtz = ((vAnchorTick.z - vAnchorRad * rz) - ((float) vp.z - vpRad * rz)) * tanGain;
+		float dtLenSq = dtx * dtx + dty * dty + dtz * dtz;
+		if (dtLenSq > maxTangentialDv * maxTangentialDv) {
+			float scale = maxTangentialDv / (float) Math.sqrt(dtLenSq);
+			dtx *= scale;
+			dty *= scale;
+			dtz *= scale;
+		}
+
+		double nvx = vp.x - rx * tension + dtx;
+		double nvy = vp.y - ry * tension + dty;
+		double nvz = vp.z - rz * tension + dtz;
+		if (tension > 1e-5f || dtLenSq > 1e-8f) {
+			player.setDeltaMovement(nvx, nvy, nvz);
+			player.needsSync = true;
+			player.connection.send(new ClientboundSetEntityMotionPacket(player));
+		}
+		return false;
+	}
+
+	private static float effSlackForRate(PhysicsWorldManager.PlayerLifeline state, float wrappedLen) {
+		return Math.max(0.5f, state.slackLen - wrappedLen);
+	}
+
+	/**
+	 * Server-authoritative tension-only damped spring constraint for a static world-post lifeline
+	 * ({@code bodyId == 0L}, world anchor coordinates stored in {@code state.wrapX/Y/Z}).
+	 */
+	public static boolean applyServerWorldLifeline(
+		ServerPlayer player,
+		PhysicsWorldManager.PlayerLifeline state
+	) {
+		final float kSpring = 0.08f;
+		final float cDamp = 0.35f;
+		final float maxRadialDv = 0.35f;
+
+		float dx = (float) player.getX() - state.wrapX;
+		float dy = (float) (player.getY() + 0.9) - state.wrapY;
+		float dz = (float) player.getZ() - state.wrapZ;
+		float dist = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+		if (dist > PhysicsWorldManager.LIFELINE_SNAP_DIST) {
+			return true;
+		}
+
+		boolean jumpHeld = player.getLastClientInput().jump();
+		boolean sneakHeld = player.getLastClientInput().shift();
+		boolean anchorAbove = state.wrapY > player.getY() + 1.4f;
+		// Reset slack when standing safely near the anchor post (unless holding Jump to climb up).
+		if (player.onGround() && !player.isInWater() && dist <= 3.0f && Math.abs(player.getY() - state.wrapY) <= 1.5f && !jumpHeld) {
+			state.slackLen = PhysicsWorldManager.LIFELINE_DEFAULT_SLACK;
+			state.reeling = false;
+		} else {
+			boolean canAdjust = !player.onGround() || player.isInWater() || (jumpHeld && anchorAbove);
+			boolean canReel = canAdjust && jumpHeld && !sneakHeld;
+			boolean canPayOut = (!player.onGround() || player.isInWater()) && sneakHeld && !jumpHeld;
+			state.reeling = canReel && state.slackLen > PhysicsWorldManager.LIFELINE_MIN_SLACK;
+			if (state.reeling) {
+				float rate = dist < state.slackLen
+					? PhysicsWorldManager.LIFELINE_REEL_RATE * 2.5f
+					: PhysicsWorldManager.LIFELINE_REEL_RATE;
+				state.slackLen = Math.max(
+					PhysicsWorldManager.LIFELINE_MIN_SLACK,
+					state.slackLen - rate
+				);
+			} else if (canPayOut && state.slackLen < PhysicsWorldManager.LIFELINE_MAX_SLACK) {
+				state.slackLen = Math.min(
+					PhysicsWorldManager.LIFELINE_MAX_SLACK,
+					state.slackLen + PhysicsWorldManager.LIFELINE_REEL_RATE
+				);
+			}
+		}
+
+		float ext = Math.max(0.0f, dist - state.slackLen);
+		state.taut = ext > 0.0f;
+		if (!state.taut || dist < 1e-4f) {
+			return false;
+		}
+
+		player.fallDistance = 0.0f;
+
+		float invDist = 1.0f / dist;
+		float rx = dx * invDist;
+		float ry = dy * invDist;
+		float rz = dz * invDist;
+
+		Vec3 vp = player.getDeltaMovement();
+		float vRelRadial = (float) (vp.x * rx + vp.y * ry + vp.z * rz);
+		float reelFloor = state.reeling ? 0.16f : 0.0f;
+		float tension = Math.max(0.0f, Math.min(maxRadialDv, Math.max(reelFloor, kSpring * ext) + cDamp * vRelRadial));
+		if (tension > 1e-5f) {
+			player.setDeltaMovement(vp.x - rx * tension, vp.y - ry * tension, vp.z - rz * tension);
+			player.needsSync = true;
+			player.connection.send(new ClientboundSetEntityMotionPacket(player));
+		}
+		return false;
+	}
+
+	private static Vector3f findLifelineWrapPoint(
+		net.minecraft.world.level.Level level,
+		PhysicsVesselEntity vessel,
+		short anchorLx,
+		short anchorLy,
+		short anchorLz,
+		Vector3f a,
+		Vector3f b
+	) {
+		float dx = b.x - a.x;
+		float dy = b.y - a.y;
+		float dz = b.z - a.z;
+		float bestT = Float.MAX_VALUE;
+		float bestMinX = 0.0f, bestMaxX = 0.0f, bestMaxY = 0.0f, bestMinZ = 0.0f, bestMaxZ = 0.0f;
+		boolean hitAny = false;
+		for (ModPayloads.VoxelEntry v : vessel.getVoxels()) {
+			if ((v.flags() & 1) == 0) {
+				continue;
+			}
+			if (v.lx() == anchorLx && v.ly() == anchorLy && v.lz() == anchorLz) {
+				continue;
+			}
+			BlockState bs = Block.stateById(v.blockStateId());
+			var colShape = bs.getCollisionShape(level, BlockPos.ZERO);
+			if (colShape.isEmpty()) {
+				continue;
+			}
+			float minX = (v.lx() - 0.5f) + (float) colShape.min(Direction.Axis.X);
+			float maxX = (v.lx() - 0.5f) + (float) colShape.max(Direction.Axis.X);
+			float minY = (v.ly() - 0.5f) + (float) colShape.min(Direction.Axis.Y);
+			float maxY = (v.ly() - 0.5f) + (float) colShape.max(Direction.Axis.Y);
+			float minZ = (v.lz() - 0.5f) + (float) colShape.min(Direction.Axis.Z);
+			float maxZ = (v.lz() - 0.5f) + (float) colShape.max(Direction.Axis.Z);
+			float t = intersectSegmentAABB(a.x, a.y, a.z, dx, dy, dz, minX, maxX, minY, maxY, minZ, maxZ);
+			if (t > 0.01f && t < 0.99f && t < bestT) {
+				bestT = t;
+				bestMinX = minX;
+				bestMaxX = maxX;
+				bestMaxY = maxY;
+				bestMinZ = minZ;
+				bestMaxZ = maxZ;
+				hitAny = true;
+			}
+		}
+		if (!hitAny) {
+			return null;
+		}
+		float hx = a.x + dx * bestT;
+		float hy = a.y + dy * bestT;
+		float hz = a.z + dz * bestT;
+		// Place hang point on the outer rim toward the player and slightly above the top surface
+		// so a rope draped over a deck edge pulls UP and OVER instead of under the plank.
+		float cx = (bestMinX + bestMaxX) * 0.5f;
+		float cz = (bestMinZ + bestMaxZ) * 0.5f;
+		float outX = b.x - cx;
+		float outZ = b.z - cz;
+		float outLen = (float) Math.hypot(outX, outZ);
+		float wrapX = hx;
+		float wrapZ = hz;
+		float wrapY = (b.y < a.y) ? (bestMaxY + 0.10f) : (hy + 0.08f);
+		if (outLen > 0.05f) {
+			float ux = outX / outLen;
+			float uz = outZ / outLen;
+			if (Math.abs(ux) >= Math.abs(uz)) {
+				wrapX = (ux > 0.0f ? bestMaxX + 0.14f : bestMinX - 0.14f);
+			} else {
+				wrapZ = (uz > 0.0f ? bestMaxZ + 0.14f : bestMinZ - 0.14f);
+			}
+		}
+		return new Vector3f(wrapX, wrapY, wrapZ);
 	}
 }

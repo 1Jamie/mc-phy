@@ -174,7 +174,9 @@ public final class WeatherAudioAndParticles {
 		if (rainSoundCooldown > 0) {
 			rainSoundCooldown--;
 		} else if (!mc.player.isUnderWater()) {
-			if (rainNorm > 0.10f && mc.level.getRainLevel(1.0f) < 0.35f) {
+			// Vanilla plays no rain sound in Savanna (hasPrecipitation=false), so always drive our rain ambience there
+			boolean inSavanna = mc.level.getBiome(mc.player.blockPosition()).is(net.minecraft.tags.BiomeTags.IS_SAVANNA);
+			if (rainNorm > 0.10f && (inSavanna || mc.level.getRainLevel(1.0f) < 0.35f)) {
 				float vol = rainNorm * rainNorm * 0.36f;
 				// Lighter squalls sound brisker (higher pitch); heavy cyclones sound deeper
 				float pitch = maxIntensity > 1.0f ? 0.84f : (maxIntensity < 0.7f ? 1.08f : 0.96f);

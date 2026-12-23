@@ -37,6 +37,7 @@ public final class SkywrightManual {
 		"WIND UP HIGH\n\nThere's nothing up here to block a gust. Big flat sides get shoved sideways. Wool and banners catch wind too, good if it's behind you, miserable if you're fighting home against a gale.",
 		"THIN AIR & DRAFTS\n\nWatch the glass on your HUD. Low pressure thins the air and steals lift and prop bite, and climbing high saps lift too. If you see up or down arrows by the wind, a storm draft is throwing you. Climb over it or get down.",
 		"COMING DOWN\n\nDon't jump off while she's still climbing. Tie a lead to a sky-dock fence post before you step onto the planks. An anchor won't catch past twenty-two blocks above ground or water; low over land she drops a short five-block line.",
+		"WINCHES & LIFELINES\n\nA winch switch—lever, lead, redstone—cycles slack, lock and reel. Four balanced lines hoist a boat clean; one line swings her. Lit furnace beside it for heavy lifts. Crouch-click any post or helm with a lead for a safety rope: jump reels in, sneak pays out.",
 		"DITCHING\n\nIf the hull's light and built for it, she'll sit on water fine. If she's stone and iron, cut power gently before you kiss the dirt. Don't drop a hundred blocks onto oak planks and blame the book."
 	);
 

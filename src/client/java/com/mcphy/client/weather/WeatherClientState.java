@@ -49,11 +49,22 @@ public final class WeatherClientState {
 			return;
 		}
 		final float alpha = 0.15f;
+		boolean clearing = p.rain() <= 0.001f && p.thunder() <= 0.001f && p.cells().isEmpty();
+		float precipAlpha = clearing ? 0.55f : alpha;
 		smoothWindX += (p.windX() - smoothWindX) * alpha;
 		smoothWindY += (p.windY() - smoothWindY) * alpha;
 		smoothWindZ += (p.windZ() - smoothWindZ) * alpha;
-		smoothRain += (p.rain() - smoothRain) * alpha;
-		smoothThunder += (p.thunder() - smoothThunder) * alpha;
+		smoothRain += (p.rain() - smoothRain) * precipAlpha;
+		smoothThunder += (p.thunder() - smoothThunder) * precipAlpha;
+		if (clearing) {
+			if (smoothRain < 0.05f) {
+				smoothRain = 0.0f;
+			}
+			if (smoothThunder < 0.05f) {
+				smoothThunder = 0.0f;
+			}
+			skyFlash = 0.0f;
+		}
 		smoothPressure += (p.pressureHpa() - smoothPressure) * alpha;
 		// Low-pass filter and clamp pressureTrend deltas across uninterpolated cell spawns/despawns
 		float clampedTargetTrend = Math.max(

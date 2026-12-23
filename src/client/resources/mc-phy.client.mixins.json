@@ -20,7 +20,9 @@
 		"CloudRendererMixin",
 		"SleepingPoseRendererMixin",
 		"FirstPersonSleepHandMixin",
-		"MapRendererMixin"
+		"MapRendererMixin",
+		"BetterCombatTargetFinderMixin",
+		"BetterCombatOcclusionMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

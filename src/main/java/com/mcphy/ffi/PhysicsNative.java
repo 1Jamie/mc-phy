@@ -30,6 +30,8 @@ public final class PhysicsNative {
 		ValueLayout.JAVA_INT.withName("flags")
 	);
 
+	public static final int EXPECTED_ABI_VERSION = 2;
+
 	public static final StructLayout BODY_TRANSFORM_OUT_LAYOUT = MemoryLayout.structLayout(
 		ValueLayout.JAVA_LONG.withName("body_id"),
 		MemoryLayout.sequenceLayout(3, ValueLayout.JAVA_DOUBLE).withName("pos"),
@@ -40,7 +42,11 @@ public final class PhysicsNative {
 		ValueLayout.JAVA_INT.withName("hf_origin_z"),
 		ValueLayout.JAVA_SHORT.withName("hf_size_x"),
 		ValueLayout.JAVA_SHORT.withName("hf_size_z"),
-		ValueLayout.JAVA_INT.withName("hf_offset")
+		ValueLayout.JAVA_INT.withName("hf_offset"),
+		ValueLayout.JAVA_FLOAT.withName("flood_frac"),
+		ValueLayout.JAVA_FLOAT.withName("flood_water_y"),
+		ValueLayout.JAVA_BYTE.withName("is_wreck"),
+		MemoryLayout.paddingLayout(7)
 	);
 
 	public static final StructLayout CONTROL_INPUT_LAYOUT = MemoryLayout.structLayout(
@@ -83,6 +89,16 @@ public final class PhysicsNative {
 		ValueLayout.JAVA_SHORT.withName("local_y"),
 		ValueLayout.JAVA_SHORT.withName("local_z"),
 		ValueLayout.JAVA_SHORT.withName("_pad")
+	);
+
+	public static final StructLayout SIM_PERF_TIMINGS_LAYOUT = MemoryLayout.structLayout(
+		ValueLayout.JAVA_LONG.withName("weather_ns"),
+		ValueLayout.JAVA_LONG.withName("regional_water_ns"),
+		ValueLayout.JAVA_LONG.withName("fluid_ns"),
+		ValueLayout.JAVA_LONG.withName("tethers_ns"),
+		ValueLayout.JAVA_LONG.withName("rapier_ns"),
+		ValueLayout.JAVA_LONG.withName("contact_damage_ns"),
+		ValueLayout.JAVA_LONG.withName("frames")
 	);
 
 	private static final Arena NATIVE_ARENA = Arena.ofShared();
@@ -130,9 +146,12 @@ public final class PhysicsNative {
 	private static MethodHandle simEditWeatherCell;
 	private static MethodHandle simResetWeather;
 	private static MethodHandle simAddTether;
+	private static MethodHandle simSetTetherReel;
+	private static MethodHandle simSetTetherForceMult;
 	private static MethodHandle simRemoveTether;
 	private static MethodHandle simRemoveTethersForBody;
 	private static MethodHandle simGetTethers;
+	private static MethodHandle simGetTetherLengths;
 	private static MethodHandle simSetDebrisConfig;
 	private static MethodHandle simUpdateTopSolid;
 	private static MethodHandle simPushDebrisCandidates;
@@ -141,6 +160,10 @@ public final class PhysicsNative {
 	private static MethodHandle simReadDebrisDetachEvents;
 	private static MethodHandle simReadDebrisReintegrateEvents;
 	private static MethodHandle simReadDebrisPoses;
+	private static MethodHandle simSetPerfEnabled;
+	private static MethodHandle simReadPerfTimings;
+	private static MethodHandle simSetWeatherConfig;
+	private static MethodHandle simSetFarGeography;
 	private static MethodHandle simDestroy;
 
 	private PhysicsNative() {
@@ -566,6 +589,14 @@ public final class PhysicsNative {
 				ValueLayout.JAVA_FLOAT
 			)
 		);
+		simSetTetherReel = linker.downcallHandle(
+			lookup.find("sim_set_tether_reel").orElseThrow(),
+			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_BYTE)
+		);
+		simSetTetherForceMult = linker.downcallHandle(
+			lookup.find("sim_set_tether_force_mult").orElseThrow(),
+			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT)
+		);
 		simRemoveTether = linker.downcallHandle(
 			lookup.find("sim_remove_tether").orElseThrow(),
 			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
@@ -578,6 +609,16 @@ public final class PhysicsNative {
 			lookup.find("sim_get_tethers").orElseThrow(),
 			FunctionDescriptor.of(
 				ValueLayout.JAVA_INT,
+				ValueLayout.ADDRESS,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT
+			)
+		);
+		simGetTetherLengths = linker.downcallHandle(
+			lookup.find("sim_get_tether_lengths").orElseThrow(),
+			FunctionDescriptor.of(
+				ValueLayout.JAVA_INT,
+				ValueLayout.ADDRESS,
 				ValueLayout.ADDRESS,
 				ValueLayout.ADDRESS,
 				ValueLayout.JAVA_INT
@@ -632,10 +673,69 @@ public final class PhysicsNative {
 			lookup.find("sim_read_debris_poses").orElseThrow(),
 			FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
 		);
+		simSetPerfEnabled = linker.downcallHandle(
+			lookup.find("sim_set_perf_enabled").orElseThrow(),
+			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_BYTE)
+		);
+		simReadPerfTimings = linker.downcallHandle(
+			lookup.find("sim_read_perf_timings").orElseThrow(),
+			FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+		);
+		simSetWeatherConfig = linker.downcallHandle(
+			lookup.find("sim_set_weather_config").orElseThrow(),
+			FunctionDescriptor.ofVoid(
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT,
+				ValueLayout.JAVA_FLOAT
+			)
+		);
+		simSetFarGeography = linker.downcallHandle(
+			lookup.find("sim_set_far_geography").orElseThrow(),
+			FunctionDescriptor.ofVoid(
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT,
+				ValueLayout.JAVA_INT,
+				ValueLayout.JAVA_INT,
+				ValueLayout.JAVA_INT,
+				ValueLayout.ADDRESS
+			)
+		);
 		simDestroy = linker.downcallHandle(
 			lookup.find("sim_destroy").orElseThrow(),
 			FunctionDescriptor.ofVoid(ValueLayout.ADDRESS)
 		);
+
+		MethodHandle simAbiVersion = linker.downcallHandle(
+			lookup.find("sim_abi_version").orElseThrow(() -> new IllegalStateException("mc_phy_core is missing sim_abi_version(); rebuild native library")),
+			FunctionDescriptor.of(ValueLayout.JAVA_INT)
+		);
+		MethodHandle simTransformOutSize = linker.downcallHandle(
+			lookup.find("sim_transform_out_size").orElseThrow(() -> new IllegalStateException("mc_phy_core is missing sim_transform_out_size(); rebuild native library")),
+			FunctionDescriptor.of(ValueLayout.JAVA_INT)
+		);
+		try {
+			int nativeAbi = (int) simAbiVersion.invokeExact();
+			if (nativeAbi != EXPECTED_ABI_VERSION) {
+				throw new IllegalStateException(
+					"mc_phy_core ABI version mismatch: expected " + EXPECTED_ABI_VERSION + ", got " + nativeAbi + ". Rebuild native library."
+				);
+			}
+			int nativeTransformSize = (int) simTransformOutSize.invokeExact();
+			long expectedTransformSize = BODY_TRANSFORM_OUT_LAYOUT.byteSize();
+			if (nativeTransformSize != expectedTransformSize) {
+				throw new IllegalStateException(
+					"mc_phy_core BodyTransformOut size mismatch: expected " + expectedTransformSize + ", got " + nativeTransformSize + ". Rebuild native library."
+				);
+			}
+		} catch (RuntimeException e) {
+			throw e;
+		} catch (Throwable t) {
+			throw new RuntimeException("Failed verifying mc_phy_core ABI contract", t);
+		}
 
 		loaded = true;
 		McPhyMod.LOGGER.info("Loaded native Rust library from {}", libPath);
@@ -1253,6 +1353,22 @@ public final class PhysicsNative {
 		}
 	}
 
+	public static void simSetTetherReel(MemorySegment world, int tetherId, float reelRate, boolean releaseToSlack) {
+		try {
+			simSetTetherReel.invokeExact(world, tetherId, reelRate, (byte) (releaseToSlack ? 1 : 0));
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simSetTetherForceMult(MemorySegment world, int tetherId, float forceMult) {
+		try {
+			simSetTetherForceMult.invokeExact(world, tetherId, forceMult);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
 	public static void simRemoveTether(MemorySegment world, int tetherId) {
 		try {
 			simRemoveTether.invokeExact(world, tetherId);
@@ -1272,6 +1388,14 @@ public final class PhysicsNative {
 	public static int simGetTethers(MemorySegment world, MemorySegment outIds, int maxCount) {
 		try {
 			return (int) simGetTethers.invokeExact(world, outIds, maxCount);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static int simGetTetherLengths(MemorySegment world, MemorySegment outIds, MemorySegment outRestLens, int maxCount) {
+		try {
+			return (int) simGetTetherLengths.invokeExact(world, outIds, outRestLens, maxCount);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}
@@ -1352,6 +1476,56 @@ public final class PhysicsNative {
 	public static int simReadDebrisPoses(MemorySegment world, MemorySegment out, int maxCount) {
 		try {
 			return (int) simReadDebrisPoses.invokeExact(world, out, maxCount);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simSetPerfEnabled(MemorySegment world, boolean enabled) {
+		try {
+			simSetPerfEnabled.invokeExact(world, (byte) (enabled ? 1 : 0));
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static boolean simReadPerfTimings(MemorySegment world, MemorySegment out) {
+		try {
+			return ((byte) simReadPerfTimings.invokeExact(world, out)) != 0;
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simSetWeatherConfig(
+		MemorySegment world,
+		int maxCells,
+		float spawnCooldownScale,
+		float cycloneCooldownSec,
+		float storminessBias,
+		float intensityScale,
+		float windScale
+	) {
+		try {
+			simSetWeatherConfig.invokeExact(
+				world, maxCells, spawnCooldownScale, cycloneCooldownSec,
+				storminessBias, intensityScale, windScale
+			);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static void simSetFarGeography(
+		MemorySegment world,
+		int originX,
+		int originZ,
+		int step,
+		int size,
+		MemorySegment oceanMask
+	) {
+		try {
+			simSetFarGeography.invokeExact(world, originX, originZ, step, size, oceanMask);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}

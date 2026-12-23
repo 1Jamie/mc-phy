@@ -200,6 +200,9 @@ pub struct RegionalWaveGrid {
     pub h: Vec<f32>,
     pub qx: Vec<f32>,
     pub qz: Vec<f32>,
+    pub scratch_h: Vec<f32>,
+    pub scratch_qx: Vec<f32>,
+    pub scratch_qz: Vec<f32>,
     pub bed_y: Vec<f32>,
     /// Per-cell resting surface elevation (supports mountain lakes, rivers, and sea level).
     pub base_surface_y: Vec<f32>,
@@ -277,6 +280,9 @@ impl RegionalWaveGrid {
             h: vec![62.8889; len],
             qx: vec![0.0; len],
             qz: vec![0.0; len],
+            scratch_h: vec![62.8889; len],
+            scratch_qx: vec![0.0; len],
+            scratch_qz: vec![0.0; len],
             bed_y: vec![54.0; len],
             base_surface_y: vec![62.8889; len],
             cell_role: vec![3; len],
@@ -697,6 +703,7 @@ impl RegionalWaveGrid {
             };
             let mut next_cqx = vec![0.0f32; clen];
             let mut next_cqz = vec![0.0f32; clen];
+            let mut next_cmask = vec![0u8; clen];
             for nx in 0..cs {
                 let ox = nx + cdx;
                 if ox < 0 || ox >= cs {
@@ -712,11 +719,13 @@ impl RegionalWaveGrid {
                     next_ch[nidx] = self.coarse_h[oidx];
                     next_cqx[nidx] = self.coarse_qx[oidx];
                     next_cqz[nidx] = self.coarse_qz[oidx];
+                    next_cmask[nidx] = self.coarse_body_mask[oidx];
                 }
             }
             self.coarse_h = next_ch;
             self.coarse_qx = next_cqx;
             self.coarse_qz = next_cqz;
+            self.coarse_body_mask = next_cmask;
             self.coarse_origin_x = new_cox;
             self.coarse_origin_z = new_coz;
         }
@@ -1865,7 +1874,18 @@ impl RegionalWaveGrid {
         sub_dt: f32,
         sea_level: f32,
         weather: &WeatherSystem,
+        sim_time: f32,
+    ) {
+        self.substep_with_parallel(sub_dt, sea_level, weather, sim_time, true);
+    }
+
+    pub fn substep_with_parallel(
+        &mut self,
+        sub_dt: f32,
+        sea_level: f32,
+        weather: &WeatherSystem,
         _sim_time: f32,
+        allow_row_parallel: bool,
     ) {
         if !self.initialized {
             self.h.fill(sea_level);
@@ -2226,304 +2246,658 @@ impl RegionalWaveGrid {
         }
 
         if self.has_fine_water {
-        // 1. Update fine 96x96 horizontal fluxes with depth-dependent shoaling wave speed + wet-upwind check
-        for x in 0..(sx - 1) {
-            for z in 0..(sz - 1) {
-                let idx = self.fine_idx((x) as usize, (z) as usize);
-                let idx_px = self.fine_idx((x + 1) as usize, (z) as usize);
-                let idx_pz = self.fine_idx((x) as usize, (z + 1) as usize);
+            let sx = sx as usize;
+            let sz = sz as usize;
+            let len = sx * sz;
+            if self.scratch_h.len() != len {
+                self.scratch_h.resize(len, 62.8889);
+            }
+            if self.scratch_qx.len() != len {
+                self.scratch_qx.resize(len, 0.0);
+            }
+            if self.scratch_qz.len() != len {
+                self.scratch_qz.resize(len, 0.0);
+            }
 
-                // X flux: zero-flux wall at role == 0; depth-clamped outflow on wet/dry shore transitions
-                if self.cell_role[idx] == 0 || self.cell_role[idx_px] == 0 {
-                    self.qx[idx] = 0.0;
-                } else {
-                    let bar_x = self.bed_y[idx].max(self.bed_y[idx_px]);
-                    let top_x = self.h[idx].max(self.h[idx_px]);
-                    let depth_x = (top_x - bar_x).max(0.0);
-                    let wet_a_x = self.h[idx] > self.bed_y[idx] + 0.002;
-                    let wet_b_x = self.h[idx_px] > self.bed_y[idx_px] + 0.002;
-                    if depth_x <= 0.004 || (!wet_a_x && !wet_b_x) {
-                        self.qx[idx] = 0.0;
-                    } else {
-                        let dh_dx = self.h[idx_px] - self.h[idx];
-                        let upwind_wet = if dh_dx < 0.0 { wet_a_x } else { wet_b_x };
-                        if !upwind_wet {
-                            self.qx[idx] = 0.0;
-                        } else {
-                            let c2 = 4.0 + (DEEP_C2 - 4.0) * ((depth_x - 0.05) / 3.95).clamp(0.0, 1.0);
-                            // Calibrated for 80 substeps/sec: gentle shelf friction so waves roll
-                            // across shallow sandbars and lap onto the beach instead of dying at the shelf edge.
-                            let shoal_damp =
-                                if depth_x < 1.5 { 0.990 + 0.010 * (depth_x / (depth_x + 0.45)).clamp(0.0, 1.0) } else { 1.0 };
-                            let apron_damp = if self.cell_role[idx] == 1 || self.cell_role[idx_px] == 1 {
-                                let s = apron_smoothstep(depth_x);
-                                0.94 + (1.0 - 0.94) * s
-                            } else {
-                                1.0
-                            };
-                            let role_damp_x = if self.cell_role[idx] == 2 || self.cell_role[idx_px] == 2 || self.cell_role[idx] == 1 || self.cell_role[idx_px] == 1 {
-                                if depth_x < 0.25 { 0.88 } else if depth_x < 1.0 { 0.94 } else { 0.985 }
-                            } else if self.land_dist[idx] <= 3 || self.land_dist[idx_px] <= 3 {
-                                0.975
-                            } else {
-                                1.0
-                            };
-                            let mut q = (self.qx[idx] - sub_dt * c2 * dh_dx)
-                                * base_damping
-                                * shoal_damp
-                                * apron_damp
-                                * role_damp_x;
-                            let avail = if q >= 0.0 {
-                                (self.h[idx] - self.bed_y[idx]).max(0.0)
-                            } else {
-                                (self.h[idx_px] - self.bed_y[idx_px]).max(0.0)
-                            };
-                            let max_q = (0.40 * avail) / sub_dt.max(1e-4);
-                            q = q.clamp(-max_q, max_q);
-                            self.qx[idx] = q;
-                        }
-                    }
+            let num_threads = crate::worker_pool().current_num_threads();
+            let _ = allow_row_parallel;
+            // On a 128x128 fine grid with the separable wave table + deep-ocean fast path,
+            // per-substep work is ~0.7 ms — serial beats Rayon fork-join barriers while
+            // multi-cluster fleets still scale cleanly via cluster-level parallelism.
+            let use_parallel_fine = false;
+            let chunk_rows = if use_parallel_fine {
+                ((sx + num_threads - 1) / num_threads).clamp(8, 16)
+            } else {
+                sx
+            };
+            let chunk_elems = chunk_rows * sz;
+
+            let sub_dt_safe = sub_dt.max(1e-4);
+            let sub_dt_deep_c2 = sub_dt * DEEP_C2;
+            let deep_max_q_4m = (0.40 * 4.0) / sub_dt_safe;
+
+            // Precompute separable sin/cos tables for the 4 ambient wave modes once per substep.
+            // Cuts ~65,536 fast_sin calls down to ~1,024 sin_cos calls (zero heap alloc for sx,sz <= 256).
+            struct FineWaveTable {
+                mean_sea: f32,
+                amp_m: f32,
+                amp_1: f32,
+                amp_2: f32,
+                amp_3: f32,
+                c_inv_dx: f32,
+                k_macro_hat: Vec2,
+                k1_hat: Vec2,
+                k2_hat: Vec2,
+                k3_hat: Vec2,
+                sx_sc: Vec<[[f32; 2]; 4]>,
+                sz_sc: Vec<[[f32; 2]; 4]>,
+            }
+            impl FineWaveTable {
+                #[inline]
+                fn waves(&self, x: usize, z: usize) -> (f32, f32, f32, f32) {
+                    let ax = &self.sx_sc[x];
+                    let bz = &self.sz_sc[z];
+                    (
+                        ax[0][0] * bz[0][1] + ax[0][1] * bz[0][0],
+                        ax[1][0] * bz[1][1] + ax[1][1] * bz[1][0],
+                        ax[2][0] * bz[2][1] + ax[2][1] * bz[2][0],
+                        ax[3][0] * bz[3][1] + ax[3][1] * bz[3][0],
+                    )
                 }
-
-                // Z flux
-                if self.cell_role[idx] == 0 || self.cell_role[idx_pz] == 0 {
-                    self.qz[idx] = 0.0;
-                } else {
-                    let bar_z = self.bed_y[idx].max(self.bed_y[idx_pz]);
-                    let top_z = self.h[idx].max(self.h[idx_pz]);
-                    let depth_z = (top_z - bar_z).max(0.0);
-                    let wet_a_z = self.h[idx] > self.bed_y[idx] + 0.002;
-                    let wet_b_z = self.h[idx_pz] > self.bed_y[idx_pz] + 0.002;
-                    if depth_z <= 0.004 || (!wet_a_z && !wet_b_z) {
-                        self.qz[idx] = 0.0;
-                    } else {
-                        let dh_dz = self.h[idx_pz] - self.h[idx];
-                        let upwind_wet = if dh_dz < 0.0 { wet_a_z } else { wet_b_z };
-                        if !upwind_wet {
-                            self.qz[idx] = 0.0;
-                        } else {
-                            let c2 = 4.0 + (DEEP_C2 - 4.0) * ((depth_z - 0.05) / 3.95).clamp(0.0, 1.0);
-                            let shoal_damp =
-                                if depth_z < 1.5 { 0.990 + 0.010 * (depth_z / (depth_z + 0.45)).clamp(0.0, 1.0) } else { 1.0 };
-                            let apron_damp = if self.cell_role[idx] == 1 || self.cell_role[idx_pz] == 1 {
-                                let s = apron_smoothstep(depth_z);
-                                0.94 + (1.0 - 0.94) * s
-                            } else {
-                                1.0
-                            };
-                            let role_damp_z = if self.cell_role[idx] == 2 || self.cell_role[idx_pz] == 2 || self.cell_role[idx] == 1 || self.cell_role[idx_pz] == 1 {
-                                if depth_z < 0.25 { 0.88 } else if depth_z < 1.0 { 0.94 } else { 0.985 }
-                            } else if self.land_dist[idx] <= 3 || self.land_dist[idx_pz] <= 3 {
-                                0.975
-                            } else {
-                                1.0
-                            };
-                            let mut q = (self.qz[idx] - sub_dt * c2 * dh_dz)
-                                * base_damping
-                                * shoal_damp
-                                * apron_damp
-                                * role_damp_z;
-                            let avail = if q >= 0.0 {
-                                (self.h[idx] - self.bed_y[idx]).max(0.0)
-                            } else {
-                                (self.h[idx_pz] - self.bed_y[idx_pz]).max(0.0)
-                            };
-                            let max_q = (0.40 * avail) / sub_dt.max(1e-4);
-                            q = q.clamp(-max_q, max_q);
-                            self.qz[idx] = q;
-                        }
-                    }
+                #[inline]
+                fn fine_h_and_flux(&self, x: usize, z: usize) -> (f32, Vec2) {
+                    let (wm, w1, w2, w3) = self.waves(x, z);
+                    let eta_m = self.amp_m * wm;
+                    let eta_1 = self.amp_1 * w1;
+                    let eta_2 = self.amp_2 * w2;
+                    let eta_3 = self.amp_3 * w3;
+                    let q = self.k_macro_hat * (eta_m * self.c_inv_dx)
+                        + self.k1_hat * (eta_1 * self.c_inv_dx)
+                        + self.k2_hat * (eta_2 * self.c_inv_dx)
+                        + self.k3_hat * (eta_3 * self.c_inv_dx);
+                    (self.mean_sea + eta_m + eta_1 + eta_2 + eta_3, q)
+                }
+                #[inline]
+                fn chop_and_fine_flux(&self, x: usize, z: usize) -> (f32, Vec2) {
+                    let (wm, w1, w2, w3) = self.waves(x, z);
+                    let eta_m = self.amp_m * wm;
+                    let eta_1 = self.amp_1 * w1;
+                    let eta_2 = self.amp_2 * w2;
+                    let eta_3 = self.amp_3 * w3;
+                    let q = self.k_macro_hat * (eta_m * self.c_inv_dx)
+                        + self.k1_hat * (eta_1 * self.c_inv_dx)
+                        + self.k2_hat * (eta_2 * self.c_inv_dx)
+                        + self.k3_hat * (eta_3 * self.c_inv_dx);
+                    (eta_3, q)
                 }
             }
-        }
+            let wave_table = {
+                let mut sx_sc = Vec::with_capacity(sx);
+                let mut sz_sc = Vec::with_capacity(sz);
+                let dx0 = self.origin_x as f32 - ambient.phase_anchor.x;
+                let dz0 = self.origin_z as f32 - ambient.phase_anchor.y;
+                for x in 0..sx {
+                    let rx = dx0 + x as f32;
+                    let (s0, c0) = (ambient.k_macro.x * rx - ambient.phase_macro).sin_cos();
+                    let (s1, c1) = (ambient.k1.x * rx - ambient.phase_1).sin_cos();
+                    let (s2, c2) = (ambient.k2.x * rx - ambient.phase_2).sin_cos();
+                    let (s3, c3) = (ambient.k3.x * rx - ambient.phase_3).sin_cos();
+                    sx_sc.push([[s0, c0], [s1, c1], [s2, c2], [s3, c3]]);
+                }
+                for z in 0..sz {
+                    let rz = dz0 + z as f32;
+                    let (s0, c0) = (ambient.k_macro.y * rz).sin_cos();
+                    let (s1, c1) = (ambient.k1.y * rz).sin_cos();
+                    let (s2, c2) = (ambient.k2.y * rz).sin_cos();
+                    let (s3, c3) = (ambient.k3.y * rz).sin_cos();
+                    sz_sc.push([[s0, c0], [s1, c1], [s2, c2], [s3, c3]]);
+                }
+                let amp = ambient.swell_amp * 0.75;
+                FineWaveTable {
+                    mean_sea: ambient.mean_sea,
+                    amp_m: ambient.swell_amp * 0.45,
+                    amp_1: amp * 0.68,
+                    amp_2: amp * 0.32,
+                    amp_3: ambient.swell_amp * ambient.chop_weight * 0.45,
+                    c_inv_dx: DEEP_WAVE_SPEED,
+                    k_macro_hat: ambient.k_macro_hat,
+                    k1_hat: ambient.k1_hat,
+                    k2_hat: ambient.k2_hat,
+                    k3_hat: ambient.k3_hat,
+                    sx_sc,
+                    sz_sc,
+                }
+            };
 
-        // 2. Continuity update on fine 96x96 grid, nested directly into macro ocean height at its border
-        for x in 0..sx {
-            for z in 0..sz {
-                let idx = self.fine_idx((x) as usize, (z) as usize);
-                let edge_dist = x.min(sx - 1 - x).min(z).min(sz - 1 - z);
+            let run_fine_passes = |this: &mut Self| {
+                // 1. Update fine horizontal fluxes with depth-dependent shoaling wave speed + wet-upwind check
+                {
+                    let h = &this.h;
+                    let bed_y = &this.bed_y;
+                    let cell_role = &this.cell_role;
+                    let land_dist = &this.land_dist;
+                    let active_elems = (sx - 1) * sz;
 
-                let wx = (self.origin_x + x as i32) as f32;
-                let wz = (self.origin_z + z as i32) as f32;
-                let p = Vec2::new(wx, wz);
+                    let update_flux_row = |x: usize, qx_row: &mut [f32], qz_row: &mut [f32]| {
+                        let row_base = x * sz;
+                        for z in 0..(sz - 1) {
+                            let idx = row_base + z;
+                            let idx_px = idx + sz;
+                            let idx_pz = idx + 1;
+                            let r0 = cell_role[idx];
+                            let h0 = h[idx];
+                            let b0 = bed_y[idx];
+                            let ld0 = land_dist[idx];
 
-                let role = self.cell_role[idx];
-                let base_y = self.base_surface_y[idx];
-                let local_mean = base_y + surge;
-
-                if role == 0 {
-                    self.h[idx] = self.bed_y[idx];
-                    self.qx[idx] = 0.0;
-                    self.qz[idx] = 0.0;
-                } else if (role == 3 && edge_dist <= 1) || ((role == 2 || role == 4) && edge_dist == 0) || (role != 2 && role != 3 && role != 4 && edge_dist <= 1) {
-                    if role == 3 && self.bed_y[idx] < local_mean {
-                        let (chop, target_q) = ambient.chop_and_fine_flux(p, 1.0);
-                        let macro_h = self.sample_coarse_bilinear(wx, wz, base_y) + chop;
-                        self.h[idx] = macro_h.max(self.bed_y[idx]);
-                        self.qx[idx] = target_q.x;
-                        self.qz[idx] = target_q.y;
-                    } else if role == 2 || role == 4 {
-                        self.h[idx] = base_y.max(self.bed_y[idx]);
-                        self.qx[idx] = 0.0;
-                        self.qz[idx] = 0.0;
-                    } else {
-                        self.h[idx] = self.bed_y[idx] - 0.08;
-                        self.qx[idx] = 0.0;
-                        self.qz[idx] = 0.0;
-                    }
-                } else {
-                    let idx_mx = self.fine_idx((x - 1) as usize, (z) as usize);
-                    let idx_mz = self.fine_idx((x) as usize, (z - 1) as usize);
-                    let div_q = (self.qx[idx] - self.qx[idx_mx]) + (self.qz[idx] - self.qz[idx_mz]);
-                    let mut h_new = self.h[idx] - sub_dt * div_q;
-
-                    // One-way macro->fine nesting: the outer 5-cell sponge of the fine grid
-                    // relaxes (h, q) smoothly to the coarse ocean + fine chop so incoming swells
-                    // enter cleanly and outgoing waves don't reflect off the boundary.
-                    if edge_dist <= 5 && role == 3 && self.bed_y[idx] < local_mean {
-                        let (chop, target_q) = ambient.chop_and_fine_flux(p, 1.0);
-                        let macro_h = self.sample_coarse_bilinear(wx, wz, base_y) + chop;
-                        let sponge = 0.16 * (6 - edge_dist) as f32;
-                        let rate = (sponge * sub_dt * 8.0).min(0.55);
-                        h_new += (macro_h - h_new) * rate;
-                        self.qx[idx] += (target_q.x - self.qx[idx]) * rate;
-                        self.qz[idx] += (target_q.y - self.qz[idx]) * rate;
-                    } else if edge_dist <= 5 && (role == 2 || role == 4) {
-                        let sponge = 0.16 * (6 - edge_dist) as f32;
-                        let rate = (sponge * sub_dt * 8.0).min(0.55);
-                        let target_h = base_y.max(self.bed_y[idx]);
-                        h_new += (target_h - h_new) * rate;
-                        self.qx[idx] *= 1.0 - rate;
-                        self.qz[idx] *= 1.0 - rate;
-                    } else if role == 3 && self.bed_y[idx] < base_y - 2.0 {
-                        // Deep open ocean gently couples (h, q) far from land; within 4..14 blocks
-                        // of islands/breakwaters/shores it stays PDE-driven for real wave shadows.
-                        let harbor_w = ((self.land_dist[idx] as f32 - 4.0) / 10.0).clamp(0.0, 1.0);
-                        if harbor_w > 0.001 {
-                            let depth_w = ((base_y - self.bed_y[idx]) - 2.0).max(0.0);
-                            let w = (depth_w / 2.5).clamp(0.0, 1.0) * harbor_w;
-                            let (target, target_q) = ambient.fine_h_and_flux(p, 1.0);
-                            let rate = (w * 0.65 * sub_dt).min(0.12);
-                            h_new += (target - h_new) * rate;
-                            self.qx[idx] += (target_q.x - self.qx[idx]) * rate;
-                            self.qz[idx] += (target_q.y - self.qz[idx]) * rate;
-                        }
-                    } else if role == 4 {
-                        // River: ripples advected along downstream flow; absorbs ocean swells at estuary
-                        let rp = p - self.phase_anchor;
-                        let flow = Vec2::new(self.river_flow_x[idx], self.river_flow_z[idx]);
-                        let k_river = if flow.length_squared() > 0.1 { flow * 0.65 } else { k1 * 2.2 };
-                        let ripple_amp = 0.02 + rain_level * 0.03 + thunder_level * 0.03;
-                        let target = base_y + ripple_amp * (k_river.dot(rp) - self.phase_1 * 1.5).sin();
-                        h_new += (target - h_new) * (0.60 * sub_dt).min(0.18);
-                    }
-
-                    // Shallow-water wave breaking dissipation: steep crests in shallow water
-                    // break instead of bouncing back out to sea as choppy standing waves.
-                    let bed = self.bed_y[idx];
-                    if role == 2 {
-                        // Bounded external inflow from elevated vanilla streams (role == 0, water_present >= 1)
-                        let idx_px = self.fine_idx((x + 1) as usize, z as usize);
-                        let idx_pz = self.fine_idx(x as usize, (z + 1) as usize);
-                        for v in [idx_mx, idx_px, idx_mz, idx_pz] {
-                            let wp = self.water_present[v];
-                            if self.cell_role[v] == 0
-                                && (wp == 1 || wp == 2)
-                                && self.base_surface_y[v] > h_new + 0.35
+                            // X flux: zero-flux wall at role == 0; depth-clamped outflow on wet/dry shore transitions
+                            let rx = cell_role[idx_px];
+                            let hx = h[idx_px];
+                            let bx = bed_y[idx_px];
+                            if r0 == 3 && rx == 3 && ld0 > 3 && land_dist[idx_px] > 3
+                                && h0 > b0 + 4.0 && hx > bx + 4.0
                             {
-                                let weir_head = if self.has_open_spout[idx] { 0.12 } else { 0.0 };
-                                let cap_y = (self.basin_spill_y[idx] + weir_head).min(self.base_surface_y[v]);
-                                let band = if self.has_open_spout[idx] { 0.12 } else { 0.04 };
-                                let taper = ((cap_y - h_new) / band).clamp(0.0, 1.0);
-                                if taper > 0.0 {
-                                    let inflow = (0.5 * sub_dt * taper).min((cap_y - h_new).max(0.0));
-                                    h_new += inflow;
-                                    self.external_inflow_vol += inflow;
+                                let mut q = (qx_row[z] - sub_dt_deep_c2 * (hx - h0)) * base_damping;
+                                if q.abs() > deep_max_q_4m {
+                                    let avail = if q >= 0.0 { h0 - b0 } else { hx - bx };
+                                    let max_q = (0.40 * avail) / sub_dt_safe;
+                                    q = q.clamp(-max_q, max_q);
                                 }
-                                break;
-                            }
-                        }
-                    }
-                    let depth = (h_new - bed).max(0.0);
-                    if role == 3 && depth > 0.05 && depth < 1.8 {
-                        let crest = (h_new - local_mean).max(0.0);
-                        let break_limit = 0.55 * depth;
-                        if crest > break_limit {
-                            h_new -= (crest - break_limit) * (1.8 * sub_dt).min(0.25);
-                        }
-                    }
-                    let static_depth = (base_y - bed).max(0.0);
-                    if (role == 3 || role == 4) && static_depth < 1.0 {
-                        h_new = base_y + (h_new - base_y) * static_depth;
-                    }
-
-                    // Damped sub-surface apron + 5-sided cup volume-fill latch (coastal only)
-                    // vs. volume-conserving channel/spout apron (basin-connected)
-                    let cap = (local_mean + 3.2).max(bed);
-                    if role == 1 {
-                        let apron_rest = bed - 0.08;
-                        if self.is_coastal_apron[idx] {
-                            let spill = self.spill_y[idx];
-                            let is_cup = spill >= bed + 0.25;
-                            if is_cup {
-                                let margin = 0.03;
-                                if h_new > spill + margin {
-                                    let over = h_new - (spill + margin);
-                                    self.cup_fill_vol[idx] =
-                                        (self.cup_fill_vol[idx] + over * sub_dt * 1.5).min(spill - bed);
-                                    if self.cup_fill_vol[idx] > 0.02 {
-                                        self.trapped_y[idx] =
-                                            self.trapped_y[idx].max((bed + self.cup_fill_vol[idx]).min(spill));
+                                qx_row[z] = q;
+                            } else if r0 == 0 || rx == 0 {
+                                qx_row[z] = 0.0;
+                            } else {
+                                let bar_x = b0.max(bx);
+                                let top_x = h0.max(hx);
+                                let depth_x = (top_x - bar_x).max(0.0);
+                                let wet_a_x = h0 > b0 + 0.002;
+                                let wet_b_x = hx > bx + 0.002;
+                                if depth_x <= 0.004 || (!wet_a_x && !wet_b_x) {
+                                    qx_row[z] = 0.0;
+                                } else {
+                                    let dh_dx = hx - h0;
+                                    let upwind_wet = if dh_dx < 0.0 { wet_a_x } else { wet_b_x };
+                                    if !upwind_wet {
+                                        qx_row[z] = 0.0;
+                                    } else {
+                                        let c2 = 4.0 + (DEEP_C2 - 4.0) * ((depth_x - 0.05) / 3.95).clamp(0.0, 1.0);
+                                        let shoal_damp = if depth_x < 1.5 {
+                                            0.990 + 0.010 * (depth_x / (depth_x + 0.45)).clamp(0.0, 1.0)
+                                        } else {
+                                            1.0
+                                        };
+                                        let apron_damp = if r0 == 1 || rx == 1 {
+                                            let s = apron_smoothstep(depth_x);
+                                            0.94 + (1.0 - 0.94) * s
+                                        } else {
+                                            1.0
+                                        };
+                                        let role_damp_x = if r0 == 2 || rx == 2 || r0 == 1 || rx == 1 {
+                                            if depth_x < 0.25 {
+                                                0.88
+                                            } else if depth_x < 1.0 {
+                                                0.94
+                                            } else {
+                                                0.985
+                                            }
+                                        } else if ld0 <= 3 || land_dist[idx_px] <= 3 {
+                                            0.975
+                                        } else {
+                                            1.0
+                                        };
+                                        let mut q = (qx_row[z] - sub_dt * c2 * dh_dx)
+                                            * base_damping
+                                            * shoal_damp
+                                            * apron_damp
+                                            * role_damp_x;
+                                        let avail = if q >= 0.0 {
+                                            (h0 - b0).max(0.0)
+                                        } else {
+                                            (hx - bx).max(0.0)
+                                        };
+                                        let max_q = (0.40 * avail) / sub_dt_safe;
+                                        q = q.clamp(-max_q, max_q);
+                                        qx_row[z] = q;
                                     }
                                 }
-                                self.trapped_y[idx] = self.trapped_y[idx].clamp(bed, spill);
-                                let trap = self.trapped_y[idx];
-                                if trap > bed + 0.005 {
-                                    self.h[idx] = h_new.max(trap).min(cap);
-                                } else {
-                                    let s = apron_smoothstep((h_new - bed).max(0.0));
-                                    let damp_rate = (2.8 * sub_dt).min(0.25) * (1.0 - s);
-                                    h_new += (apron_rest - h_new) * damp_rate;
-                                    self.h[idx] = h_new.max(apron_rest).min(cap);
+                            }
+
+                            // Z flux
+                            let rz = cell_role[idx_pz];
+                            let hz = h[idx_pz];
+                            let bz = bed_y[idx_pz];
+                            if r0 == 3 && rz == 3 && ld0 > 3 && land_dist[idx_pz] > 3
+                                && h0 > b0 + 4.0 && hz > bz + 4.0
+                            {
+                                let mut q = (qz_row[z] - sub_dt_deep_c2 * (hz - h0)) * base_damping;
+                                if q.abs() > deep_max_q_4m {
+                                    let avail = if q >= 0.0 { h0 - b0 } else { hz - bz };
+                                    let max_q = (0.40 * avail) / sub_dt_safe;
+                                    q = q.clamp(-max_q, max_q);
                                 }
+                                qz_row[z] = q;
+                            } else if r0 == 0 || rz == 0 {
+                                qz_row[z] = 0.0;
                             } else {
-                                self.trapped_y[idx] = bed;
-                                self.cup_fill_vol[idx] = 0.0;
-                                let s = apron_smoothstep((h_new - bed).max(0.0));
-                                let damp_rate = (2.8 * sub_dt).min(0.25) * (1.0 - s);
-                                h_new += (apron_rest - h_new) * damp_rate;
-                                self.h[idx] = h_new.max(apron_rest).min(cap);
-                            }
-                        } else {
-                            self.trapped_y[idx] = bed;
-                            self.cup_fill_vol[idx] = 0.0;
-                            if self.is_spout_edge[idx] && h_new > bed + 0.05 {
-                                let drain = (h_new - (bed + 0.05)) * (2.0 * sub_dt).min(0.5);
-                                h_new -= drain;
-                                self.external_outflow_vol += drain;
-                            }
-                            // Only damp to bed when film thickness is negligible and no wet neighbor/inflow feeds this cell.
-                            let film = h_new - bed;
-                            if film < 0.02 && div_q >= -1e-4 {
-                                let idx_px = self.fine_idx((x + 1) as usize, z as usize);
-                                let idx_pz = self.fine_idx(x as usize, (z + 1) as usize);
-                                let has_wet_nbr = [idx_mx, idx_px, idx_mz, idx_pz]
-                                    .into_iter()
-                                    .any(|n| self.cell_role[n] >= 1 && self.h[n] > self.bed_y[n] + 0.02);
-                                if !has_wet_nbr {
-                                    let s = apron_smoothstep(film.max(0.0));
-                                    let damp_rate = (2.8 * sub_dt).min(0.25) * (1.0 - s);
-                                    h_new += (bed - h_new) * damp_rate;
+                                let bar_z = b0.max(bz);
+                                let top_z = h0.max(hz);
+                                let depth_z = (top_z - bar_z).max(0.0);
+                                let wet_a_z = h0 > b0 + 0.002;
+                                let wet_b_z = hz > bz + 0.002;
+                                if depth_z <= 0.004 || (!wet_a_z && !wet_b_z) {
+                                    qz_row[z] = 0.0;
+                                } else {
+                                    let dh_dz = hz - h0;
+                                    let upwind_wet = if dh_dz < 0.0 { wet_a_z } else { wet_b_z };
+                                    if !upwind_wet {
+                                        qz_row[z] = 0.0;
+                                    } else {
+                                        let c2 = 4.0 + (DEEP_C2 - 4.0) * ((depth_z - 0.05) / 3.95).clamp(0.0, 1.0);
+                                        let shoal_damp = if depth_z < 1.5 {
+                                            0.990 + 0.010 * (depth_z / (depth_z + 0.45)).clamp(0.0, 1.0)
+                                        } else {
+                                            1.0
+                                        };
+                                        let apron_damp = if r0 == 1 || rz == 1 {
+                                            let s = apron_smoothstep(depth_z);
+                                            0.94 + (1.0 - 0.94) * s
+                                        } else {
+                                            1.0
+                                        };
+                                        let role_damp_z = if r0 == 2 || rz == 2 || r0 == 1 || rz == 1 {
+                                            if depth_z < 0.25 {
+                                                0.88
+                                            } else if depth_z < 1.0 {
+                                                0.94
+                                            } else {
+                                                0.985
+                                            }
+                                        } else if ld0 <= 3 || land_dist[idx_pz] <= 3 {
+                                            0.975
+                                        } else {
+                                            1.0
+                                        };
+                                        let mut q = (qz_row[z] - sub_dt * c2 * dh_dz)
+                                            * base_damping
+                                            * shoal_damp
+                                            * apron_damp
+                                            * role_damp_z;
+                                        let avail = if q >= 0.0 {
+                                            (h0 - b0).max(0.0)
+                                        } else {
+                                            (hz - bz).max(0.0)
+                                        };
+                                        let max_q = (0.40 * avail) / sub_dt_safe;
+                                        q = q.clamp(-max_q, max_q);
+                                        qz_row[z] = q;
+                                    }
                                 }
                             }
-                            self.h[idx] = h_new.max(bed).min(cap);
                         }
+                    };
+
+                    if use_parallel_fine {
+                        use rayon::prelude::*;
+                        this.qx[..active_elems]
+                            .par_chunks_mut(chunk_elems)
+                            .zip(this.qz[..active_elems].par_chunks_mut(chunk_elems))
+                            .enumerate()
+                            .for_each(|(chunk_idx, (qx_chunk, qz_chunk))| {
+                                let x_start = chunk_idx * chunk_rows;
+                                let rows = qx_chunk.len() / sz;
+                                for local_x in 0..rows {
+                                    let off = local_x * sz;
+                                    update_flux_row(
+                                        x_start + local_x,
+                                        &mut qx_chunk[off..off + sz],
+                                        &mut qz_chunk[off..off + sz],
+                                    );
+                                }
+                            });
                     } else {
-                        self.h[idx] = h_new.max(bed).min(cap);
+                        for x in 0..(sx - 1) {
+                            let off = x * sz;
+                            update_flux_row(
+                                x,
+                                &mut this.qx[off..off + sz],
+                                &mut this.qz[off..off + sz],
+                            );
+                        }
                     }
                 }
+
+                // 2. Continuity update on fine grid using double-buffered outputs (scratch_h/qx/qz)
+                // so Pass 2 is completely data-race-free and bit-exact deterministic across thread counts.
+                let (inflow_sum, outflow_sum) = {
+                    let h_prev = &this.h;
+                    let qx_prev = &this.qx;
+                    let qz_prev = &this.qz;
+                    let bed_y = &this.bed_y;
+                    let base_surface_y = &this.base_surface_y;
+                    let cell_role = &this.cell_role;
+                    let water_present = &this.water_present;
+                    let spill_y = &this.spill_y;
+                    let is_coastal_apron = &this.is_coastal_apron;
+                    let is_spout_edge = &this.is_spout_edge;
+                    let basin_spill_y = &this.basin_spill_y;
+                    let has_open_spout = &this.has_open_spout;
+                    let land_dist = &this.land_dist;
+                    let river_flow_x = &this.river_flow_x;
+                    let river_flow_z = &this.river_flow_z;
+                    let origin_x = this.origin_x;
+                    let origin_z = this.origin_z;
+                    let phase_anchor = this.phase_anchor;
+                    let phase_1 = this.phase_1;
+                    let initialized = this.initialized;
+                    let has_coarse_water = this.has_coarse_water;
+                    let coarse_origin_x = this.coarse_origin_x;
+                    let coarse_origin_z = this.coarse_origin_z;
+                    let coarse_h = &this.coarse_h;
+                    let coarse_bed_y = &this.coarse_bed_y;
+                    let coarse_body_mask = &this.coarse_body_mask;
+
+                    let sample_coarse = |world_x: f32, world_z: f32, fallback: f32| -> f32 {
+                        if !initialized || !has_coarse_water {
+                            return fallback;
+                        }
+                        let step = COARSE_STEP as f32;
+                        let fx = (world_x - coarse_origin_x as f32 - step * 0.5) / step;
+                        let fz = (world_z - coarse_origin_z as f32 - step * 0.5) / step;
+                        let cs = COARSE_SIZE as i32;
+                        let x0 = (fx.floor() as i32).clamp(0, cs - 2);
+                        let z0 = (fz.floor() as i32).clamp(0, cs - 2);
+                        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+                        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+
+                        let i00 = Self::coarse_idx(x0 as usize, z0 as usize);
+                        let i10 = Self::coarse_idx((x0 + 1) as usize, z0 as usize);
+                        let i01 = Self::coarse_idx(x0 as usize, (z0 + 1) as usize);
+                        let i11 = Self::coarse_idx((x0 + 1) as usize, (z0 + 1) as usize);
+
+                        let sample = |i: usize| -> f32 {
+                            if coarse_body_mask[i] != 0 {
+                                coarse_h[i].max(coarse_bed_y[i])
+                            } else {
+                                fallback
+                            }
+                        };
+                        let h00 = sample(i00);
+                        let h10 = sample(i10);
+                        let h01 = sample(i01);
+                        let h11 = sample(i11);
+                        let hx0 = h00 + (h10 - h00) * tx;
+                        let hx1 = h01 + (h11 - h01) * tx;
+                        hx0 + (hx1 - hx0) * tz
+                    };
+
+                    let update_continuity_row = |x: usize,
+                                                 h_out: &mut [f32],
+                                                 qx_out: &mut [f32],
+                                                 qz_out: &mut [f32],
+                                                 trapped_out: &mut [f32],
+                                                 cup_out: &mut [f32]|
+                     -> (f32, f32) {
+                        let mut row_inflow = 0.0f32;
+                        let mut row_outflow = 0.0f32;
+                        let row_base = x * sz;
+                        let wx = (origin_x + x as i32) as f32;
+                        let edge_x = x.min(sx - 1 - x);
+
+                        for z in 0..sz {
+                            let idx = row_base + z;
+                            let edge_dist = edge_x.min(z).min(sz - 1 - z);
+
+                            let wz = (origin_z + z as i32) as f32;
+                            let p = Vec2::new(wx, wz);
+
+                            let role = cell_role[idx];
+                            let base_y = base_surface_y[idx];
+                            let local_mean = base_y + surge;
+
+                            if role == 0 {
+                                h_out[z] = bed_y[idx];
+                                qx_out[z] = 0.0;
+                                qz_out[z] = 0.0;
+                            } else if (role == 3 && edge_dist <= 1)
+                                || ((role == 2 || role == 4) && edge_dist == 0)
+                                || (role != 2 && role != 3 && role != 4 && edge_dist <= 1)
+                            {
+                                if role == 3 && bed_y[idx] < local_mean {
+                                    let (chop, target_q) = wave_table.chop_and_fine_flux(x, z);
+                                    let macro_h = sample_coarse(wx, wz, base_y) + chop;
+                                    h_out[z] = macro_h.max(bed_y[idx]);
+                                    qx_out[z] = target_q.x;
+                                    qz_out[z] = target_q.y;
+                                } else if role == 2 || role == 4 {
+                                    h_out[z] = base_y.max(bed_y[idx]);
+                                    qx_out[z] = 0.0;
+                                    qz_out[z] = 0.0;
+                                } else {
+                                    h_out[z] = bed_y[idx] - 0.08;
+                                    qx_out[z] = 0.0;
+                                    qz_out[z] = 0.0;
+                                }
+                            } else {
+                                let idx_mx = idx - sz;
+                                let idx_mz = idx - 1;
+                                let mut qx_val = qx_prev[idx];
+                                let mut qz_val = qz_prev[idx];
+                                let div_q = (qx_val - qx_prev[idx_mx]) + (qz_val - qz_prev[idx_mz]);
+                                let mut h_new = h_prev[idx] - sub_dt * div_q;
+
+                                // One-way macro->fine nesting sponge
+                                if edge_dist <= 5 && role == 3 && bed_y[idx] < local_mean {
+                                    let (chop, target_q) = wave_table.chop_and_fine_flux(x, z);
+                                    let macro_h = sample_coarse(wx, wz, base_y) + chop;
+                                    let sponge = 0.16 * (6 - edge_dist) as f32;
+                                    let rate = (sponge * sub_dt * 8.0).min(0.55);
+                                    h_new += (macro_h - h_new) * rate;
+                                    qx_val += (target_q.x - qx_val) * rate;
+                                    qz_val += (target_q.y - qz_val) * rate;
+                                } else if edge_dist <= 5 && (role == 2 || role == 4) {
+                                    let sponge = 0.16 * (6 - edge_dist) as f32;
+                                    let rate = (sponge * sub_dt * 8.0).min(0.55);
+                                    let target_h = base_y.max(bed_y[idx]);
+                                    h_new += (target_h - h_new) * rate;
+                                    qx_val *= 1.0 - rate;
+                                    qz_val *= 1.0 - rate;
+                                } else if role == 3 && bed_y[idx] < base_y - 2.0 {
+                                    let harbor_w = ((land_dist[idx] as f32 - 4.0) / 10.0).clamp(0.0, 1.0);
+                                    if harbor_w > 0.001 {
+                                        let depth_w = ((base_y - bed_y[idx]) - 2.0).max(0.0);
+                                        let w = (depth_w / 2.5).clamp(0.0, 1.0) * harbor_w;
+                                        let (target, target_q) = wave_table.fine_h_and_flux(x, z);
+                                        let rate = (w * 0.65 * sub_dt).min(0.12);
+                                        h_new += (target - h_new) * rate;
+                                        qx_val += (target_q.x - qx_val) * rate;
+                                        qz_val += (target_q.y - qz_val) * rate;
+                                    }
+                                } else if role == 4 {
+                                    let rp = p - phase_anchor;
+                                    let flow = Vec2::new(river_flow_x[idx], river_flow_z[idx]);
+                                    let k_river = if flow.length_squared() > 0.1 {
+                                        flow * 0.65
+                                    } else {
+                                        k1 * 2.2
+                                    };
+                                    let ripple_amp = 0.02 + rain_level * 0.03 + thunder_level * 0.03;
+                                    let target = base_y + ripple_amp * (k_river.dot(rp) - phase_1 * 1.5).sin();
+                                    h_new += (target - h_new) * (0.60 * sub_dt).min(0.18);
+                                }
+
+                                let bed = bed_y[idx];
+                                if role == 2 {
+                                    let idx_px = idx + sz;
+                                    let idx_pz = idx + 1;
+                                    for v in [idx_mx, idx_px, idx_mz, idx_pz] {
+                                        let wp = water_present[v];
+                                        if cell_role[v] == 0
+                                            && (wp == 1 || wp == 2)
+                                            && base_surface_y[v] > h_new + 0.35
+                                        {
+                                            let weir_head = if has_open_spout[idx] { 0.12 } else { 0.0 };
+                                            let cap_y = (basin_spill_y[idx] + weir_head).min(base_surface_y[v]);
+                                            let band = if has_open_spout[idx] { 0.12 } else { 0.04 };
+                                            let taper = ((cap_y - h_new) / band).clamp(0.0, 1.0);
+                                            if taper > 0.0 {
+                                                let inflow = (0.5 * sub_dt * taper).min((cap_y - h_new).max(0.0));
+                                                h_new += inflow;
+                                                row_inflow += inflow;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                let depth = (h_new - bed).max(0.0);
+                                if role == 3 && depth > 0.05 && depth < 1.8 {
+                                    let crest = (h_new - local_mean).max(0.0);
+                                    let break_limit = 0.55 * depth;
+                                    if crest > break_limit {
+                                        h_new -= (crest - break_limit) * (1.8 * sub_dt).min(0.25);
+                                    }
+                                }
+                                let static_depth = (base_y - bed).max(0.0);
+                                if (role == 3 || role == 4) && static_depth < 1.0 {
+                                    h_new = base_y + (h_new - base_y) * static_depth;
+                                }
+
+                                let cap = (local_mean + 3.2).max(bed);
+                                if role == 1 {
+                                    let apron_rest = bed - 0.08;
+                                    if is_coastal_apron[idx] {
+                                        let spill = spill_y[idx];
+                                        let is_cup = spill >= bed + 0.25;
+                                        if is_cup {
+                                            let margin = 0.03;
+                                            if h_new > spill + margin {
+                                                let over = h_new - (spill + margin);
+                                                cup_out[z] =
+                                                    (cup_out[z] + over * sub_dt * 1.5).min(spill - bed);
+                                                if cup_out[z] > 0.02 {
+                                                    trapped_out[z] = trapped_out[z]
+                                                        .max((bed + cup_out[z]).min(spill));
+                                                }
+                                            }
+                                            trapped_out[z] = trapped_out[z].clamp(bed, spill);
+                                            let trap = trapped_out[z];
+                                            if trap > bed + 0.005 {
+                                                h_out[z] = h_new.max(trap).min(cap);
+                                            } else {
+                                                let s = apron_smoothstep((h_new - bed).max(0.0));
+                                                let damp_rate = (2.8 * sub_dt).min(0.25) * (1.0 - s);
+                                                h_new += (apron_rest - h_new) * damp_rate;
+                                                h_out[z] = h_new.max(apron_rest).min(cap);
+                                            }
+                                        } else {
+                                            trapped_out[z] = bed;
+                                            cup_out[z] = 0.0;
+                                            let s = apron_smoothstep((h_new - bed).max(0.0));
+                                            let damp_rate = (2.8 * sub_dt).min(0.25) * (1.0 - s);
+                                            h_new += (apron_rest - h_new) * damp_rate;
+                                            h_out[z] = h_new.max(apron_rest).min(cap);
+                                        }
+                                    } else {
+                                        trapped_out[z] = bed;
+                                        cup_out[z] = 0.0;
+                                        if is_spout_edge[idx] && h_new > bed + 0.05 {
+                                            let drain = (h_new - (bed + 0.05)) * (2.0 * sub_dt).min(0.5);
+                                            h_new -= drain;
+                                            row_outflow += drain;
+                                        }
+                                        let film = h_new - bed;
+                                        if film < 0.02 && div_q >= -1e-4 {
+                                            let idx_px = idx + sz;
+                                            let idx_pz = idx + 1;
+                                            let has_wet_nbr = [idx_mx, idx_px, idx_mz, idx_pz]
+                                                .into_iter()
+                                                .any(|n| cell_role[n] >= 1 && h_prev[n] > bed_y[n] + 0.02);
+                                            if !has_wet_nbr {
+                                                let s = apron_smoothstep(film.max(0.0));
+                                                let damp_rate = (2.8 * sub_dt).min(0.25) * (1.0 - s);
+                                                h_new += (bed - h_new) * damp_rate;
+                                            }
+                                        }
+                                        h_out[z] = h_new.max(bed).min(cap);
+                                    }
+                                } else {
+                                    h_out[z] = h_new.max(bed).min(cap);
+                                }
+                                qx_out[z] = qx_val;
+                                qz_out[z] = qz_val;
+                            }
+                        }
+                        (row_inflow, row_outflow)
+                    };
+
+                    if use_parallel_fine {
+                        use rayon::prelude::*;
+                        let partial_vols: Vec<(f32, f32)> = this
+                            .scratch_h
+                            .par_chunks_mut(chunk_elems)
+                            .zip(this.scratch_qx.par_chunks_mut(chunk_elems))
+                            .zip(this.scratch_qz.par_chunks_mut(chunk_elems))
+                            .zip(this.trapped_y.par_chunks_mut(chunk_elems))
+                            .zip(this.cup_fill_vol.par_chunks_mut(chunk_elems))
+                            .enumerate()
+                            .map(|(chunk_idx, ((((h_chunk, qx_chunk), qz_chunk), tr_chunk), cu_chunk))| {
+                                let x_start = chunk_idx * chunk_rows;
+                                let rows = h_chunk.len() / sz;
+                                let mut c_in = 0.0f32;
+                                let mut c_out = 0.0f32;
+                                for local_x in 0..rows {
+                                    let off = local_x * sz;
+                                    let (ri, ro) = update_continuity_row(
+                                        x_start + local_x,
+                                        &mut h_chunk[off..off + sz],
+                                        &mut qx_chunk[off..off + sz],
+                                        &mut qz_chunk[off..off + sz],
+                                        &mut tr_chunk[off..off + sz],
+                                        &mut cu_chunk[off..off + sz],
+                                    );
+                                    c_in += ri;
+                                    c_out += ro;
+                                }
+                                (c_in, c_out)
+                            })
+                            .collect();
+                        let mut tot_in = 0.0f32;
+                        let mut tot_out = 0.0f32;
+                        for (ci, co) in partial_vols {
+                            tot_in += ci;
+                            tot_out += co;
+                        }
+                        (tot_in, tot_out)
+                    } else {
+                        let mut tot_in = 0.0f32;
+                        let mut tot_out = 0.0f32;
+                        for x in 0..sx {
+                            let off = x * sz;
+                            let (ri, ro) = update_continuity_row(
+                                x,
+                                &mut this.scratch_h[off..off + sz],
+                                &mut this.scratch_qx[off..off + sz],
+                                &mut this.scratch_qz[off..off + sz],
+                                &mut this.trapped_y[off..off + sz],
+                                &mut this.cup_fill_vol[off..off + sz],
+                            );
+                            tot_in += ri;
+                            tot_out += ro;
+                        }
+                        (tot_in, tot_out)
+                    }
+                };
+
+                this.external_inflow_vol += inflow_sum;
+                this.external_outflow_vol += outflow_sum;
+                std::mem::swap(&mut this.h, &mut this.scratch_h);
+                std::mem::swap(&mut this.qx, &mut this.scratch_qx);
+                std::mem::swap(&mut this.qz, &mut this.scratch_qz);
+            };
+
+            if use_parallel_fine && rayon::current_thread_index().is_none() {
+                crate::worker_pool().install(|| run_fine_passes(self));
+            } else {
+                run_fine_passes(self);
             }
-        }
         }
     }
 }
@@ -2769,9 +3143,9 @@ impl RegionalWaterManager {
         fallback
     }
 
-    /// Returns true if `(world_x, world_z)` is over open ocean on the Macro grid
-    /// (or outside any scanned cluster, defaulting to open ocean).
-    pub fn is_open_ocean(&self, world_x: f32, world_z: f32) -> bool {
+    /// Returns `Some(true/false)` if `(world_x, world_z)` is covered by a scanned cluster's Macro grid,
+    /// or `None` when outside all scanned clusters.
+    pub fn is_open_ocean_opt(&self, world_x: f32, world_z: f32) -> Option<bool> {
         let ix = world_x.floor() as i32;
         let iz = world_z.floor() as i32;
         for grid in &self.clusters {
@@ -2779,10 +3153,16 @@ impl RegionalWaterManager {
             let mz = (iz - grid.macro_origin_z).div_euclid(MACRO_STEP);
             if mx >= 0 && mz >= 0 && (mx as usize) < MACRO_SIZE && (mz as usize) < MACRO_SIZE {
                 let idx = RegionalWaveGrid::macro_idx(mx as usize, mz as usize);
-                return grid.macro_body_mask[idx] == 2;
+                return Some(grid.macro_body_mask[idx] == 2);
             }
         }
-        true
+        None
+    }
+
+    /// Returns true if `(world_x, world_z)` is over open ocean on the Macro grid
+    /// (or outside any scanned cluster, defaulting to open ocean).
+    pub fn is_open_ocean(&self, world_x: f32, world_z: f32) -> bool {
+        self.is_open_ocean_opt(world_x, world_z).unwrap_or(true)
     }
 
     pub fn substep(
@@ -2792,16 +3172,24 @@ impl RegionalWaterManager {
         weather: &WeatherSystem,
         sim_time: f32,
     ) {
-        if self.clusters.len() >= 2 {
+        let num_threads = crate::worker_pool().current_num_threads();
+        if self.clusters.len() >= 2 && num_threads > 1 {
             use rayon::prelude::*;
-            crate::worker_pool().install(|| {
+            let allow_row_parallel = self.clusters.len() < num_threads;
+            if rayon::current_thread_index().is_some() {
                 self.clusters.par_iter_mut().for_each(|grid| {
-                    grid.substep(sub_dt, sea_level, weather, sim_time);
+                    grid.substep_with_parallel(sub_dt, sea_level, weather, sim_time, allow_row_parallel);
                 });
-            });
+            } else {
+                crate::worker_pool().install(|| {
+                    self.clusters.par_iter_mut().for_each(|grid| {
+                        grid.substep_with_parallel(sub_dt, sea_level, weather, sim_time, allow_row_parallel);
+                    });
+                });
+            }
         } else {
             for grid in &mut self.clusters {
-                grid.substep(sub_dt, sea_level, weather, sim_time);
+                grid.substep_with_parallel(sub_dt, sea_level, weather, sim_time, true);
             }
         }
     }

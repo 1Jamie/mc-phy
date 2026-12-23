@@ -473,6 +473,94 @@ public final class ModPayloads {
 		}
 	}
 
+	public record LifelineEntry(
+		java.util.UUID playerUuid,
+		int playerEntityId,
+		int vesselEntityId,
+		long bodyId,
+		short lx,
+		short ly,
+		short lz,
+		float slackLen,
+		boolean taut,
+		boolean reeling,
+		boolean hasWrap,
+		float wrapX,
+		float wrapY,
+		float wrapZ
+	) {
+	}
+
+	public record LifelineSyncPayload(
+		long revision,
+		net.minecraft.resources.Identifier dimension,
+		List<LifelineEntry> lifelines
+	) implements CustomPacketPayload {
+		public static final Type<LifelineSyncPayload> TYPE = new Type<>(McPhyMod.id("lifeline_sync"));
+
+		public static final StreamCodec<RegistryFriendlyByteBuf, LifelineSyncPayload> CODEC =
+			StreamCodec.of(LifelineSyncPayload::write, LifelineSyncPayload::read);
+
+		private static void write(RegistryFriendlyByteBuf buf, LifelineSyncPayload p) {
+			buf.writeVarLong(p.revision);
+			buf.writeIdentifier(p.dimension);
+			buf.writeVarInt(p.lifelines.size());
+			for (LifelineEntry l : p.lifelines) {
+				buf.writeUUID(l.playerUuid());
+				buf.writeVarInt(l.playerEntityId());
+				buf.writeVarInt(l.vesselEntityId());
+				buf.writeVarLong(l.bodyId());
+				buf.writeShort(l.lx());
+				buf.writeShort(l.ly());
+				buf.writeShort(l.lz());
+				buf.writeFloat(l.slackLen());
+				buf.writeBoolean(l.taut());
+				buf.writeBoolean(l.reeling());
+				buf.writeBoolean(l.hasWrap());
+				if (l.hasWrap()) {
+					buf.writeFloat(l.wrapX());
+					buf.writeFloat(l.wrapY());
+					buf.writeFloat(l.wrapZ());
+				}
+			}
+		}
+
+		private static LifelineSyncPayload read(RegistryFriendlyByteBuf buf) {
+			long revision = buf.readVarLong();
+			net.minecraft.resources.Identifier dimension = buf.readIdentifier();
+			int count = buf.readVarInt();
+			List<LifelineEntry> list = new ArrayList<>(Math.min(count, 128));
+			for (int i = 0; i < count; i++) {
+				java.util.UUID uuid = buf.readUUID();
+				int pEnt = buf.readVarInt();
+				int vEnt = buf.readVarInt();
+				long bodyId = buf.readVarLong();
+				short lx = buf.readShort();
+				short ly = buf.readShort();
+				short lz = buf.readShort();
+				float slack = buf.readFloat();
+				boolean taut = buf.readBoolean();
+				boolean reeling = buf.readBoolean();
+				boolean hasWrap = buf.readBoolean();
+				float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+				if (hasWrap) {
+					wx = buf.readFloat();
+					wy = buf.readFloat();
+					wz = buf.readFloat();
+				}
+				list.add(new LifelineEntry(
+					uuid, pEnt, vEnt, bodyId, lx, ly, lz, slack, taut, reeling, hasWrap, wx, wy, wz
+				));
+			}
+			return new LifelineSyncPayload(revision, dimension, list);
+		}
+
+		@Override
+		public Type<? extends CustomPacketPayload> type() {
+			return TYPE;
+		}
+	}
+
 	public record VesselRayPayload(
 		int entityId,
 		float ox, float oy, float oz,
@@ -715,6 +803,7 @@ public final class ModPayloads {
 		PayloadTypeRegistry.clientboundPlay().register(RegionalWavePayload.TYPE, RegionalWavePayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(WeatherSyncPayload.TYPE, WeatherSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(TetherSyncPayload.TYPE, TetherSyncPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(LifelineSyncPayload.TYPE, LifelineSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(DebrisSyncPayload.TYPE, DebrisSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(VesselSignSyncPayload.TYPE, VesselSignSyncPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(VesselSignOpenPayload.TYPE, VesselSignOpenPayload.CODEC);

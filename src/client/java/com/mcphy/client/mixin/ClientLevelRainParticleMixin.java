@@ -42,6 +42,8 @@ public abstract class ClientLevelRainParticleMixin {
 	) {
 		if (options.getType() != ParticleTypes.RAIN
 			&& options.getType() != ParticleTypes.SPLASH
+			&& options.getType() != ParticleTypes.BUBBLE
+			&& options.getType() != ParticleTypes.BUBBLE_POP
 			&& options.getType() != ParticleTypes.FALLING_WATER
 			&& options.getType() != ParticleTypes.DRIPPING_WATER) {
 			return;

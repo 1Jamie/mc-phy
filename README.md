@@ -14,7 +14,7 @@ For full technical details, formulas, and block tables, see [WIKI.md](WIKI.md).
 - **Buoyancy, Flooding & Collision Damage:** Real Archimedes buoyancy with 3D dry compartments and diving-bell air pockets. Forgiving, material-aware collision damage lets wood hulls maroon safely on sandbars while high-speed rock or ship strikes crack blocks, drop items, and flood breached compartments—unless cushioned by **Dried Kelp**, **Hay Bale**, **Slime**, or **Honey** tugboat bumpers.
 - **Vanilla Blocks & Farm Barges Aboard:** Use Double Chests, Barrels, Shulker Boxes, Ender Chests, Furnaces, Blast Furnaces, Smokers, Brewing Stands, Beds (including vessel respawn), Workstations, Signs, Jukeboxes, Campfires, Note Blocks, Cauldrons, Bells, Composters, Cake, Candles, TNT, and shipboard **Farmland/Crops** (hydrated by 1×1 sealed basins or open moon pools)—with recipe book unlocks and advancements. (**Experimental:** Hoppers, Dispensers, Droppers, and vessel Pistons are actively evolving.)
 - **Redstone, Propulsion & Controls:** Wire up internal vessel circuits (even on walls and ceilings) using Repeaters, Comparators, Observers, Daylight Detectors, Pressure Plates, Lamps, Doors, and Trapdoors to drive water props, air props, rudders, lift balloons, and trim ballast.
-- **Anchors & Mooring:** Drop individual `Ship's Anchors` (within `22` blocks of ground/water) with visible seabed chains that show slack and tension as you drift or moor with multiple anchors, or tie off to docks and other ships with a `Lead` (click either the dock post or the vessel first).
+- **Anchors, Mooring, Winches & Lifelines:** Drop individual `Ship's Anchors` (within `22` blocks of ground/water) with visible seabed chains that show slack and tension as you drift or moor with multiple anchors. Tie off to docks and other ships with a `Lead` (click either the dock post or the vessel first) and control line tension with a **`Winch Switch`** (`SLACK` / `LOCK` / `REEL`), analog redstone speed scaling, and optional lit-furnace overdrive (`2.2×` pulling force). Players can also clip a **personal Lifeline** onto any fence/wall/chain post (on land or on a vessel) or `Physics Helm` (`Shift + Right-click` with a `Lead`)—hold `Jump` while dangling to reel in, or `Sneak` to pay line out.
 - **In-World Guidebooks:** Find **The Mariner's Handbook** (shipwrecks, buried treasure, Fisherman/Cartographer trades) and **The Skywright's Field Manual** (pillager outposts, cartographer/dungeon chests, Cartographer/Librarian trades).
 - **Ship-Local Deck Physics & Maps:** Walk, jump, climb ladders, sleep, and fight smoothly on moving, rolling decks with ship-frame mobs, dropped items, live ship markers on maps, and safe reconnect/load-in anchoring.
 
@@ -29,6 +29,7 @@ For full technical details, formulas, and block tables, see [WIKI.md](WIKI.md).
 | **Trim Ballast** | `mc-phy:trim_ballast` | 9-level (`0..8`) variable weight/buoyancy trim block (manual or redstone). |
 | **Aero-Lightning Rod** | `mc-phy:aero_rod` | Survival-craftable air propeller (`Lightning Rod + Feather + Redstone`). |
 | **Ship's Anchor** | `mc-phy:anchor_block` | Independent sea-floor anchor tether with scope-based drift & multi-point tension. |
+| **Winch Switch** | `mc-phy:winch_switch` | 3-state mooring/tow winch controller (`Lever + Lead + Redstone`; `SLACK` / `LOCK` / `REEL`) with analog redstone speed and lit-furnace overdrive. |
 
 ## Quick Start
 
@@ -46,6 +47,26 @@ For full technical details, formulas, and block tables, see [WIKI.md](WIKI.md).
 - **How Native Physics Loading Works:** The Rust physics, wave, and weather core (`PhysicsNative`) is only loaded on the server side (`PhysicsWorldManager` / `PhysicsHelmBlock`). If you connect to a remote server, your client never loads the native binary—it only renders synced state from the server. Singleplayer and LAN hosts run an integrated server locally, so they do use the bundled native library.
 - **Bundled Native Libraries:** The release JAR includes prebuilt Rust natives under `natives/<os>-<arch>/` for Linux (`x86_64`, `aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`).
 - **World Preset:** Includes the **Maritime Continents** (`mc-phy:maritime`) worldgen preset for large oceans and archipelagos.
+- **Mod Compatibility:** Built-in client compatibility for **Sodium**, **Iris**, and **Better Combat** (vessel-aware melee targeting and occlusion).
+
+### Dedicated Server Setup & Tuning
+
+Launch with Java 25 and native-access enabled for FFM:
+
+```bash
+MCPHY_THREADS=8 java -Xms2G -Xmx4G --enable-native-access=ALL-UNNAMED -jar fabric-server.jar nogui
+```
+
+- **Thread Pool (`MCPHY_THREADS`):** Overrides the Rust worker pool size (used for multi-vessel fluid physics and multi-cluster water simulation). Default scales by available CPUs: `1–2 → 1`, `3–4 → 2`, `5–8 → CPUs - 2`, `9+ → 8`.
+- **Server Config (`config/mc-phy-server.properties`):** Auto-generated on first boot. Tunes server-side weather richness without affecting client render LOD:
+  - `weather.max_cells` (`12`, range `2..48`)
+  - `weather.spawn_cooldown_scale` (`0.85`, range `0.1..4.0`)
+  - `weather.cyclone_cooldown_sec` (`180.0`, range `15.0..1200.0`)
+  - `weather.storminess_bias` (`0.10`, range `-0.5..0.8`)
+  - `weather.intensity_scale` (`1.0`, range `0.25..2.5`)
+  - `weather.wind_scale` (`1.0`, range `0.25..2.5`)
+- **Linux `glibc` Note:** If a dedicated server has an older `glibc` than the machine that built the release JAR, rebuild `libmc_phy_core.so` on that OS (`cargo build --release --lib` in `rust/`) and replace `natives/linux-x86_64/libmc_phy_core.so` inside the JAR.
+- **Tip (`server.properties`):** Set `pause-when-empty-seconds=0` when benchmarking an empty server. Use `/daf perf on|off|status` (or `/mcphy perf ...`) to inspect rolling P50/P95/P99/Max timings.
 
 ## Commands
 

@@ -44,6 +44,7 @@ public final class RegionalWaveRenderer {
 	}
 
 	private static volatile ModPayloads.RegionalWavePayload latest;
+	private static volatile ModPayloads.RegionalWavePayload lastRendered;
 	private static final java.util.ArrayList<WaveSnapshot> SNAPSHOT_QUEUE = new java.util.ArrayList<>(12);
 	private static long nextSeqNanos = 0L;
 	private static long lastPacketWallNanos = 0L;
@@ -98,6 +99,7 @@ public final class RegionalWaveRenderer {
 	private static boolean[] scratchCornerFullWet = new boolean[0];
 	private static boolean[] scratchCornerShore = new boolean[0];
 	private static float[] scratchCornerWakeFoam = new float[0];
+	private static float[] scratchVesselHf = new float[0];
 	private static float[] stokesSmoothY = new float[0];
 	private static float[] stokesRawCurv = new float[0];
 	private static float[] vtxNx = new float[0];
@@ -110,6 +112,21 @@ public final class RegionalWaveRenderer {
 	private static float[] vtxTmpNy = new float[0];
 	private static float[] vtxTmpNz = new float[0];
 	private static WaveSnapshot cachedMidMacroSnapB = null;
+	private static float cachedMidMacroT = -1.0f;
+	private static ModPayloads.RegionalWavePayload prevClaimedPayload = null;
+	// Lightweight client-side wave jitter diagnostics (logs at most once per 1.5s when triggered)
+	private static long jitterLastLogNanos = 0L;
+	private static int jitterUnderruns = 0;
+	private static int jitterOriginShifts = 0;
+	private static int jitterDirtyChunks = 0;
+	private static int jitterFineRev = 0;
+	private static int jitterCoarseRev = 0;
+	private static int jitterMacroRev = 0;
+	private static float jitterMaxRevAmp = 0.0f;
+	private static long jitterMinBufMs = Long.MAX_VALUE;
+	private static long jitterMaxFrameMs = 0L;
+	private static ModPayloads.RegionalWavePayload jitterPrevSnap = null;
+	private static ModPayloads.RegionalWavePayload jitterPrev2Snap = null;
 	private static final int FINE_TILE_SIZE = 8;
 	private static boolean[] fineTileVis = new boolean[0];
 	private static boolean[] fineTileHaloVis = new boolean[0];
@@ -157,6 +174,20 @@ public final class RegionalWaveRenderer {
 		CLAIMED_CHUNKS.clear();
 		CLAIMED_CHUNK_COUNTS.clear();
 		cachedMidMacroSnapB = null;
+		cachedMidMacroT = -1.0f;
+		prevClaimedPayload = null;
+		jitterPrevSnap = null;
+		jitterPrev2Snap = null;
+		jitterLastLogNanos = 0L;
+		jitterUnderruns = 0;
+		jitterOriginShifts = 0;
+		jitterDirtyChunks = 0;
+		jitterFineRev = 0;
+		jitterCoarseRev = 0;
+		jitterMacroRev = 0;
+		jitterMaxRevAmp = 0.0f;
+		jitterMinBufMs = Long.MAX_VALUE;
+		jitterMaxFrameMs = 0L;
 		cachedSeamPayload = null;
 	}
 
@@ -181,7 +212,13 @@ public final class RegionalWaveRenderer {
 				}
 			}
 		}
-		Minecraft mc = Minecraft.getInstance();
+	}
+
+	private static void syncClaimedChunks(
+		Minecraft mc,
+		ModPayloads.RegionalWavePayload payload,
+		ModPayloads.RegionalWavePayload prev
+	) {
 		if (mc.level == null || mc.player == null || payload == null) {
 			return;
 		}
@@ -233,11 +270,20 @@ public final class RegionalWaveRenderer {
 			}
 		}
 		int ms = payload.macroSize();
+		float mHalf = ms * 0.5f;
 		for (int x = 0; x < ms; x++) {
 			int wx = payload.macroOriginX() + x * 16;
 			int cx = wx >> 4;
 			for (int z = 0; z < ms; z++) {
 				if (payload.isMacroWet(x * ms + z)) {
+					// Match render()'s mFade cutoff so outer macro corners never hide vanilla water without drawing macro water
+					if (mHalf > 0.0f) {
+						float rx = (x + 0.5f - mHalf) / mHalf;
+						float rz = (z + 0.5f - mHalf) / mHalf;
+						if (rx * rx + rz * rz >= 0.94f * 0.94f) {
+							continue;
+						}
+					}
 					int cz = (payload.macroOriginZ() + z * 16) >> 4;
 					long ck = (((long) cx) << 32) | (cz & 0xFFFFFFFFL);
 					Integer cur = claimedColCounts.get(ck);
@@ -261,6 +307,7 @@ public final class RegionalWaveRenderer {
 				it.remove();
 				CLAIMED_CHUNK_COUNTS.remove(key);
 				mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
+				jitterDirtyChunks++;
 			}
 		}
 		boolean fineOriginMoved = prev == null
@@ -296,6 +343,7 @@ public final class RegionalWaveRenderer {
 				if (countChanged || crossedFineMid) {
 					CLAIMED_CHUNK_COUNTS.put(key, newCount);
 					mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
+					jitterDirtyChunks++;
 				}
 				continue;
 			}
@@ -305,6 +353,7 @@ public final class RegionalWaveRenderer {
 				CLAIMED_CHUNKS.add(key);
 				CLAIMED_CHUNK_COUNTS.put(key, newCount);
 				mc.level.setSectionRangeDirty(cx, secY - 1, cz, cx, secY + 2, cz);
+				jitterDirtyChunks++;
 			}
 		}
 	}
@@ -314,7 +363,7 @@ public final class RegionalWaveRenderer {
 	 * inside promoted chunks suppress vanilla water quads.
 	 */
 	public static boolean isColumnClaimed(int wx, int wz) {
-		ModPayloads.RegionalWavePayload data = latest;
+		ModPayloads.RegionalWavePayload data = lastRendered != null ? lastRendered : latest;
 		if (data == null) {
 			return false;
 		}
@@ -759,8 +808,8 @@ public final class RegionalWaveRenderer {
 			if (!SNAPSHOT_QUEUE.isEmpty()) {
 				WaveSnapshot oldest = SNAPSHOT_QUEUE.get(0);
 				WaveSnapshot newest = SNAPSHOT_QUEUE.get(SNAPSHOT_QUEUE.size() - 1);
-				long targetBufferNanos = 220_000_000L;
-				long deadbandNanos = 80_000_000L;
+				long targetBufferNanos = 300_000_000L;
+				long deadbandNanos = 140_000_000L;
 				long bufferRemaining = newest.arrivalNanos - renderClockNanos;
 				if (renderClockNanos == 0L || renderClockNanos < oldest.arrivalNanos) {
 					renderClockNanos = Math.max(oldest.arrivalNanos, newest.arrivalNanos - targetBufferNanos);
@@ -771,13 +820,16 @@ public final class RegionalWaveRenderer {
 					renderClockFrac = 0.0;
 				} else {
 					long error = bufferRemaining - targetBufferNanos;
+					long bufMs = bufferRemaining / 1_000_000L;
+					if (bufMs < jitterMinBufMs) jitterMinBufMs = bufMs;
 					double rate = 1.0;
 					if (bufferRemaining <= 0L) {
 						rate = 0.0;
+						jitterUnderruns++;
 					} else if (Math.abs(error) > deadbandNanos) {
 						double excess = error > 0 ? (error - deadbandNanos) : (error + deadbandNanos);
-						double minRate = bufferRemaining < 100_000_000L ? 0.85 : 0.95;
-						rate = Math.max(minRate, Math.min(1.05, 1.0 + (excess / (double) targetBufferNanos) * 0.08));
+						double minRate = bufferRemaining < 80_000_000L ? 0.90 : 0.96;
+						rate = Math.max(minRate, Math.min(1.04, 1.0 + (excess / (double) targetBufferNanos) * 0.04));
 					}
 					double clockStep = frameDtNanos * rate + renderClockFrac;
 					long whole = (long) clockStep;
@@ -823,6 +875,114 @@ public final class RegionalWaveRenderer {
 				}
 			}
 		}
+		lastRendered = data;
+		long frameMs = (long) (frameDt * 1000.0f);
+		if (frameMs > jitterMaxFrameMs) jitterMaxFrameMs = frameMs;
+		if (data != prevClaimedPayload) {
+			if (prevClaimedPayload != null && (data.originX() != prevClaimedPayload.originX() || data.originZ() != prevClaimedPayload.originZ())) {
+				jitterOriginShifts++;
+			}
+			// Sparse reversal check across fine/coarse/macro when a new snapshot becomes active
+			if (jitterPrevSnap != null && jitterPrev2Snap != null
+				&& data.sizeX() == jitterPrevSnap.sizeX() && data.sizeX() == jitterPrev2Snap.sizeX()
+				&& data.originX() == jitterPrevSnap.originX() && data.originZ() == jitterPrevSnap.originZ()
+				&& data.originX() == jitterPrev2Snap.originX() && data.originZ() == jitterPrev2Snap.originZ()) {
+				float[] h0 = jitterPrev2Snap.heights();
+				float[] h1 = jitterPrevSnap.heights();
+				float[] h2 = data.heights();
+				int fLen = Math.min(h0.length, Math.min(h1.length, h2.length));
+				int fStep = Math.max(1, data.sizeX() / 16);
+				for (int ix = 0; ix < data.sizeX(); ix += fStep) {
+					for (int iz = 0; iz < data.sizeZ(); iz += fStep) {
+						int idx = ix * data.sizeZ() + iz;
+						if (idx < fLen && data.isClaimed(idx)) {
+							float d1 = h1[idx] - h0[idx];
+							float d2 = h2[idx] - h1[idx];
+							if (d1 * d2 < 0.0f) {
+								float amp = Math.min(Math.abs(d1), Math.abs(d2));
+								if (amp > 0.015f) {
+									jitterFineRev++;
+									if (amp > jitterMaxRevAmp) jitterMaxRevAmp = amp;
+								}
+							}
+						}
+					}
+				}
+				int csChk = data.coarseSize();
+				if (csChk > 2 && csChk == jitterPrevSnap.coarseSize() && csChk == jitterPrev2Snap.coarseSize()
+					&& data.coarseOriginX() == jitterPrevSnap.coarseOriginX() && data.coarseOriginZ() == jitterPrevSnap.coarseOriginZ()) {
+					float[] c0 = jitterPrev2Snap.coarseHeights();
+					float[] c1 = jitterPrevSnap.coarseHeights();
+					float[] c2 = data.coarseHeights();
+					int cLen = Math.min(c0.length, Math.min(c1.length, c2.length));
+					for (int i = 0; i < cLen; i += 4) {
+						if (data.isCoarseWet(i)) {
+							float d1 = c1[i] - c0[i];
+							float d2 = c2[i] - c1[i];
+							if (d1 * d2 < 0.0f) {
+								float amp = Math.min(Math.abs(d1), Math.abs(d2));
+								if (amp > 0.015f) {
+									jitterCoarseRev++;
+									if (amp > jitterMaxRevAmp) jitterMaxRevAmp = amp;
+								}
+							}
+						}
+					}
+				}
+				int msChk = data.macroSize();
+				if (msChk > 2 && msChk == jitterPrevSnap.macroSize() && msChk == jitterPrev2Snap.macroSize()
+					&& data.macroOriginX() == jitterPrevSnap.macroOriginX() && data.macroOriginZ() == jitterPrevSnap.macroOriginZ()) {
+					float[] m0 = jitterPrev2Snap.macroHeights();
+					float[] m1 = jitterPrevSnap.macroHeights();
+					float[] m2 = data.macroHeights();
+					int mLen = Math.min(m0.length, Math.min(m1.length, m2.length));
+					for (int i = 0; i < mLen; i += 4) {
+						if (data.isMacroWet(i)) {
+							float d1 = m1[i] - m0[i];
+							float d2 = m2[i] - m1[i];
+							if (d1 * d2 < 0.0f) {
+								float amp = Math.min(Math.abs(d1), Math.abs(d2));
+								if (amp > 0.015f) {
+									jitterMacroRev++;
+									if (amp > jitterMaxRevAmp) jitterMaxRevAmp = amp;
+								}
+							}
+						}
+					}
+				}
+			}
+			jitterPrev2Snap = jitterPrevSnap;
+			jitterPrevSnap = data;
+			syncClaimedChunks(mc, data, prevClaimedPayload);
+			prevClaimedPayload = data;
+		}
+		if (PerfProfiler.isEnabled() && nowNanos - jitterLastLogNanos >= 1_500_000_000L) {
+			if (jitterUnderruns > 0 || jitterFineRev > 0 || jitterCoarseRev > 0 || jitterMacroRev > 0
+				|| jitterOriginShifts > 0 || jitterDirtyChunks > 0 || jitterMaxFrameMs >= 60) {
+				com.mcphy.McPhyMod.LOGGER.info(
+					"[mc-phy-wave-jitter] underrun={} minBuf={}ms maxFrame={}ms originShifts={} dirtyChunks={} rev(f/c/m)={}/{}/{} maxRevAmp={}",
+					jitterUnderruns,
+					jitterMinBufMs == Long.MAX_VALUE ? -1 : jitterMinBufMs,
+					jitterMaxFrameMs,
+					jitterOriginShifts,
+					jitterDirtyChunks,
+					jitterFineRev,
+					jitterCoarseRev,
+					jitterMacroRev,
+					String.format(java.util.Locale.ROOT, "%.3f", jitterMaxRevAmp)
+				);
+			}
+			jitterLastLogNanos = nowNanos;
+			jitterUnderruns = 0;
+			jitterOriginShifts = 0;
+			jitterDirtyChunks = 0;
+			jitterFineRev = 0;
+			jitterCoarseRev = 0;
+			jitterMacroRev = 0;
+			jitterMaxRevAmp = 0.0f;
+			jitterMinBufMs = Long.MAX_VALUE;
+			jitterMaxFrameMs = 0L;
+		}
 
 		// 0A + 0B. Precompute Tier-0 Macro & Tier-1 Mid corner heights at 20 Hz (once per snapshot)
 		int ms = data.macroSize();
@@ -833,9 +993,12 @@ public final class RegionalWaveRenderer {
 		float[] ch = data.coarseHeights();
 		int cStep = (cs > 0 && cs <= 48) ? 8 : 4;
 		boolean hasCoarse = cs > 2 && ch.length >= cs * cs;
-		boolean needMidMacroPrep = (snapB != cachedMidMacroSnapB)
+		boolean needMidMacroPrep = (hasMacro || hasCoarse) && (
+			(snapB != cachedMidMacroSnapB)
 			|| (hasMacro && scratchMCornerY.length < (ms + 1) * (ms + 1))
-			|| (hasCoarse && scratchCCornerY.length < (cs + 1) * (cs + 1));
+			|| (hasCoarse && scratchCCornerY.length < (cs + 1) * (cs + 1))
+			|| Math.abs(interpT - cachedMidMacroT) > 0.002f
+		);
 		float[] mCornerY = hasMacro ? scratchMCornerY : null;
 		float[] mCornerCurv = hasMacro ? scratchMCornerCurv : null;
 		float[] mFade = hasMacro ? scratchMFade : null;
@@ -844,6 +1007,7 @@ public final class RegionalWaveRenderer {
 
 		if (needMidMacroPrep) {
 			cachedMidMacroSnapB = snapB;
+			cachedMidMacroT = interpT;
 			if (hasMacro) {
 				boolean canInterpMacro = prev != null
 					&& prev.macroSize() == ms
@@ -1327,11 +1491,38 @@ public final class RegionalWaveRenderer {
 			int maxVx = Math.min(sx, vox + vsx - 1 - data.originX());
 			int minVz = Math.max(0, voz - data.originZ());
 			int maxVz = Math.min(sz, voz + vsz - 1 - data.originZ());
+			if (minVx > maxVx || minVz > maxVz) {
+				continue;
+			}
+			int hfLen = vsx * vsz;
+			if (scratchVesselHf.length < hfLen) {
+				scratchVesselHf = new float[hfLen];
+			}
+			float[] vesselHf = scratchVesselHf;
+			for (int lx = 0; lx < vsx; lx++) {
+				int wxPos = vox + lx;
+				for (int lz = 0; lz < vsz; lz++) {
+					vesselHf[lz * vsx + lx] = v.sampleInterpolatedHeightfield(wxPos, voz + lz, sea, nowNanos);
+				}
+			}
+			float halfX = vsx * 0.5f;
+			float halfZ = vsz * 0.5f;
+			float invHalfX = 1.0f / Math.max(1.0f, halfX);
+			float invHalfZ = 1.0f / Math.max(1.0f, halfZ);
 			for (int vx = minVx; vx <= maxVx; vx++) {
 				int lx = (data.originX() + vx) - vox;
 				int edgeX = Math.min(lx, vsx - 1 - lx);
+				if (edgeX <= 0) {
+					continue;
+				}
+				float rx = (lx - halfX) * invHalfX;
+				float rxSq = rx * rx;
+				if (rxSq >= 1.0f) {
+					continue;
+				}
+				int vRow = vx * (sz + 1);
 				for (int vz = minVz; vz <= maxVz; vz++) {
-					int vIdx = vx * (sz + 1) + vz;
+					int vIdx = vRow + vz;
 					if (!cornerWet[vIdx]) {
 						continue;
 					}
@@ -1340,22 +1531,19 @@ public final class RegionalWaveRenderer {
 					if (edge <= 0) {
 						continue;
 					}
-					float rx = (lx - vsx * 0.5f) / Math.max(1.0f, vsx * 0.5f);
-					float rz = (lz - vsz * 0.5f) / Math.max(1.0f, vsz * 0.5f);
-					float rNorm = (float) Math.hypot(rx, rz);
-					float fade = 1.0f - smoothstep(0.55f, 1.0f, rNorm);
+					float rz = (lz - halfZ) * invHalfZ;
+					float rSq = rxSq + rz * rz;
+					if (rSq >= 1.0f) {
+						continue;
+					}
+					float fade = (rSq <= 0.3025f) ? 1.0f : (1.0f - smoothstep(0.55f, 1.0f, (float) Math.sqrt(rSq)));
 					if (fade <= 0.001f) {
 						continue;
 					}
-					int wxPos = data.originX() + vx;
-					int wzPos = data.originZ() + vz;
 					float baseRegH = cornerY[vIdx];
-					float hC = v.sampleInterpolatedHeightfield(wxPos, wzPos, baseRegH, nowNanos);
-					float hN = v.sampleInterpolatedHeightfield(wxPos, wzPos - 1, hC, nowNanos);
-					float hS = v.sampleInterpolatedHeightfield(wxPos, wzPos + 1, hC, nowNanos);
-					float hW = v.sampleInterpolatedHeightfield(wxPos - 1, wzPos, hC, nowNanos);
-					float hE = v.sampleInterpolatedHeightfield(wxPos + 1, wzPos, hC, nowNanos);
-					float localH = (4.0f * hC + hN + hS + hW + hE) * (1.0f / 8.0f);
+					int hfIdx = lz * vsx + lx;
+					float hC = vesselHf[hfIdx];
+					float localH = (4.0f * hC + vesselHf[hfIdx - vsx] + vesselHf[hfIdx + vsx] + vesselHf[hfIdx - 1] + vesselHf[hfIdx + 1]) * (1.0f / 8.0f);
 					float delta = localH - baseRegH;
 					cornerY[vIdx] += Math.max(-0.85f, Math.min(0.85f, delta)) * fade * blendWeight;
 				}
@@ -1744,6 +1932,15 @@ public final class RegionalWaveRenderer {
 		// Coarse 8x8 tile frustum/backface culling (reusing fineTileVis computed before fInterp)
 		long profT2 = profT0 != 0L ? System.nanoTime() : 0L;
 		boolean renderUnderside = camY < sea + 0.65f;
+		float[] vesselPosX = new float[vesselCount];
+		float[] vesselPosZ = new float[vesselCount];
+		float[] vesselNearRSq = new float[vesselCount];
+		for (int vi = 0; vi < vesselCount; vi++) {
+			vesselPosX[vi] = (float) activeVessels[vi].getInterpolatedX(1.0f);
+			vesselPosZ[vi] = (float) activeVessels[vi].getInterpolatedZ(1.0f);
+			float r = (float) Math.sqrt(vesselRadiusSq[vi]) + 6.5f;
+			vesselNearRSq[vi] = r * r;
+		}
 		for (int tx = 0; tx < tilesX; tx++) {
 			int xStart = tx * FINE_TILE_SIZE;
 			int txEnd = Math.min(sx, xStart + FINE_TILE_SIZE);
@@ -1758,10 +1955,9 @@ public final class RegionalWaveRenderer {
 				if (vesselCount > 0) {
 					float tileCz = data.originZ() + (zStart + tzEnd) * 0.5f;
 					for (int vi = 0; vi < vesselCount; vi++) {
-						float dx = tileCx - (float) activeVessels[vi].getInterpolatedX(1.0f);
-						float dz = tileCz - (float) activeVessels[vi].getInterpolatedZ(1.0f);
-						float r = (float) Math.sqrt(vesselRadiusSq[vi]) + 6.5f;
-						if (dx * dx + dz * dz <= r * r) {
+						float dx = tileCx - vesselPosX[vi];
+						float dz = tileCz - vesselPosZ[vi];
+						if (dx * dx + dz * dz <= vesselNearRSq[vi]) {
 							tileNearVessel = true;
 							break;
 						}

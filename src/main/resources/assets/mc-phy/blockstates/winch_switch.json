@@ -1,0 +1,13 @@
+{
+  "variants": {
+    "mode=slack": {
+      "model": "mc-phy:block/winch_switch_slack"
+    },
+    "mode=lock": {
+      "model": "mc-phy:block/winch_switch_lock"
+    },
+    "mode=reel": {
+      "model": "mc-phy:block/winch_switch_reel"
+    }
+  }
+}

@@ -75,6 +75,13 @@ public class McPhyClientMod implements ClientModInitializer {
 			context.client().execute(() -> MooringLineRenderer.update(payload));
 		});
 
+		ClientPlayNetworking.registerGlobalReceiver(ModPayloads.LifelineSyncPayload.TYPE, (payload, context) -> {
+			context.client().execute(() -> {
+				MooringLineRenderer.updateLifelines(payload);
+				DeckCollisionHandler.updateClientLifelines(payload);
+			});
+		});
+
 		ClientPlayNetworking.registerGlobalReceiver(ModPayloads.DebrisSyncPayload.TYPE, (payload, context) -> {
 			context.client().execute(() -> DebrisRenderer.update(payload));
 		});
@@ -101,6 +108,7 @@ public class McPhyClientMod implements ClientModInitializer {
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
 			RegionalWaveRenderer.reset();
 			DebrisRenderer.reset();
+			MooringLineRenderer.clearLifelines();
 			DeckCollisionHandler.onClientDisconnect();
 		});
 

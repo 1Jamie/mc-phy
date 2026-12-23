@@ -13,21 +13,90 @@ use rapier3d::prelude::*;
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
-/// Dedicated worker pool capped to half the logical cores (2..=4 threads)
-/// so multi-ship/multi-cluster stepping doesn't wake 12-16 threads unnecessarily.
+/// Dedicated worker pool with conservative tiered default respecting `available_parallelism()`
+/// (container quotas/affinity) and `MCPHY_THREADS` env override:
+///   1..=2 CPUs -> 1 worker
+///   3..=4 CPUs -> 2 workers
+///   5..=8 CPUs -> cores - 2 workers
+///   9+    CPUs -> 8 workers
 pub(crate) fn worker_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let threads = (cores / 2).clamp(2, 4);
+        let default_threads = match cores {
+            0..=2 => 1,
+            3..=4 => 2,
+            5..=8 => cores - 2,
+            _ => 8,
+        };
+        let threads = std::env::var("MCPHY_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .map(|n| n.min(64))
+            .unwrap_or(default_threads);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("mcphy-worker-{i}"))
             .build()
             .expect("failed to build mc-phy rayon pool")
     })
+}
+
+/// Uploads a coarse far-field ocean/land mask sampled from pure-math biome noise (zero chunk gen).
+///
+/// # Safety
+/// `world` and `ocean_mask` must be valid pointers with at least `size * size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sim_set_far_geography(
+    world: *mut SimWorld,
+    origin_x: i32,
+    origin_z: i32,
+    step: i32,
+    size: u32,
+    ocean_mask: *const u8,
+) {
+    if world.is_null() || ocean_mask.is_null() || size == 0 || step <= 0 {
+        return;
+    }
+    let sz = size as usize;
+    let slice = slice::from_raw_parts(ocean_mask, sz * sz);
+    (*world).weather.set_far_geography(origin_x, origin_z, step, sz, slice);
+}
+
+#[no_mangle]
+pub extern "C" fn sim_worker_thread_count() -> u32 {
+    worker_pool().current_num_threads() as u32
+}
+
+/// Configures server-side weather simulation parameters (zero client LOD impact).
+///
+/// # Safety
+/// `world` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_set_weather_config(
+    world: *mut SimWorld,
+    max_cells: u32,
+    spawn_cooldown_scale: f32,
+    cyclone_cooldown_sec: f32,
+    storminess_bias: f32,
+    intensity_scale: f32,
+    wind_scale: f32,
+) {
+    if world.is_null() {
+        return;
+    }
+    let w = &mut (*world).weather;
+    w.config = weather::WeatherConfig {
+        max_cells: (max_cells as usize).clamp(2, 48),
+        spawn_cooldown_scale: spawn_cooldown_scale.clamp(0.1, 4.0),
+        cyclone_cooldown_sec: cyclone_cooldown_sec.clamp(15.0, 1200.0),
+        storminess_bias: storminess_bias.clamp(-0.5, 0.8),
+        intensity_scale: intensity_scale.clamp(0.25, 2.5),
+        wind_scale: wind_scale.clamp(0.25, 2.5),
+    };
 }
 
 use debris::{
@@ -37,7 +106,7 @@ use debris::{
 use fluid::LocalFluid;
 use hull::HullGrid;
 use regional_water::RegionalWaterManager;
-use validator::validate_and_build;
+use validator::{validate_and_build, ColliderBox};
 use weather::{StormCell, StormKind, WeatherSystem};
 
 #[repr(C)]
@@ -81,6 +150,8 @@ pub struct VoxelInput {
     pub flags: u32,          // bit 0: is_solid, bit 1: is_thruster/helm, bit 2: is_anchor
 }
 
+pub const ABI_VERSION: u32 = 2;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct BodyTransformOut {
@@ -94,6 +165,10 @@ pub struct BodyTransformOut {
     pub hf_size_x: u16,
     pub hf_size_z: u16,
     pub hf_offset: u32, // Byte offset into shared heightfield f32 buffer
+    pub flood_frac: f32,
+    pub flood_water_y: f32,
+    pub is_wreck: u8,
+    pub _pad: [u8; 7],
 }
 
 #[repr(C)]
@@ -123,6 +198,8 @@ pub struct AssemblyBody {
     pub mass: f32,
     pub voxels: Vec<VoxelInput>,
     pub solid_voxels: Vec<(i16, i16, i16, u8, bool, bool)>,
+    pub solid_voxel_index: HashMap<(i16, i16, i16), usize>,
+    pub collider_boxes: Vec<ColliderBox>,
     pub voxel_stress: HashMap<(i16, i16, i16), f32>,
     pub damage_cooldown: f32,
     pub hull: HullGrid,
@@ -139,6 +216,32 @@ pub struct TetherLine {
     pub local_b: [i16; 3],
     pub world_b: Vec3,
     pub rest_len: f32,
+    /// Original rest length captured once when initially tied; restored when winch lever switches OFF.
+    pub slack_rest_len: f32,
+    /// Smooth winch reel-in speed (m/s, integrated with `sub_dt`). `0.0` when idle.
+    pub reel_rate: f32,
+    /// Force/stiffness overdrive multiplier (`1.0` normal, `>1.0` with inline lit furnace).
+    pub force_mult: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SimPerfTimings {
+    pub weather_ns: u64,
+    pub regional_water_ns: u64,
+    pub fluid_ns: u64,
+    pub tethers_ns: u64,
+    pub rapier_ns: u64,
+    pub contact_damage_ns: u64,
+    pub frames: u64,
+}
+
+struct RawHit {
+    body_id: u64,
+    voxel: (i16, i16, i16, u8, bool, bool),
+    other_tier: u8,
+    other_bumper: bool,
+    j_n: f32,
 }
 
 pub struct SimWorld {
@@ -160,12 +263,20 @@ pub struct SimWorld {
     pub terrain_tiers: Vec<u8>,
     pub regional_water: RegionalWaterManager,
     pub bodies: HashMap<u64, AssemblyBody>,
+    pub collider_to_body: HashMap<ColliderHandle, u64>,
     pub pending_breaks: Vec<CollisionBreakEvent>,
     pub weather: WeatherSystem,
     pub debris: DebrisPool,
     pub last_anchors: Vec<(i32, i32)>,
     pub tethers: Vec<TetherLine>,
     pub next_tether_id: u32,
+    pub perf_enabled: bool,
+    pub perf_timings: SimPerfTimings,
+    scratch_forces: Vec<(RigidBodyHandle, Vec3, Vec3)>,
+    scratch_tether_impulses: Vec<(RigidBodyHandle, Vec3, Vec3)>,
+    scratch_snapped_ids: Vec<u32>,
+    scratch_hits: Vec<RawHit>,
+    scratch_breaks_per_body: HashMap<u64, u32>,
 }
 
 impl SimWorld {
@@ -191,14 +302,56 @@ impl SimWorld {
             terrain_tiers: Vec::new(),
             regional_water: RegionalWaterManager::new(),
             bodies: HashMap::new(),
+            collider_to_body: HashMap::new(),
             pending_breaks: Vec::new(),
             weather: WeatherSystem::new(seed),
             debris: DebrisPool::new(seed),
             last_anchors: Vec::new(),
             tethers: Vec::new(),
             next_tether_id: 1,
+            perf_enabled: false,
+            perf_timings: SimPerfTimings::default(),
+            scratch_forces: Vec::new(),
+            scratch_tether_impulses: Vec::new(),
+            scratch_snapped_ids: Vec::new(),
+            scratch_hits: Vec::new(),
+            scratch_breaks_per_body: HashMap::new(),
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn sim_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn sim_transform_out_size() -> u32 {
+    std::mem::size_of::<BodyTransformOut>() as u32
+}
+
+/// Returns `(active_contact_pairs, active_manifolds, active_contact_points)` from the narrow phase.
+pub unsafe fn sim_contact_stats(world: *const SimWorld) -> (usize, usize, usize) {
+    if world.is_null() {
+        return (0, 0, 0);
+    }
+    let world = &*world;
+    let mut pairs = 0usize;
+    let mut manifolds = 0usize;
+    let mut points = 0usize;
+    for pair in world.narrow_phase.contact_pairs() {
+        if !pair.has_any_active_contact {
+            continue;
+        }
+        pairs += 1;
+        for m in &pair.manifolds {
+            if !m.points.is_empty() {
+                manifolds += 1;
+                points += m.points.len();
+            }
+        }
+    }
+    (pairs, manifolds, points)
 }
 
 #[no_mangle]
@@ -266,6 +419,7 @@ pub unsafe extern "C" fn sim_assemble_body(
     let collider_handle = world
         .collider_set
         .insert_with_parent(validated.collider, rb_handle, &mut world.rigid_body_set);
+    world.collider_to_body.insert(collider_handle, body_id);
 
     let hull = HullGrid::classify(validated.min_bounds, validated.max_bounds, voxel_slice);
     let fluid = LocalFluid::new(origin, validated.min_bounds, validated.max_bounds);
@@ -280,6 +434,8 @@ pub unsafe extern "C" fn sim_assemble_body(
             mass: validated.total_mass.max(0.1),
             voxels: voxel_slice.to_vec(),
             solid_voxels: validated.solid_voxels,
+            solid_voxel_index: validated.solid_voxel_index,
+            collider_boxes: validated.collider_boxes,
             voxel_stress: HashMap::new(),
             damage_cooldown: 0.05,
             hull,
@@ -352,7 +508,9 @@ pub unsafe extern "C" fn sim_update_voxels(
     };
 
     // Replace existing colliders attached to this rigid body
+    // Remove from collider_to_body BEFORE freeing handles so handle reuse cannot leave stale entries.
     for ch in old_colliders {
+        world.collider_to_body.remove(&ch);
         world.collider_set.remove(
             ch,
             &mut world.island_manager,
@@ -363,6 +521,7 @@ pub unsafe extern "C" fn sim_update_voxels(
     let new_ch = world
         .collider_set
         .insert_with_parent(validated.collider, rb_handle, &mut world.rigid_body_set);
+    world.collider_to_body.insert(new_ch, body_id);
 
     let origin_now = if let Some(rb) = world.rigid_body_set.get(rb_handle) {
         let pos_now = rb.translation();
@@ -383,6 +542,8 @@ pub unsafe extern "C" fn sim_update_voxels(
         body.mass = validated.total_mass.max(0.1);
         body.voxels = voxel_slice.to_vec();
         body.solid_voxels = validated.solid_voxels;
+        body.solid_voxel_index = validated.solid_voxel_index;
+        body.collider_boxes = validated.collider_boxes;
         body.hull = HullGrid::classify(validated.min_bounds, validated.max_bounds, voxel_slice);
         body.fluid = LocalFluid::new(origin_now, validated.min_bounds, validated.max_bounds);
         if !body.hull.compartments.is_empty() && prev_total > 0.0 {
@@ -640,6 +801,13 @@ fn step_weather_only(
     day_time_norm: f32,
 ) {
     let regional_ref = &world.regional_water;
+    // Temporarily move far_geo_ocean out (O(1) pointer swap, zero allocation) so the closure
+    // can safely read far-field geography while world.weather.step borrows &mut world.weather.
+    let fg_ox = world.weather.far_geo_origin_x;
+    let fg_oz = world.weather.far_geo_origin_z;
+    let fg_step = world.weather.far_geo_step;
+    let fg_sz = world.weather.far_geo_size;
+    let fg_ocean = std::mem::take(&mut world.weather.far_geo_ocean);
     world.weather.step(
         dt,
         &world.last_anchors,
@@ -656,13 +824,27 @@ fn step_weather_only(
             ];
             let mut wet = 0.0f32;
             for (px, pz) in pts {
-                if regional_ref.is_open_ocean(px, pz) {
+                let is_ocean = if let Some(v) = regional_ref.is_open_ocean_opt(px, pz) {
+                    v
+                } else if fg_sz > 0 && fg_step > 0 && fg_ocean.len() >= fg_sz * fg_sz {
+                    let gx = (px.floor() as i32 - fg_ox).div_euclid(fg_step);
+                    let gz = (pz.floor() as i32 - fg_oz).div_euclid(fg_step);
+                    if gx >= 0 && gz >= 0 && (gx as usize) < fg_sz && (gz as usize) < fg_sz {
+                        fg_ocean[(gx as usize) * fg_sz + (gz as usize)] != 0
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if is_ocean {
                     wet += 1.0;
                 }
             }
             wet / 9.0
         },
     );
+    world.weather.far_geo_ocean = fg_ocean;
 }
 
 /// # Safety
@@ -749,23 +931,44 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
         *boundary_heights
     };
 
+    let perf = world.perf_enabled;
+    let t_wx = if perf { Some(std::time::Instant::now()) } else { None };
     step_weather_only(world, dt, rain_level, thunder_level, day_time_norm);
+    if let Some(t0) = t_wx {
+        world.perf_timings.weather_ns += t0.elapsed().as_nanos() as u64;
+    }
 
+    let body_count = world.bodies.len();
+    let total_voxels: usize = world.bodies.values().map(|b| b.voxels.len()).sum();
+    let use_parallel_outer = worker_pool().current_num_threads() > 1
+        && ((body_count >= 2 && (total_voxels >= 256 || body_count >= 3))
+            || world.regional_water.clusters.len() >= 2);
+
+    // Single outer worker_pool().install() scope keeps every nested parallel pass
+    // inside mcphy-worker-* threads and avoids initializing Rayon's global thread pool.
+    let mut run_substeps = || {
     for _ in 0..substeps {
         world.sim_time += sub_dt;
+        let t_rw = if perf { Some(std::time::Instant::now()) } else { None };
         world.regional_water.substep(
             sub_dt,
             ambient_sea_level,
             &world.weather,
             world.sim_time,
         );
+        if let Some(t0) = t_rw {
+            world.perf_timings.regional_water_ns += t0.elapsed().as_nanos() as u64;
+        }
 
+        let t_fl = if perf { Some(std::time::Instant::now()) } else { None };
         let rb_set = &world.rigid_body_set;
         let regional = &world.regional_water;
         let weather = &world.weather;
         let body_count = world.bodies.len();
         let total_voxels: usize = world.bodies.values().map(|b| b.voxels.len()).sum();
-        let use_parallel = body_count >= 2 && (total_voxels >= 256 || body_count >= 3);
+        let use_parallel = worker_pool().current_num_threads() > 1
+            && body_count >= 2
+            && (total_voxels >= 256 || body_count >= 3);
 
         let step_body = |body: &mut AssemblyBody| -> Option<(RigidBodyHandle, Vec3, Vec3)> {
             let rb = rb_set.get(body.rb_handle)?;
@@ -798,23 +1001,24 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
             Some((body.rb_handle, net_f, net_t))
         };
 
-        let forces: Vec<(RigidBodyHandle, Vec3, Vec3)> = if use_parallel {
-            worker_pool().install(|| {
+        let mut forces = std::mem::take(&mut world.scratch_forces);
+        forces.clear();
+        if use_parallel {
+            forces.par_extend(
                 world
                     .bodies
                     .par_iter_mut()
-                    .filter_map(|(_, body)| step_body(body))
-                    .collect()
-            })
+                    .filter_map(|(_, body)| step_body(body)),
+            );
         } else {
-            world
-                .bodies
-                .iter_mut()
-                .filter_map(|(_, body)| step_body(body))
-                .collect()
-        };
+            for (_, body) in &mut world.bodies {
+                if let Some(item) = step_body(body) {
+                    forces.push(item);
+                }
+            }
+        }
 
-        for (handle, f, t) in forces {
+        for &(handle, f, t) in &forces {
             if let Some(rb) = world.rigid_body_set.get_mut(handle) {
                 rb.reset_forces(false);
                 rb.reset_torques(false);
@@ -822,13 +1026,21 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
                 rb.add_torque(vector![t.x, t.y, t.z], true);
             }
         }
+        world.scratch_forces = forces;
+
+        if let Some(t0) = t_fl {
+            world.perf_timings.fluid_ns += t0.elapsed().as_nanos() as u64;
+        }
 
         // Apply dock mooring lines & vessel-to-vessel tow lines
+        let t_te = if perf { Some(std::time::Instant::now()) } else { None };
         if !world.tethers.is_empty() {
-            let mut tether_impulses: Vec<(RigidBodyHandle, Vec3, Vec3)> = Vec::new();
-            let mut snapped_ids: Vec<u32> = Vec::new();
+            let mut tether_impulses = std::mem::take(&mut world.scratch_tether_impulses);
+            let mut snapped_ids = std::mem::take(&mut world.scratch_snapped_ids);
+            tether_impulses.clear();
+            snapped_ids.clear();
 
-            for t in &world.tethers {
+            for t in &mut world.tethers {
                 let Some(body_a) = world.bodies.get(&t.body_a) else {
                     snapped_ids.push(t.id);
                     continue;
@@ -869,6 +1081,20 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
 
                 let delta = p_b - p_a;
                 let dist = delta.length();
+                if t.reel_rate > 0.0 {
+                    // Static docks reel horizontally all the way snug to the pier while keeping
+                    // vertical clearance (`|dy| + 0.35`) so a high pier post never acts as a
+                    // fulcrum flipping the ship during wave troughs.
+                    let min_len = if t.body_b == 0 {
+                        let dy = (p_b.y - p_a.y).abs();
+                        1.5f32.max(dy + 0.35)
+                    } else {
+                        1.0f32
+                    };
+                    if t.rest_len > min_len {
+                        t.rest_len = (t.rest_len - t.reel_rate * sub_dt).max(min_len);
+                    }
+                }
                 if dist > t.rest_len * 2.6 + 8.0 {
                     snapped_ids.push(t.id);
                     continue;
@@ -886,29 +1112,46 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
                         mass_a
                     };
                     let v_along = (v_a - v_b).dot(dir);
+                    let fm = t.force_mult.clamp(0.25, 3.0);
+                    let max_damp_mag = if v_along < 0.0 {
+                        (-v_along * m_eff) / sub_dt.max(1e-4) * 0.45
+                    } else {
+                        0.0
+                    };
                     let mag = if is_tow {
-                        let excess = (dist - t.rest_len).min(4.0);
-                        let damp = if v_along < 0.0 {
-                            -v_along * m_eff * 12.0
+                        let excess = (dist - t.rest_len).min(4.0 * fm);
+                        let raw_damp = if v_along < 0.0 {
+                            (-v_along * m_eff * (12.0 * fm.min(2.0))).min(max_damp_mag)
                         } else {
                             -v_along * m_eff * 3.0
                         };
-                        (excess * m_eff * 45.0 + damp).max(0.0)
+                        let max_f = m_eff * (120.0 * fm.min(2.2));
+                        (excess * m_eff * (45.0 * fm) + raw_damp).clamp(0.0, max_f)
                     } else {
                         let stretch = ((dist - t.rest_len) / t.rest_len.max(2.0)).clamp(0.0, 2.0);
-                        let damp = if v_along < 0.0 {
-                            -v_along * m_eff * 5.5
+                        let dock_fm = if fm > 1.01 { fm.min(2.0) } else { 1.0 };
+                        let raw_damp = if v_along < 0.0 {
+                            (-v_along * m_eff * (5.5 * dock_fm)).min(max_damp_mag)
                         } else {
                             -v_along * m_eff * 1.2
                         };
-                        (stretch * m_eff * 14.0 + damp).max(0.0)
+                        let max_f = m_eff * (60.0 * dock_fm);
+                        (stretch * m_eff * (14.0 * dock_fm) + raw_damp).clamp(0.0, max_f)
                     };
+                    if !mag.is_finite() {
+                        continue;
+                    }
                     let f_a = dir * mag;
-                    let lever_a = Vec3::new(r_a.x, r_a.y * 0.35, r_a.z);
+                    let y_lever_scale = if is_tow && fm > 1.01 {
+                        (0.35 + (fm - 1.0) * 0.45).min(1.0)
+                    } else {
+                        0.35
+                    };
+                    let lever_a = Vec3::new(r_a.x, r_a.y * y_lever_scale, r_a.z);
                     tether_impulses.push((body_a.rb_handle, f_a, lever_a.cross(f_a)));
                     if let Some(hb) = handle_b {
                         let f_b = -f_a;
-                        let lever_b = Vec3::new(r_b.x, r_b.y * 0.35, r_b.z);
+                        let lever_b = Vec3::new(r_b.x, r_b.y * y_lever_scale, r_b.z);
                         tether_impulses.push((hb, f_b, lever_b.cross(f_b)));
                     }
                 }
@@ -917,12 +1160,18 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
             if !snapped_ids.is_empty() {
                 world.tethers.retain(|t| !snapped_ids.contains(&t.id));
             }
-            for (handle, f, tau) in tether_impulses {
+            for &(handle, f, tau) in &tether_impulses {
                 if let Some(rb) = world.rigid_body_set.get_mut(handle) {
                     rb.add_force(vector![f.x, f.y, f.z], true);
                     rb.add_torque(vector![tau.x, tau.y, tau.z], true);
                 }
             }
+            world.scratch_tether_impulses = tether_impulses;
+            world.scratch_snapped_ids = snapped_ids;
+        }
+
+        if let Some(t0) = t_te {
+            world.perf_timings.tethers_ns += t0.elapsed().as_nanos() as u64;
         }
 
         let stress_decay = (-sub_dt / 12.0).exp();
@@ -936,6 +1185,7 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
             }
         }
 
+        let t_rp = if perf { Some(std::time::Instant::now()) } else { None };
         world.physics_pipeline.step(
             &world.gravity,
             &world.integration_params,
@@ -951,8 +1201,12 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
             &(),
             &(),
         );
+        if let Some(t0) = t_rp {
+            world.perf_timings.rapier_ns += t0.elapsed().as_nanos() as u64;
+        }
 
         // Evaluate solver normal impulses for material-aware collision damage
+        let t_cd = if perf { Some(std::time::Instant::now()) } else { None };
         if !world.bodies.is_empty() {
             #[derive(Clone, Copy)]
             enum ContactSide {
@@ -963,22 +1217,11 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
                 if world.terrain_collider == Some(ch) {
                     return Some(ContactSide::Terrain);
                 }
-                for (&bid, b) in &world.bodies {
-                    if b.collider_handle == ch {
-                        return Some(ContactSide::Body(bid));
-                    }
-                }
-                None
+                world.collider_to_body.get(&ch).copied().map(ContactSide::Body)
             };
 
-            struct RawHit {
-                body_id: u64,
-                sub_idx: usize,
-                other_tier: u8,
-                other_bumper: bool,
-                j_n: f32,
-            }
-            let mut hits: Vec<RawHit> = Vec::new();
+            let mut hits = std::mem::take(&mut world.scratch_hits);
+            hits.clear();
             for pair in world.narrow_phase.contact_pairs() {
                 if !pair.has_any_active_contact {
                     continue;
@@ -993,72 +1236,108 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
                     continue;
                 }
                 for manifold in &pair.manifolds {
-                    let j_n: f32 = manifold
-                        .points
-                        .iter()
-                        .map(|cp| cp.data.impulse.max(0.0))
-                        .sum();
+                    let mut best_cp = None;
+                    let mut j_n = 0.0f32;
+                    for cp in &manifold.points {
+                        let imp = cp.data.impulse.max(0.0);
+                        if imp > 0.0 {
+                            j_n += imp;
+                            if best_cp.is_none_or(|(_, bi)| imp > bi) {
+                                best_cp = Some((cp, imp));
+                            }
+                        }
+                    }
                     if j_n <= 0.0 || !j_n.is_finite() {
                         continue;
                     }
+                    let Some((best_cp, _)) = best_cp else {
+                        continue;
+                    };
                     let sub1 = manifold.subshape1 as usize;
                     let sub2 = manifold.subshape2 as usize;
 
+                    let resolve_body_voxel = |body: &AssemblyBody, sub_idx: usize, local_p: &Point<Real>, local_n: &Vector<Real>, sign: f32| -> Option<(i16, i16, i16, u8, bool, bool)> {
+                        let cb = body.collider_boxes.get(sub_idx)?;
+                        let cx = (cb.min[0] as f32 + cb.max[0] as f32) * 0.5;
+                        let cy = (cb.min[1] as f32 + cb.max[1] as f32) * 0.5;
+                        let cz = (cb.min[2] as f32 + cb.max[2] as f32) * 0.5;
+                        // Nudge slightly inward along the contact normal so face-boundary points round inside the hit voxel.
+                        let lx = (cx + local_p.x + sign * local_n.x * 0.05).round() as i32;
+                        let ly = (cy + local_p.y + sign * local_n.y * 0.05).round() as i32;
+                        let lz = (cz + local_p.z + sign * local_n.z * 0.05).round() as i32;
+                        let clx = lx.clamp(cb.min[0] as i32, cb.max[0] as i32) as i16;
+                        let cly = ly.clamp(cb.min[1] as i32, cb.max[1] as i32) as i16;
+                        let clz = lz.clamp(cb.min[2] as i32, cb.max[2] as i32) as i16;
+                        if let Some(&vi) = body.solid_voxel_index.get(&(clx, cly, clz)) {
+                            return body.solid_voxels.get(vi).copied();
+                        }
+                        Some((clx, cly, clz, cb.tier, cb.is_helm, cb.is_bumper))
+                    };
+
                     if let ContactSide::Body(bid1) = s1 {
-                        let (t2, b2) = match s2 {
-                            ContactSide::Terrain => (
-                                world
-                                    .terrain_tiers
-                                    .get(sub2)
-                                    .copied()
-                                    .unwrap_or(validator::TIER_MASONRY),
-                                false,
-                            ),
-                            ContactSide::Body(bid2) => world
-                                .bodies
-                                .get(&bid2)
-                                .and_then(|b| b.solid_voxels.get(sub2))
-                                .map(|v| (v.3, v.5))
-                                .unwrap_or((validator::TIER_TIMBER, false)),
-                        };
-                        hits.push(RawHit {
-                            body_id: bid1,
-                            sub_idx: sub1,
-                            other_tier: t2,
-                            other_bumper: b2,
-                            j_n,
-                        });
+                        if let Some(vox1) = world.bodies.get(&bid1).and_then(|b| {
+                            resolve_body_voxel(b, sub1, &best_cp.local_p1, &manifold.local_n1, -1.0)
+                        }) {
+                            let (t2, b2) = match s2 {
+                                ContactSide::Terrain => (
+                                    world
+                                        .terrain_tiers
+                                        .get(sub2)
+                                        .copied()
+                                        .unwrap_or(validator::TIER_MASONRY),
+                                    false,
+                                ),
+                                ContactSide::Body(bid2) => world
+                                    .bodies
+                                    .get(&bid2)
+                                    .and_then(|b| b.collider_boxes.get(sub2))
+                                    .map(|cb| (cb.tier, cb.is_bumper))
+                                    .unwrap_or((validator::TIER_TIMBER, false)),
+                            };
+                            hits.push(RawHit {
+                                body_id: bid1,
+                                voxel: vox1,
+                                other_tier: t2,
+                                other_bumper: b2,
+                                j_n,
+                            });
+                        }
                     }
                     if let ContactSide::Body(bid2) = s2 {
-                        let (t1, b1) = match s1 {
-                            ContactSide::Terrain => (
-                                world
-                                    .terrain_tiers
-                                    .get(sub1)
-                                    .copied()
-                                    .unwrap_or(validator::TIER_MASONRY),
-                                false,
-                            ),
-                            ContactSide::Body(bid1) => world
-                                .bodies
-                                .get(&bid1)
-                                .and_then(|b| b.solid_voxels.get(sub1))
-                                .map(|v| (v.3, v.5))
-                                .unwrap_or((validator::TIER_TIMBER, false)),
-                        };
-                        hits.push(RawHit {
-                            body_id: bid2,
-                            sub_idx: sub2,
-                            other_tier: t1,
-                            other_bumper: b1,
-                            j_n,
-                        });
+                        if let Some(vox2) = world.bodies.get(&bid2).and_then(|b| {
+                            resolve_body_voxel(b, sub2, &best_cp.local_p2, &manifold.local_n2, -1.0)
+                        }) {
+                            let (t1, b1) = match s1 {
+                                ContactSide::Terrain => (
+                                    world
+                                        .terrain_tiers
+                                        .get(sub1)
+                                        .copied()
+                                        .unwrap_or(validator::TIER_MASONRY),
+                                    false,
+                                ),
+                                ContactSide::Body(bid1) => world
+                                    .bodies
+                                    .get(&bid1)
+                                    .and_then(|b| b.collider_boxes.get(sub1))
+                                    .map(|cb| (cb.tier, cb.is_bumper))
+                                    .unwrap_or((validator::TIER_TIMBER, false)),
+                            };
+                            hits.push(RawHit {
+                                body_id: bid2,
+                                voxel: vox2,
+                                other_tier: t1,
+                                other_bumper: b1,
+                                j_n,
+                            });
+                        }
                     }
                 }
             }
 
-            let mut breaks_per_body: HashMap<u64, u32> = HashMap::new();
-            for h in hits {
+            let mut breaks_per_body = std::mem::take(&mut world.scratch_breaks_per_body);
+            breaks_per_body.clear();
+            for h in hits.drain(..) {
                 let Some(body) = world.bodies.get_mut(&h.body_id) else {
                     continue;
                 };
@@ -1066,11 +1345,7 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
                 if dv <= 4.5 {
                     continue;
                 }
-                let Some(&(lx, ly, lz, self_tier, is_helm, self_bumper)) =
-                    body.solid_voxels.get(h.sub_idx)
-                else {
-                    continue;
-                };
+                let (lx, ly, lz, self_tier, is_helm, self_bumper) = h.voxel;
                 if is_helm {
                     continue;
                 }
@@ -1117,7 +1392,7 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
                 }
             }
 
-            for (bid, broken_count) in breaks_per_body {
+            for (&bid, &broken_count) in &breaks_per_body {
                 if broken_count == 0 {
                     continue;
                 }
@@ -1132,8 +1407,56 @@ pub unsafe extern "C" fn sim_step_weather_with_time(
                     }
                 }
             }
+            world.scratch_hits = hits;
+            world.scratch_breaks_per_body = breaks_per_body;
+        }
+        if let Some(t0) = t_cd {
+            world.perf_timings.contact_damage_ns += t0.elapsed().as_nanos() as u64;
         }
     }
+    };
+    if use_parallel_outer {
+        worker_pool().install(run_substeps);
+    } else {
+        run_substeps();
+    }
+    if perf {
+        world.perf_timings.frames += 1;
+    }
+}
+
+/// # Safety
+/// `world` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_set_perf_enabled(world: *mut SimWorld, enabled: u8) {
+    if world.is_null() {
+        return;
+    }
+    let world = &mut *world;
+    let en = enabled != 0;
+    if world.perf_enabled != en {
+        world.perf_enabled = en;
+        world.perf_timings = SimPerfTimings::default();
+    }
+}
+
+/// # Safety
+/// `world` and `out` must be valid aligned pointers. Reads and resets accumulated timings.
+#[no_mangle]
+pub unsafe extern "C" fn sim_read_perf_timings(
+    world: *mut SimWorld,
+    out: *mut SimPerfTimings,
+) -> u8 {
+    if world.is_null() || out.is_null() {
+        return 0;
+    }
+    let world = &mut *world;
+    if !world.perf_enabled {
+        return 0;
+    }
+    *out = world.perf_timings;
+    world.perf_timings = SimPerfTimings::default();
+    1
 }
 
 /// # Safety
@@ -1363,7 +1686,12 @@ pub unsafe extern "C" fn sim_clear_weather_cells(world: *mut SimWorld) {
     if world.is_null() {
         return;
     }
-    (&mut *world).weather.cells.clear();
+    let w = &mut (&mut *world).weather;
+    w.cells.clear();
+    w.vanilla_rain = 0.0;
+    w.vanilla_thunder = 0.0;
+    w.spawn_cooldown = 300.0;
+    w.cyclone_cooldown = w.cyclone_cooldown.max(600.0);
 }
 
 /// # Safety
@@ -1476,6 +1804,7 @@ pub unsafe extern "C" fn sim_add_tether(
     let world = &mut *world;
     let id = world.next_tether_id;
     world.next_tether_id = world.next_tether_id.wrapping_add(1).max(1);
+    let clamped = rest_len.max(1.5);
     world.tethers.push(TetherLine {
         id,
         body_a,
@@ -1483,9 +1812,55 @@ pub unsafe extern "C" fn sim_add_tether(
         body_b,
         local_b: [lx_b, ly_b, lz_b],
         world_b: Vec3::new(wx_b, wy_b, wz_b),
-        rest_len: rest_len.max(1.5),
+        rest_len: clamped,
+        slack_rest_len: clamped,
+        reel_rate: 0.0,
+        force_mult: 1.0,
     });
     id
+}
+
+/// Sets the tension/stiffness overdrive multiplier for a tether (`1.0` normal, clamped `0.25..=3.0`).
+///
+/// # Safety
+/// `world` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_set_tether_force_mult(
+    world: *mut SimWorld,
+    tether_id: u32,
+    force_mult: f32,
+) {
+    if world.is_null() {
+        return;
+    }
+    if let Some(t) = (&mut *world).tethers.iter_mut().find(|t| t.id == tether_id) {
+        t.force_mult = force_mult.clamp(0.25, 3.0);
+    }
+}
+
+/// Configures smooth winch reeling for a tether (`reel_rate` in m/s, integrated with `sub_dt`).
+/// When `release_to_slack != 0`, stops reeling and restores the original `slack_rest_len`.
+///
+/// # Safety
+/// `world` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_set_tether_reel(
+    world: *mut SimWorld,
+    tether_id: u32,
+    reel_rate: f32,
+    release_to_slack: u8,
+) {
+    if world.is_null() {
+        return;
+    }
+    if let Some(t) = (&mut *world).tethers.iter_mut().find(|t| t.id == tether_id) {
+        if release_to_slack != 0 {
+            t.reel_rate = 0.0;
+            t.rest_len = t.slack_rest_len;
+        } else {
+            t.reel_rate = if reel_rate.is_finite() { reel_rate.clamp(0.0, 10.0) } else { 0.0 };
+        }
+    }
 }
 
 /// # Safety
@@ -1524,6 +1899,30 @@ pub unsafe extern "C" fn sim_get_tethers(
     let n = world.tethers.len().min(max_count as usize);
     for (i, t) in world.tethers.iter().take(n).enumerate() {
         out[i] = t.id;
+    }
+    n as i32
+}
+
+/// Reads active tether IDs and their live `rest_len` (reflecting winch reeling and slack restore).
+/// # Safety
+/// `world`, `out_ids`, and `out_rest_lens` must be valid aligned pointers.
+#[no_mangle]
+pub unsafe extern "C" fn sim_get_tether_lengths(
+    world: *const SimWorld,
+    out_ids: *mut u32,
+    out_rest_lens: *mut f32,
+    max_count: u32,
+) -> i32 {
+    if world.is_null() || out_ids.is_null() || out_rest_lens.is_null() || max_count == 0 {
+        return 0;
+    }
+    let world = &*world;
+    let ids = slice::from_raw_parts_mut(out_ids, max_count as usize);
+    let lens = slice::from_raw_parts_mut(out_rest_lens, max_count as usize);
+    let n = world.tethers.len().min(max_count as usize);
+    for (i, t) in world.tethers.iter().take(n).enumerate() {
+        ids[i] = t.id;
+        lens[i] = t.rest_len;
     }
     n as i32
 }
@@ -1922,6 +2321,10 @@ pub unsafe extern "C" fn sim_read_outputs(
             hf_size_x: body.fluid.size_x,
             hf_size_z: body.fluid.size_z,
             hf_offset: (hf_float_offset * std::mem::size_of::<f32>()) as u32,
+            flood_frac: body.fluid.last_fill_fraction,
+            flood_water_y: body.fluid.last_water_world_y,
+            is_wreck: u8::from(body.fluid.last_is_wreck),
+            _pad: [0u8; 7],
         };
 
         hf_float_offset += body.fluid.h.len();
@@ -1941,6 +2344,13 @@ pub unsafe extern "C" fn sim_disassemble_body(world: *mut SimWorld, body_id: u64
     let world = &mut *world;
     world.tethers.retain(|t| t.body_a != body_id && t.body_b != body_id);
     if let Some(body) = world.bodies.remove(&body_id) {
+        // Remove collider mapping BEFORE freeing rigid body & attached colliders so handle reuse stays clean.
+        world.collider_to_body.remove(&body.collider_handle);
+        if let Some(rb) = world.rigid_body_set.get(body.rb_handle) {
+            for &ch in rb.colliders() {
+                world.collider_to_body.remove(&ch);
+            }
+        }
         world.rigid_body_set.remove(
             body.rb_handle,
             &mut world.island_manager,
@@ -2194,7 +2604,9 @@ mod tests {
     fn abi_layout_and_anchor_abort() {
         assert_eq!(size_of::<VoxelInput>(), 16);
         assert_eq!(align_of::<VoxelInput>(), 4);
-        assert_eq!(size_of::<BodyTransformOut>(), 88);
+        assert_eq!(size_of::<BodyTransformOut>(), 104);
+        assert_eq!(sim_abi_version(), ABI_VERSION);
+        assert_eq!(sim_transform_out_size() as usize, size_of::<BodyTransformOut>());
         assert_eq!(size_of::<ControlInput>(), 24);
 
         unsafe {
@@ -2275,6 +2687,10 @@ mod tests {
                 hf_size_x: 0,
                 hf_size_z: 0,
                 hf_offset: 0,
+                flood_frac: 0.0,
+                flood_water_y: 0.0,
+                is_wreck: 0,
+                _pad: [0; 7],
             };
             let count = sim_read_outputs(world, &mut out, 1, std::ptr::null_mut());
             assert_eq!(count, 1);
@@ -2337,6 +2753,10 @@ mod tests {
                 hf_size_x: 0,
                 hf_size_z: 0,
                 hf_offset: 0,
+                flood_frac: 0.0,
+                flood_water_y: 0.0,
+                is_wreck: 0,
+                _pad: [0; 7],
             };
             assert_eq!(
                 sim_read_outputs(world, &mut out, 1, std::ptr::null_mut()),
@@ -5067,5 +5487,301 @@ mod tests {
         assert_eq!(hull.compartments.len(), 1);
         assert_eq!(hull.compartments[0].cells, vec![[0, 1, 0], [0, 2, 0]]);
         assert!(!hull.compartments[0].has_bottom_opening);
+    }
+
+    #[test]
+    fn catamaran_uses_individual_pontoon_aspect_ratio() {
+        // Two 2-wide x 12-long pontoons at y=0..1 separated by a 6-block gap, bridged at y=2.
+        // Outer bbox is 10x12 (ratio 1.2 -> lateral_track_x ~ 0.73), but each pontoon is 2x12 (L/B = 6).
+        let mut voxels = Vec::new();
+        for z in 0..12i16 {
+            for x in [0i16, 1, 8, 9] {
+                voxels.push(make_voxel(x, 0, z, 1.0, validator::FLAG_SOLID));
+                voxels.push(make_voxel(x, 1, z, 1.0, validator::FLAG_SOLID));
+            }
+            if (4..8).contains(&z) {
+                for x in 0..10i16 {
+                    voxels.push(make_voxel(x, 2, z, 1.0, validator::FLAG_SOLID));
+                }
+            }
+        }
+        let hull = HullGrid::classify([0, 0, 0], [9, 2, 11], &voxels);
+        assert!(
+            hull.lateral_track_x > 1.7,
+            "expected narrow catamaran pontoons to track straight, got {}",
+            hull.lateral_track_x
+        );
+        assert!(
+            (hull.lateral_track_z - 0.65).abs() < 1e-4,
+            "expected low forward tracking multiplier, got {}",
+            hull.lateral_track_z
+        );
+    }
+
+    #[test]
+    fn hollow_monohull_keeps_full_beam_aspect_ratio() {
+        // 5-wide x 10-long hollow monohull: walls at x=0,4 and z=0,9, solid floor at y=0, open top.
+        let mut voxels = Vec::new();
+        for x in 0..5i16 {
+            for z in 0..10i16 {
+                voxels.push(make_voxel(x, 0, z, 1.0, validator::FLAG_SOLID));
+                if x == 0 || x == 4 || z == 0 || z == 9 {
+                    voxels.push(make_voxel(x, 1, z, 1.0, validator::FLAG_SOLID));
+                }
+            }
+        }
+        let hull = HullGrid::classify([0, 0, 0], [4, 1, 9], &voxels);
+        // L/B = 10 / 5 = 2.0 -> lateral_track_x = 0.65 + 0.40 * (2.0 - 1.0) = 1.05
+        assert!(
+            (hull.lateral_track_x - 1.05).abs() < 0.05,
+            "hollow monohull interior should count toward beam (expected ~1.05, got {})",
+            hull.lateral_track_x
+        );
+    }
+
+    #[test]
+    fn catamaran_closed_end_bridge_tunnel_does_not_claim_open_water_below() {
+        // Two pontoons at y=0..1, bow & stern cross-braces at y=1, solid bridge deck at y=2.
+        // The open water gap at y=0 between the pontoons (no floor underneath) must NOT become a pocket cell.
+        let mut voxels = Vec::new();
+        for z in 0..6i16 {
+            for x in [0i16, 4] {
+                voxels.push(make_voxel(x, 0, z, 1.0, validator::FLAG_SOLID));
+                voxels.push(make_voxel(x, 1, z, 1.0, validator::FLAG_SOLID));
+            }
+            for x in 0..5i16 {
+                voxels.push(make_voxel(x, 2, z, 1.0, validator::FLAG_SOLID));
+            }
+        }
+        for x in 1..4i16 {
+            voxels.push(make_voxel(x, 1, 0, 1.0, validator::FLAG_SOLID));
+            voxels.push(make_voxel(x, 1, 5, 1.0, validator::FLAG_SOLID));
+        }
+        let hull = HullGrid::classify([0, 0, 0], [4, 2, 5], &voxels);
+        for comp in &hull.compartments {
+            assert!(
+                !comp.cells.iter().any(|c| c[1] == 0),
+                "open water tunnel at y=0 between pontoons must not be classified as pocket cell: {:?}",
+                comp.cells
+            );
+        }
+    }
+
+    #[test]
+    fn static_dock_winch_cinch_stays_upright_and_restores_slack() {
+        unsafe {
+            let world = sim_create(42);
+            let mut voxels = Vec::new();
+            for x in -2..=2i16 {
+                for z in -3..=3i16 {
+                    voxels.push(make_voxel(x, 0, z, 0.45, validator::FLAG_SOLID));
+                }
+            }
+            voxels.push(make_voxel(0, 1, 0, 0.5, validator::FLAG_SOLID | validator::FLAG_HELM));
+
+            let origin = [0i32, 63, 0];
+            let mut body_id = 0u64;
+            let mut abort = [0i32; 3];
+            assert_eq!(sim_assemble_body(world, &origin, voxels.as_ptr(), voxels.len() as u32, &mut body_id, &mut abort), 0);
+
+            // High pier post (+3m above rail edge) with generous initial slack
+            let initial_slack = 10.0f32;
+            let tid = sim_add_tether(world, body_id, 2, 0, 0, 0, 0, 0, 0, 5.0, 66.0, 0.0, initial_slack);
+            assert!(tid != 0);
+
+            // Turn winch ON and simulate rough storm waves
+            sim_set_tether_reel(world, tid, 2.0, 0);
+            let sea = 63.0f32;
+            for _ in 0..80 {
+                sim_step_weather_with_time(world, 0.05, &sea, 0.8, 0.7, 0.25);
+            }
+
+            let t = (&*world).tethers.iter().find(|x| x.id == tid).expect("dock tether should remain intact");
+            assert!(t.rest_len < initial_slack, "winch should have reeled rest_len down from {initial_slack}, got {}", t.rest_len);
+            assert!(t.rest_len >= 1.5, "static dock floor must stay >= 1.5, got {}", t.rest_len);
+            assert!((t.slack_rest_len - initial_slack).abs() < 1e-4, "slack_rest_len must never be overwritten");
+
+            let mut out: BodyTransformOut = std::mem::zeroed();
+            assert_eq!(sim_read_outputs(world, &mut out, 1, std::ptr::null_mut()), 1);
+            let rot = Quat::from_xyzw(out.rot[0], out.rot[1], out.rot[2], out.rot[3]);
+            let up = rot * Vec3::Y;
+            assert!(up.y > 0.65, "static dock winch must not flip the ship over (up.y={})", up.y);
+
+            // Turn winch OFF -> restores original slack_rest_len even after re-toggle
+            sim_set_tether_reel(world, tid, 0.0, 1);
+            sim_set_tether_reel(world, tid, 2.0, 0);
+            sim_set_tether_reel(world, tid, 0.0, 1);
+            let t2 = (&*world).tethers.iter().find(|x| x.id == tid).unwrap();
+            assert!((t2.rest_len - initial_slack).abs() < 1e-4, "release must restore original slack_rest_len");
+
+            sim_destroy(world);
+        }
+    }
+
+    #[test]
+    fn vessel_winch_reels_in_smoothly_and_heels_on_single_corner() {
+        unsafe {
+            let world = sim_create(77);
+            let mut boat = Vec::new();
+            for x in -2..=2i16 {
+                for z in -3..=3i16 {
+                    boat.push(make_voxel(x, 0, z, 0.55, validator::FLAG_SOLID));
+                }
+            }
+            boat.push(make_voxel(0, 1, 0, 0.5, validator::FLAG_SOLID | validator::FLAG_HELM));
+
+            // Heavy buoyant airship hovering above the boat
+            let mut ship = Vec::new();
+            for x in -2..=2i16 {
+                for z in -2..=2i16 {
+                    ship.push(make_voxel(x, 0, z, 0.5, validator::FLAG_SOLID));
+                    ship.push(make_voxel(x, 1, z, 0.1, validator::FLAG_SOLID | validator::FLAG_BALLOON | (12u32 << 16)));
+                }
+            }
+            ship.push(make_voxel(0, 0, 0, 0.5, validator::FLAG_SOLID | validator::FLAG_HELM));
+
+            let mut boat_id = 0u64;
+            let mut ship_id = 0u64;
+            let mut abort = [0i32; 3];
+            assert_eq!(sim_assemble_body(world, &[0, 63, 0], boat.as_ptr(), boat.len() as u32, &mut boat_id, &mut abort), 0);
+            assert_eq!(sim_assemble_body(world, &[0, 72, 0], ship.as_ptr(), ship.len() as u32, &mut ship_id, &mut abort), 0);
+
+            // Attach a single off-center corner line (+X rail) and reel it in
+            let tid = sim_add_tether(world, boat_id, 2, 0, 0, ship_id, 2, 0, 0, 0.0, 0.0, 0.0, 10.0);
+            sim_set_tether_reel(world, tid, 2.0, 0);
+
+            let sea = 63.0f32;
+            let mut max_abs_roll_sin = 0.0f32;
+            for _ in 0..80 {
+                sim_step_weather_with_time(world, 0.05, &sea, 0.0, 0.0, 0.25);
+                let mut outs = [std::mem::zeroed::<BodyTransformOut>(); 2];
+                sim_read_outputs(world, outs.as_mut_ptr(), 2, std::ptr::null_mut());
+                if let Some(bo) = outs.iter().find(|o| o.body_id == boat_id) {
+                    let q = Quat::from_xyzw(bo.rot[0], bo.rot[1], bo.rot[2], bo.rot[3]);
+                    let up = q * Vec3::Y;
+                    max_abs_roll_sin = max_abs_roll_sin.max(up.x.abs());
+                }
+            }
+
+            let t = (&*world).tethers.iter().find(|x| x.id == tid).expect("tow tether should remain intact while winching");
+            assert!(t.rest_len < 10.0 && t.rest_len >= 1.0, "expected smooth reel-in into [1.0, 10.0), got {}", t.rest_len);
+            assert!(max_abs_roll_sin > 0.05, "single off-center corner winch should induce real heel torque (max |up.x|={max_abs_roll_sin})");
+
+            sim_destroy(world);
+        }
+    }
+
+    #[test]
+    fn asymmetric_four_line_cinch_and_dynamic_floor_resumes() {
+        unsafe {
+            let world = sim_create(99);
+            let mut boat = Vec::new();
+            for x in -2..=2i16 {
+                for z in -3..=3i16 {
+                    boat.push(make_voxel(x, 0, z, 0.5, validator::FLAG_SOLID));
+                }
+            }
+            boat.push(make_voxel(0, 1, 0, 0.5, validator::FLAG_SOLID | validator::FLAG_HELM));
+
+            let mut ship = Vec::new();
+            for x in -2..=2i16 {
+                for z in -3..=3i16 {
+                    ship.push(make_voxel(x, 0, z, 0.45, validator::FLAG_SOLID));
+                    ship.push(make_voxel(x, 1, z, 0.1, validator::FLAG_SOLID | validator::FLAG_BALLOON | (11u32 << 16)));
+                }
+            }
+            ship.push(make_voxel(0, 0, 0, 0.5, validator::FLAG_SOLID | validator::FLAG_HELM));
+
+            let mut boat_id = 0u64;
+            let mut ship_id = 0u64;
+            let mut abort = [0i32; 3];
+            assert_eq!(sim_assemble_body(world, &[0, 63, 0], boat.as_ptr(), boat.len() as u32, &mut boat_id, &mut abort), 0);
+            assert_eq!(sim_assemble_body(world, &[0, 71, 0], ship.as_ptr(), ship.len() as u32, &mut ship_id, &mut abort), 0);
+
+            // 4 corner lines with slightly different starting lengths and attachment heights
+            let t1 = sim_add_tether(world, boat_id, -2, 0, -3, ship_id, -2, 0, -3, 0.0, 0.0, 0.0, 9.2);
+            let t2 = sim_add_tether(world, boat_id, 2, 1, -3, ship_id, 2, 0, -3, 0.0, 0.0, 0.0, 8.6);
+            let t3 = sim_add_tether(world, boat_id, -2, 0, 3, ship_id, -2, 1, 3, 0.0, 0.0, 0.0, 10.4);
+            let t4 = sim_add_tether(world, boat_id, 2, 1, 3, ship_id, 2, 0, 3, 0.0, 0.0, 0.0, 9.0);
+            for tid in [t1, t2, t3, t4] {
+                sim_set_tether_reel(world, tid, 1.8, 0);
+            }
+
+            let sea = 63.0f32;
+            for _ in 0..100 {
+                sim_step_weather_with_time(world, 0.05, &sea, 0.3, 0.2, 0.25);
+            }
+
+            // All 4 asymmetric lines must stay intact and reel down cleanly without flipping either craft
+            assert_eq!((&*world).tethers.len(), 4, "all 4 asymmetric carrier lines should survive cinching");
+            for t in &(&*world).tethers {
+                assert!(t.rest_len < t.slack_rest_len, "tether {} should have reeled in", t.id);
+                assert!(t.rest_len >= 1.0, "tether {} must respect 1.0m floor", t.id);
+            }
+            let mut outs = [std::mem::zeroed::<BodyTransformOut>(); 2];
+            assert_eq!(sim_read_outputs(world, outs.as_mut_ptr(), 2, std::ptr::null_mut()), 2);
+            for o in &outs {
+                let q = Quat::from_xyzw(o.rot[0], o.rot[1], o.rot[2], o.rot[3]);
+                let up = q * Vec3::Y;
+                assert!(up.y > 0.5, "body {} must stay upright under asymmetric 4-line cinch (up.y={})", o.body_id, up.y);
+            }
+
+            sim_destroy(world);
+        }
+    }
+
+    #[test]
+    fn overdrive_furnace_boosts_winch_pull_and_normal_mode_stays_safe() {
+        unsafe {
+            let run_pull = |force_mult: f32| -> f32 {
+                let world = sim_create(123);
+                let mut boat = Vec::new();
+                for x in -2..=2i16 {
+                    for z in -3..=3i16 {
+                        boat.push(make_voxel(x, 0, z, 0.7, validator::FLAG_SOLID));
+                    }
+                }
+                boat.push(make_voxel(0, 1, 0, 0.5, validator::FLAG_SOLID | validator::FLAG_HELM));
+
+                let mut crane = Vec::new();
+                for x in -2..=2i16 {
+                    for z in -2..=2i16 {
+                        crane.push(make_voxel(x, 0, z, 0.4, validator::FLAG_SOLID));
+                        crane.push(make_voxel(x, 1, z, 0.1, validator::FLAG_SOLID | validator::FLAG_BALLOON | (14u32 << 16)));
+                    }
+                }
+                crane.push(make_voxel(0, 0, 0, 0.5, validator::FLAG_SOLID | validator::FLAG_HELM));
+
+                let mut boat_id = 0u64;
+                let mut crane_id = 0u64;
+                let mut abort = [0i32; 3];
+                assert_eq!(sim_assemble_body(world, &[0, 63, 0], boat.as_ptr(), boat.len() as u32, &mut boat_id, &mut abort), 0);
+                assert_eq!(sim_assemble_body(world, &[0, 72, 0], crane.as_ptr(), crane.len() as u32, &mut crane_id, &mut abort), 0);
+
+                let tid = sim_add_tether(world, boat_id, 0, 0, 0, crane_id, 0, 0, 0, 0.0, 0.0, 0.0, 9.5);
+                sim_set_tether_reel(world, tid, 1.8, 0);
+                sim_set_tether_force_mult(world, tid, force_mult);
+
+                let sea = 63.0f32;
+                let mut max_boat_y = 63.0f32;
+                for _ in 0..60 {
+                    sim_step_weather_with_time(world, 0.05, &sea, 0.0, 0.0, 0.25);
+                    let mut outs = [std::mem::zeroed::<BodyTransformOut>(); 2];
+                    sim_read_outputs(world, outs.as_mut_ptr(), 2, std::ptr::null_mut());
+                    if let Some(bo) = outs.iter().find(|o| o.body_id == boat_id) {
+                        max_boat_y = max_boat_y.max(bo.pos[1] as f32);
+                    }
+                }
+                sim_destroy(world);
+                max_boat_y
+            };
+
+            let normal_y = run_pull(1.0);
+            let boost_y = run_pull(2.4);
+            assert!(
+                boost_y >= normal_y - 1e-3,
+                "overdrive pull should lift at least as strongly as normal (normal={normal_y}, boost={boost_y})"
+            );
+        }
     }
 }

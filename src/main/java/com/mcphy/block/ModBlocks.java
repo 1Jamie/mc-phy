@@ -33,6 +33,8 @@ public final class ModBlocks {
 		ResourceKey.create(Registries.BLOCK, McPhyMod.id("aero_rod"));
 	public static final ResourceKey<Block> ANCHOR_BLOCK_KEY =
 		ResourceKey.create(Registries.BLOCK, McPhyMod.id("anchor_block"));
+	public static final ResourceKey<Block> WINCH_SWITCH_KEY =
+		ResourceKey.create(Registries.BLOCK, McPhyMod.id("winch_switch"));
 
 	public static final Block PHYSICS_HELM = registerBlock(
 		PHYSICS_HELM_KEY,
@@ -105,6 +107,17 @@ public final class ModBlocks {
 		)
 	);
 
+	public static final Block WINCH_SWITCH = registerBlock(
+		WINCH_SWITCH_KEY,
+		new WinchSwitchBlock(
+			BlockBehaviour.Properties.of()
+				.setId(WINCH_SWITCH_KEY)
+				.strength(1.5f, 4.0f)
+				.sound(SoundType.METAL)
+				.noOcclusion()
+		)
+	);
+
 	private ModBlocks() {
 	}
 
@@ -129,6 +142,7 @@ public final class ModBlocks {
 				entries.accept(TRIM_BALLAST);
 				entries.accept(AERO_ROD);
 				entries.accept(ANCHOR_BLOCK);
+				entries.accept(WINCH_SWITCH);
 				entries.accept(com.mcphy.item.MarinerHandbook.createStack());
 				entries.accept(com.mcphy.item.SkywrightManual.createStack());
 			});

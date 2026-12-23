@@ -6,6 +6,7 @@
   "block.mc-phy.trim_ballast": "Trim Ballast",
   "block.mc-phy.aero_rod": "Aero-Lightning Rod",
   "block.mc-phy.anchor_block": "Ship's Anchor",
+  "block.mc-phy.winch_switch": "Winch Switch",
   "entity.mc-phy.physics_vessel": "Physics Vessel",
   "generator.mc-phy.maritime": "Maritime Continents",
   "advancements.mc-phy.root.title": "Naval Engineering",

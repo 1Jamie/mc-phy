@@ -60,6 +60,7 @@ public abstract class SleepingPoseRendererMixin<S extends LivingEntityRenderStat
 		Quaternionf bestRot = null;
 		double bestD2 = 2.25;
 		float bestLocalYaw = Float.NaN;
+		net.minecraft.core.Direction bestLocalFacing = null;
 		for (PhysicsVesselEntity v : vessels) {
 			if (v.isRemoved() || v.getVoxels().isEmpty()) {
 				continue;
@@ -80,7 +81,8 @@ public abstract class SleepingPoseRendererMixin<S extends LivingEntityRenderStat
 					if (d2 < bestD2) {
 						bestD2 = d2;
 						bestRot = new Quaternionf(rot);
-						bestLocalYaw = switch (bs.getValue(BedBlock.FACING)) {
+						bestLocalFacing = bs.getValue(BedBlock.FACING);
+						bestLocalYaw = switch (bestLocalFacing) {
 							case SOUTH -> 90.0f;
 							case EAST -> 180.0f;
 							case NORTH -> 270.0f;
@@ -90,8 +92,23 @@ public abstract class SleepingPoseRendererMixin<S extends LivingEntityRenderStat
 				}
 			}
 		}
-		if (bestRot != null) {
-			poseStack.mulPose(new Matrix4f().rotation(bestRot));
+		if (bestRot != null && bestLocalFacing != null) {
+			if (state.bedOrientation != null) {
+				float off = state.eyeHeight - 0.1f;
+				poseStack.translate(
+					state.bedOrientation.getStepX() * off,
+					0.0f,
+					state.bedOrientation.getStepZ() * off
+				);
+				poseStack.mulPose(new Matrix4f().rotation(bestRot));
+				poseStack.translate(
+					-bestLocalFacing.getStepX() * off,
+					0.0f,
+					-bestLocalFacing.getStepZ() * off
+				);
+			} else {
+				poseStack.mulPose(new Matrix4f().rotation(bestRot));
+			}
 			poseStack.rotateDegrees(Axis.YP, bestLocalYaw);
 			poseStack.rotateDegrees(Axis.ZP, this.getFlipDegrees());
 			poseStack.rotateDegrees(Axis.YP, 270.0f);

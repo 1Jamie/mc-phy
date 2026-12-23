@@ -32,7 +32,7 @@ New to DAF? Gathering basic shipbuilding materials (planks, iron, copper, or a b
 - **Connectivity:** 6-directional flood-fill from the Physics Helm. Non-solid/empty-collision blocks are ignored unless they are recognized mechanisms/sails (Banners, Wool Carpets, Levers, Buttons, Repeaters, Comparators, Observers, Lecterns, Doors, Trapdoors, Signs, Fence Gates, Ladders, Redstone Wire, Redstone Blocks, Grindstones, Lightning Rods).
 - **Size & Bounds Limits:** Maximum **4,096 blocks** and **±24 blocks** radius from the Physics Helm. Exceeding either aborts assembly with an action-bar message showing the block count/coordinate, and live editing displays a warning once you reach ~90% (`3,686` blocks or `±22` radius).
 - **World Anchors:** Assembly aborts with flame particles and an action-bar coordinate message if the flood-fill touches `minecraft:bedrock` or any block in `#mc-phy:world_anchor`.
-- **Recipe Book, Advancements & Guidebooks:** Gathering shipbuilding materials (planks, iron/copper ingots, wool, boats, or mod blocks) unlocks the **Naval Engineering** advancement tree (`root`, `craft_helm`, `assemble_vessel`, `moor_vessel`, `craft_buoyancy`, `craft_anchor`, `craft_airship`, `craft_advanced`) and Crafting Table recipe book unlocks for all 7 mod recipes; all 7 mod blocks include item tooltips. Two in-world written guidebooks are also available via loot and villager trades: **The Mariner's Handbook** (Shipwrecks, Buried Treasure, Fisherman/Cartographer) and **The Skywright's Field Manual** (Pillager Outposts, Village Cartographer chests, Dungeons, Cartographer/Librarian).
+- **Recipe Book, Advancements & Guidebooks:** Gathering shipbuilding materials (planks, iron/copper ingots, wool, boats, or mod blocks) unlocks the **Naval Engineering** advancement tree (`root`, `craft_helm`, `assemble_vessel`, `moor_vessel`, `craft_buoyancy`, `craft_anchor`, `craft_airship`, `craft_advanced`) and Crafting Table recipe book unlocks for all 8 mod recipes; all 8 mod blocks include item tooltips. Two in-world written guidebooks are also available via loot and villager trades: **The Mariner's Handbook** (Shipwrecks, Buried Treasure, Fisherman/Cartographer) and **The Skywright's Field Manual** (Pillager Outposts, Village Cartographer chests, Dungeons, Cartographer/Librarian).
 
 ### Live Editing & Dismantling to Barrels
 While a vessel is active:
@@ -45,7 +45,7 @@ While a vessel is active:
 ## 2. Mod Blocks & Functional Vanilla Blocks
 
 ### Mod Blocks
-All 7 mod blocks are available in the **Functional Blocks** Creative tab:
+All 8 mod blocks are available in the **Functional Blocks** Creative tab:
 
 | Block | ID | Density | Purpose & Behavior |
 | :--- | :--- | :--- | :--- |
@@ -56,6 +56,7 @@ All 7 mod blocks are available in the **Functional Blocks** Creative tab:
 | **Trim Ballast** | `mc-phy:trim_ballast` | `1.5` | Variable weight/buoyancy block with **9 levels (`0..8`, default `4` = Neutral)**. Shifts local downward/upward force by `(level - 4) * 2.0 * g` in both water and air. |
 | **Aero-Lightning Rod** | `mc-phy:aero_rod` | `0.45` | Survival-craftable air propeller (`Lightning Rod + Feather + Redstone`). Pushes opposite to its `FACING` direction when powered and airborne, scaled by local barometric air density. |
 | **Ship's Anchor** | `mc-phy:anchor_block` | `2.5` | Independent anchor winch (`Right-click` or direct redstone to drop/weigh). Pins horizontal drift to a depth-scaled chain scope while allowing wave pitch/heave; 2+ deployed anchors act as tension-leg tethers to damp storm roll/pitch. |
+| **Winch Switch** | `mc-phy:winch_switch` | — | Dedicated 3-state mooring/tow winch control (`Lever + Lead + Redstone`, shapeless; `SLACK` / `LOCK` / `REEL`). Works adjacent to dock mooring posts or on vessel decks (`±2` horizontal, `±1` vertical local range) with analog redstone reel speed and optional lit-furnace overdrive (`2.2×` force). |
 
 ### Vanilla Block Densities
 | Block Category | Density |
@@ -135,7 +136,7 @@ Vessels run an internal redstone propagation pass (`PhysicsHelmBlock.propagateRe
   - Thrust scales **linearly** with signal strength: `pwr / 15.0` (if `pwr > 0`, otherwise `1.0` when directly powered without a specific level).
   - Base thrust: `45.0 * alpha * scale` (water props) and `48.0 * (1 - alpha) * scale` (air props).
 - **Lift Balloons (`mc-phy:lift_balloon`):**
-  - Upward lift per balloon: `(0.20 + 0.14 * pwr) * 9.81 * air_frac * alt_scale` (where `pwr` is `0..15`).
+  - Upward lift per balloon: `(0.20 + 0.14 * pwr) * 9.81 * air_frac * alt_scale * air_density_ratio` (where `pwr` is `0..15` and `air_density_ratio = clamp(pressure_hpa / 1013.25, 0.85, 1.05)`).
   - **Unpowered (`0`):** Near-neutral (`0.20 * 9.81` lift vs. `0.15` mass), so an unpowered airship gently settles under the weight of its gondola/hull.
   - **Furnace-heated (`10`):** Strong cruise lift (`1.60 * 9.81` per balloon).
   - **Full redstone (`15`):** Maximum climb (`2.30 * 9.81` per balloon).
@@ -169,7 +170,18 @@ Vessels run an internal redstone propagation pass (`PhysicsHelmBlock.propagateRe
 
 ### Anchors, Mooring Lines, Tow Lines & Body Collisions
 - **Multi-Point Anchoring:** Each `Ship's Anchor` tracks its own sea-floor/ground drop point and depth-scaled chain scope (`4.0..22.0` blocks over water, `5.0` blocks over dry/elevated ground), allowing realistic windward equilibrium drift on a single anchor or tension-leg roll/pitch damping when 2+ opposing anchors are deployed. Anchors require solid ground or water within **22 blocks** below the anchor block (clicking higher up shows `"Anchor out of reach (max 22 blocks above ground/water)"`).
-- **Dock Mooring & Ship-to-Ship Towing:** Use a **Lead** to tie any vessel block to a dock fence/wall/chain post (in either order: vessel-first or post-first) or to another vessel (tow line), rendered in world space (`MAX_LINE_RANGE = 36` blocks).
+- **Dock Mooring & Ship-to-Ship Towing:** Use a **Lead** to tie any vessel block to a dock fence/wall/chain post (in either order: vessel-first or post-first) or to another vessel (tow line), rendered in world space (`MAX_LINE_RANGE = 36` blocks). When initially tied, the default rest length is `max(1.5, dist + 0.35)` and is stored as `slack_rest_len`.
+- **Winch Controls (`Winch Switch` & Analog Redstone):** Place a **`Winch Switch`** (`mc-phy:winch_switch`) adjacent to a dock mooring post or on a vessel deck (matches attached lines within `±2` horizontal and `±1` vertical blocks in vessel-local space). Right-click cycles through three modes:
+  - **`SLACK`:** Stops reeling (`rate = 0`) and restores the line's original `slack_rest_len` (captured once when tied, never overwritten by repeated toggles).
+  - **`LOCK` (`LOCKED`):** Stops reeling (`rate = 0`) and holds the current line length.
+  - **`REEL` (`REELING`):** Reels in continuously at `0.95 m/s`, integrated with the physics substep timestep (`sub_dt`). When redstone power (`1..15`) is applied to the switch or post, reel speed scales analogically (`0.95 × power / 15.0 m/s`). Vanilla levers on posts or decks can also drive analog redstone reeling.
+  - **Lit-Furnace Overdrive:** An adjacent lit `Furnace`, `Blast Furnace`, or `Smoker` (next to the switch or post) applies a `2.2×` force multiplier (`WINCH_OVERDRIVE_FORCE_MULT = 2.2`) for heavy pulling and lifting.
+  - **Static Dock vs. Vessel-to-Vessel Physics:** Static dock lines enforce a dynamic anti-flip floor (`max(1.5, dist + 0.35)`) so a high pier post does not artificially roll a ship over. Vessel-to-vessel lines can reel down to `1.0 m` with full reduced-mass pulling and torque, enabling airship/carrier crane lifts—balanced multi-line rigs lift evenly while uneven tension induces real heel and swing.
+  - **Break Safety:** Destroying a `Winch Switch` or lever immediately sets affected lines to `LOCK` (`rate = 0`) so ropes never remain stuck reeling.
+- **Player Lifelines (Personal Safety Tether):** `Shift + Right-click` any fence/wall/chain post (on land or on a vessel) or a **`Physics Helm`** with a **`Lead`** to clip a personal safety lifeline onto yourself (or re-anchor an existing one). Standing `Right-click` keeps normal Lead/mooring behavior.
+  - **Physics & Wrap Solver:** Server-authoritative tension-only damped spring (`k = 0.08`, `c = 0.35`, default slack `6.5` blocks) attached at waist height (`y + 0.9`). Includes a single-level ship-local wrap/hang solver so lines draped over deck edges, railings, or crossbeams pull **up and over** the rim instead of pinning you under the hull, plus tangential carry velocity so moving vessels tow dangling players smoothly.
+  - **Fall Protection, Reeling & Payout:** While taut, `fallDistance` is reset to `0`. While airborne or in water (or on a deck/ground below an anchor more than `1.4` blocks overhead), **hold `Jump`** to reel in (`3.0` blocks/s, with `2.5×` faster slack take-up and a `0.16` pull floor against water drag) down to `1.5` blocks min slack, or **hold `Sneak`/`Shift`** to pay line out at `3.0` blocks/s up to **`20.0` blocks** (safely inside the `24.0` snap limit) for controlled descents/rappelling. Returning aboard the attached vessel (or standing safely near the world post without holding `Jump`) resets slack to `6.5` blocks.
+  - **Snap & Unclip:** Lines snap and detach automatically beyond **`24.0` blocks** (or when the vessel is dismantled). `Shift + Right-click` with an empty hand or `Shears` unclips your **own lifeline first** before untying any dock/tow moorings. While hanging taut (airborne or in water), an unclip click is ignored (`"Land first to unclip lifeline"` / `"Climb out first to unclip lifeline"` in water) so holding `Sneak` to rappel cannot accidentally cut your rope.
 - **Vessel-to-Vessel Collisions & Forgiving Structural Damage:** `rapier3d` compound colliders include tuned restitution, friction, and continuous collision detection (CCD). Post-step solver normal impulses (`Δv = J_n / mass`) drive material-aware hull damage:
   - **Safe Docking Deadzone:** Impacts with `Δv <= 4.5 m/s` add **0** stress.
   - **Material Tiers & Sandbar Immunity:** `Soft` (sand/gravel/dirt/snow/leaves), `Timber` (planks/logs/pontoons), `Masonry` (stone/bricks/trim), and `Armor` (ballast/iron/obsidian/helm). `Soft` terrain never breaks `Timber`/`Masonry`/`Armor` hulls—sandbars maroon wooden keels cleanly with zero world-block destruction—while high-speed rock slams (`~7.5–8.0+ m/s`) crack up to **3** contacting hull blocks (`0.5s` cooldown, `0.05s` spawn grace, `Physics Helm` immune) into raw item drops and bleed residual velocity.
@@ -220,7 +232,7 @@ Weather runs as independent moving cells coupled to the regional ocean and vesse
   - `WeatherSkyFogMixin` darkens sky/fog locally inside cells (scaled by synced `fogDensity`), shades horizon storm walls from afar, and blends warm arid dust haze smoothly across coastlines via a 5-tap `±12`-block `aridFactor` (`localTemp > 1.20`, `windSpeed > 7.5`).
   - `StormRainRenderer` renders rain, snow (`localTemp < 0.15`), hail (intense `Supercell` storms), and arid dust curtains on a single normalized `[0.0, 1.0]` precipitation scale (`getNormalizedRain` mapping `[0.04, 1.45]` → `[0.0, 1.0]`, calibrated so OG-MC density sits around `0.55–0.65`) with `±8`-block column biome blending, while `WeatherEffectRendererMixin` suppresses duplicate vanilla rain/snow columns (keeping `WeatherLevelMixin` driving sky/cloud/wetness shaders for Sodium/Iris/BSL without double-layering) and `WeatherAudioAndParticles` performs broadphase + local voxel segment impact (`FALLING_DROPS`) with ship-frame hull splats (`ACTIVE_SPLATS`).
   - `WeatherSoundMuffleMixin` muffles all `SoundSource.WEATHER` audio (both vanilla `tickRain` and DAF storm audio) when below deck (`0.24×` volume / `0.72×` pitch + `WEATHER_RAIN_ABOVE` when sealed, `0.52×` / `0.88×` when a trapdoor/door is open).
-  - `WeatherHudOverlay` displays wind direction/knots, barometer (`hPa`) with trend arrow (pulsing red on rapid drops) and storm-watch tags (`[Eye]`, `[Dust]`, `[Squall]`, `[Cyclone]`, `[Front]`, `[Supercell]`, `[SuperCyc]`), plus vessel speed, altitude, flood percentage, and anchor status (`| Anchored`) while aboard a vessel or holding a **Compass**.
+  - `WeatherHudOverlay` displays wind direction/knots with vertical storm draft arrows (updraft/downdraft), barometer (`hPa`) with trend arrow (pulsing red on rapid drops) and storm-watch tags (`[Eye]`, `[Dust]`, `[Squall]`, `[Cyclone]`, `[Front]`, `[Supercell]`, `[SuperCyc]`), plus vessel speed, altitude, flood percentage, and anchor status (`| Anchored`) while aboard a vessel or holding a **Compass**.
 - **Physical Wind Telltales:**
   - **Banners (`BannerBlock` / `WallBannerBlock`):** Swing downwind from their top pivot (`0°` calm up to `~78°` gale) with speed-scaled flutter.
   - **Hanging Lanterns, Chains & Bells:** Swing downwind as plumb-bobs (`atan(wind / g)`, capped at `48°`) with pendulum oscillation.
@@ -271,10 +283,12 @@ Weather runs as independent moving cells coupled to the regional ocean and vesse
 | **Right-click** | `Bed` / `Sign` / `Jukebox` / `Campfire` / `Note Block` / `Bell` | Sleep & set vessel respawn / edit sign / play disc / cook / ring |
 | **Right-click** | `Composter` / `Cake` / `Candle` / `TNT` | Compost (`DataComponents.COMPOSTABLE`), eat slices, light/extinguish, or ignite |
 | **Right-click** | `Fence Gate` | Cycle rudder (`Center / Port / Starboard`) |
+| **Right-click** | `Winch Switch` | Cycle mooring/tow winch mode (`SLACK` / `LOCK` / `REEL`) for adjacent dock post or nearby vessel lines (`±2` horiz, `±1` vert) |
 | **Right-click** | `Ship's Anchor` | Drop / weigh that individual anchor (visual seabed chain reflects scope & opposition slack) |
 | **Right-click** (with `Hoe`) | `Dirt` / `Grass` / `Dirt Path` | Till into `Farmland` (or `Coarse Dirt` → `Dirt`) for shipboard farming |
 | **Right-click** (with `Lead`) | Vessel ↔ Fence / Vessel | Attach dock mooring line (vessel-first or post-first) or ship-to-ship tow line |
-| **Shift + Right-click** (empty hand / `Shears`) | Vessel | Untie all mooring / tow lines on the vessel (returns Leads) |
+| **Shift + Right-click** (with `Lead`) | Any fence/wall/chain post (land or vessel) / `Physics Helm` | Clip or re-anchor a personal **Lifeline** (`6.5` slack, `1.5..20.0` range, `24.0` snap; `Jump` reels in, `Sneak` pays out at `3.0` blocks/s) |
+| **Shift + Right-click** (empty hand / `Shears`) | Vessel | Unclip your personal lifeline first, or untie mooring / tow lines on the vessel (returns Leads) |
 | **Right-click** | `Trim Ballast` | Cycle trim weight (`0..8`, `4` = Neutral) |
 | **Right-click** (with `Bucket` / `Sponge`) | Flooded vessel / 1×1 basin | Bail 1 bucket of interior water, scoop a 1×1 basin water block, or absorb with Sponge |
 | **Right-click** (with `Water Bucket`) | Vessel / Basin / Open water | Fill sealed 1×1 basin, waterlog block, pour into interior, or dump overboard onto open ocean/waves |
@@ -293,7 +307,28 @@ Weather runs as independent moving cells coupled to the regional ocean and vesse
 ### Maritime Continents World Preset (`mc-phy:maritime`)
 - Adds the **Maritime Continents** world generation preset (`generator.mc-phy.maritime`) to the standard world-type selector, tuned for large oceans, archipelagos, and coastal navigation.
 
+### Dedicated Server Setup, Config & Performance
+- **Launch Command:** Run dedicated servers on Java 25 with native access enabled for FFM:
+  ```bash
+  MCPHY_THREADS=8 java -Xms2G -Xmx4G --enable-native-access=ALL-UNNAMED -jar fabric-server.jar nogui
+  ```
+- **Rust Worker Pool (`MCPHY_THREADS`):** Controls the single shared Rayon worker pool used for multi-vessel fluid physics and multi-cluster water simulation. When unset, defaults scale conservatively by `available_parallelism()`: `1–2 CPUs → 1`, `3–4 → 2`, `5–8 → CPUs - 2`, `9+ → 8`.
+- **Server Config (`config/mc-phy-server.properties`):** Auto-created on first server startup (`McPhyServerConfig`). Tunes server-side weather simulation without changing client render LOD:
+
+  | Property | Default | Range | Description |
+  | :--- | :---: | :---: | :--- |
+  | `weather.max_cells` | `12` | `2..48` | Maximum simultaneous weather cells |
+  | `weather.spawn_cooldown_scale` | `0.85` | `0.1..4.0` | Scales spawn interval between weather systems |
+  | `weather.cyclone_cooldown_sec` | `180.0` | `15.0..1200.0` | Minimum cooldown between cyclone spawns |
+  | `weather.storminess_bias` | `0.10` | `-0.5..0.8` | Biases synoptic storminess regimes |
+  | `weather.intensity_scale` | `1.0` | `0.25..2.5` | Scales storm system intensity |
+  | `weather.wind_scale` | `1.0` | `0.25..2.5` | Scales simulated wind speeds |
+
+- **Far-Field Geography (Zero Chunk Gen):** On the server, weather samples a `32×32` ocean/land mask (`128 m` spacing, `4,096×4,096` blocks) directly from `biomeSource.createUncachedResolver(randomState)` so cyclones and storms react naturally to oceans and continents without generating chunks.
+- **Native Library & Linux `glibc`:** Prebuilt natives are bundled under `natives/<os>-<arch>/`. If a Linux server uses an older `glibc` than the build host, rebuild `libmc_phy_core.so` inside the target environment (`cargo build --release --lib` in `rust/`) and replace `natives/linux-x86_64/libmc_phy_core.so` in the mod JAR.
+- **Profiling & Benchmarks:** `/daf perf on|off|status` (alias `/mcphy perf ...`) logs 200-tick rolling wall & CPU timings (`P50`/`P95`/`P99`/`Max`), Rust sub-stages (`wx`/`rw`/`fl`/`te`/`rp`/`cd`), and Java vessel-tick subsystem breakdowns (`furn`/`brew`/`camp`/`logi`/`crop`/`btn`/`plt`/`day`/`prt`/`sea`). Single-cluster `128×128` fine water uses a separable `sin_cos` wave table and deep-ocean fast path serially, while multiple distant clusters parallelize across `worker_pool()`.
+
 ### Native Physics Bridge & Persistence (`PhysicsWorldManager`)
-- Runs the Rust `rapier3d` + shallow-water + weather simulation natively via Java's Foreign Function & Memory (FFM) API (`PhysicsNative`).
-- **Mass & Inertia:** Total mass is the sum of all solid voxel densities (no hard upper mass clamp beyond the `4,096`-block / `±24`-radius assembly limits); diagonal inertia per axis is floored at `0.1` (`inertia_diag.max(0.1)`) in `validator.rs`.
-- **Save/Load Rehydration & Profiling:** Assembled vessels (voxel palette, rotation, velocities, container/furnace/brewing/campfire/jukebox/sign states, anchors), active weather cells (`WeatherSystem`), and conserved basin deltas (`data/mc-phy-basins.properties`) serialize to disk/NBT and rehydrate automatically on load. `/daf perf on|off|status` (or `/mcphy perf ...`) logs 200-tick server and 300-frame client timings (including `prep`/`stokes`/`fine`/`far` wave stages), and `/daf outline on|off|status` toggles the optional moving-block debug outline.
+- Runs the Rust `rapier3d` + shallow-water + weather simulation natively via Java's Foreign Function & Memory (FFM) API (`PhysicsNative`), with startup ABI version and `BodyTransformOut` size guards (`sim_abi_version()`, `sim_transform_out_size()`).
+- **Mass, Inertia & Colliders:** Total mass is the sum of all solid voxel densities (no hard upper mass clamp beyond the `4,096`-block / `±24`-radius assembly limits); diagonal inertia per axis is floored at `0.1` (`inertia_diag.max(0.1)`) in `validator.rs`. Solid voxels are 3D greedy-meshed into merged compound collider cuboids while preserving individual logical voxels for contact damage and interaction.
+- **Save/Load Rehydration:** Assembled vessels (voxel palette, rotation, velocities, container/furnace/brewing/campfire/jukebox/sign states, anchors), active weather cells (`WeatherSystem`), and conserved basin deltas (`data/mc-phy-basins.properties`) serialize to disk/NBT and rehydrate automatically on load. `/daf outline on|off|status` toggles the optional moving-block debug outline.

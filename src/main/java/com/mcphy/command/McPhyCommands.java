@@ -123,7 +123,18 @@ public final class McPhyCommands {
 						CommandSourceStack src = ctx.getSource();
 						src.sendSuccess(() -> Component.literal("DAF debug outline is " + (PerfProfiler.isDebugOutlineEnabled() ? "ON" : "OFF")), false);
 						return 1;
-					})));
+					})))
+			.then(Commands.literal("bench")
+				.then(Commands.literal("idle")
+					.executes(ctx -> benchSpawn(ctx, false, 8))
+					.then(Commands.argument("count", IntegerArgumentType.integer(1, 48))
+						.executes(ctx -> benchSpawn(ctx, false, IntegerArgumentType.getInteger(ctx, "count")))))
+				.then(Commands.literal("functional")
+					.executes(ctx -> benchSpawn(ctx, true, 8))
+					.then(Commands.argument("count", IntegerArgumentType.integer(1, 48))
+						.executes(ctx -> benchSpawn(ctx, true, IntegerArgumentType.getInteger(ctx, "count")))))
+				.then(Commands.literal("clear")
+					.executes(McPhyCommands::benchClear)));
 	}
 
 	private static LiteralArgumentBuilder<CommandSourceStack> spawnSubcommand(
@@ -361,6 +372,130 @@ public final class McPhyCommands {
 
 	private static float defaultHalfLength(byte kind) {
 		return (kind == 1 || kind == 4) ? (kind == 4 ? 480.0f : 320.0f) : 0.0f;
+	}
+
+	private static final java.util.List<java.util.UUID> BENCH_VESSELS = new java.util.ArrayList<>();
+
+	private static void addBenchVox(
+		java.util.List<com.mcphy.block.PhysicsHelmBlock.CapturedVoxel> list,
+		int x, int y, int z,
+		net.minecraft.world.level.block.state.BlockState bs,
+		float density,
+		int flags
+	) {
+		list.add(new com.mcphy.block.PhysicsHelmBlock.CapturedVoxel(
+			(short) x, (short) y, (short) z,
+			net.minecraft.world.level.block.Block.getId(bs),
+			density, flags,
+			net.minecraft.core.BlockPos.ZERO, bs
+		));
+	}
+
+	private static int benchSpawn(com.mojang.brigadier.context.CommandContext<CommandSourceStack> ctx, boolean functional, int count) {
+		CommandSourceStack src = ctx.getSource();
+		ServerLevel level = src.getServer().overworld();
+		PhysicsWorldManager mgr = PhysicsWorldManager.get(src.getServer());
+		if (mgr == null) {
+			return 0;
+		}
+		net.minecraft.world.phys.Vec3 base = src.getPosition();
+		int ox0 = (int) Math.floor(base.x) + 12;
+		int oy0 = Math.max(63, (int) Math.floor(base.y));
+		int oz0 = (int) Math.floor(base.z);
+		net.minecraft.world.level.block.state.BlockState plank = net.minecraft.world.level.block.Blocks.OAK_PLANKS.defaultBlockState();
+		int solidFlag = com.mcphy.block.PhysicsHelmBlock.FLAG_SOLID;
+
+		int spawned = 0;
+		for (int i = 0; i < count; i++) {
+			java.util.List<com.mcphy.block.PhysicsHelmBlock.CapturedVoxel> captured = new java.util.ArrayList<>();
+			for (int x = -4; x <= 4; x++) {
+				for (int z = -7; z <= 7; z++) {
+					addBenchVox(captured, x, 0, z, plank, 0.5f, solidFlag);
+					if (x == -4 || x == 4 || z == -7 || z == 7) {
+						addBenchVox(captured, x, 1, z, plank, 0.5f, solidFlag);
+					}
+				}
+			}
+			// Helm at center
+			net.minecraft.world.level.block.state.BlockState helm = com.mcphy.block.ModBlocks.PHYSICS_HELM.defaultBlockState();
+			addBenchVox(captured, 0, 1, 0, helm, 0.6f, solidFlag | com.mcphy.block.PhysicsHelmBlock.FLAG_HELM);
+			if (functional) {
+				net.minecraft.world.level.block.state.BlockState farm = net.minecraft.world.level.block.Blocks.FARMLAND.defaultBlockState();
+				net.minecraft.world.level.block.state.BlockState wheat = net.minecraft.world.level.block.Blocks.WHEAT.defaultBlockState();
+				net.minecraft.world.level.block.state.BlockState water = net.minecraft.world.level.block.Blocks.WATER.defaultBlockState();
+				net.minecraft.world.level.block.state.BlockState furn = net.minecraft.world.level.block.Blocks.FURNACE.defaultBlockState();
+				net.minecraft.world.level.block.state.BlockState brew = net.minecraft.world.level.block.Blocks.BREWING_STAND.defaultBlockState();
+				net.minecraft.world.level.block.state.BlockState camp = net.minecraft.world.level.block.Blocks.CAMPFIRE.defaultBlockState();
+				net.minecraft.world.level.block.state.BlockState hop = net.minecraft.world.level.block.Blocks.HOPPER.defaultBlockState();
+				net.minecraft.world.level.block.state.BlockState plate = net.minecraft.world.level.block.Blocks.OAK_PRESSURE_PLATE.defaultBlockState();
+				net.minecraft.world.level.block.state.BlockState day = net.minecraft.world.level.block.Blocks.DAYLIGHT_DETECTOR.defaultBlockState();
+				for (int x = -3; x <= 3; x++) {
+					for (int z = -5; z <= -2; z++) {
+						boolean isWater = (x == 0 && z == -3);
+						addBenchVox(captured, x, 1, z, isWater ? water : farm, 0.6f, solidFlag);
+						if (!isWater) {
+							addBenchVox(captured, x, 2, z, wheat, 0.1f, 0);
+						}
+					}
+				}
+				for (int x = -3; x <= 3; x++) {
+					addBenchVox(captured, x, 1, 2, furn, 1.0f, solidFlag);
+					addBenchVox(captured, x, 1, 3, hop, 0.8f, solidFlag);
+					addBenchVox(captured, x, 1, 4, (x % 2 == 0) ? brew : camp, 0.6f, solidFlag);
+					addBenchVox(captured, x, 1, 5, plate, 0.1f, 0);
+					addBenchVox(captured, x, 1, 6, day, 0.3f, solidFlag);
+				}
+			} else {
+				// Fill the exact same positions with inert planks so idle and functional have identical voxel counts.
+				for (int x = -3; x <= 3; x++) {
+					for (int z = -5; z <= -2; z++) {
+						boolean isWater = (x == 0 && z == -3);
+						addBenchVox(captured, x, 1, z, plank, 0.5f, solidFlag);
+						if (!isWater) {
+							addBenchVox(captured, x, 2, z, plank, 0.5f, solidFlag);
+						}
+					}
+				}
+				for (int x = -3; x <= 3; x++) {
+					addBenchVox(captured, x, 1, 2, plank, 0.5f, solidFlag);
+					addBenchVox(captured, x, 1, 3, plank, 0.5f, solidFlag);
+					addBenchVox(captured, x, 1, 4, plank, 0.5f, solidFlag);
+					addBenchVox(captured, x, 1, 5, plank, 0.5f, solidFlag);
+					addBenchVox(captured, x, 1, 6, plank, 0.5f, solidFlag);
+				}
+			}
+			int col = i % 6;
+			int row = i / 6;
+			net.minecraft.core.BlockPos origin = new net.minecraft.core.BlockPos(ox0 + col * 16, oy0, oz0 + row * 22);
+			com.mcphy.entity.PhysicsVesselEntity entity = com.mcphy.entity.PhysicsVesselEntity.create(level, 0L, origin, captured);
+			level.addFreshEntity(entity);
+			BENCH_VESSELS.add(entity.getUUID());
+			spawned++;
+		}
+		final int s = spawned;
+		src.sendSuccess(() -> Component.literal("Spawned " + s + " bench vessels (" + (functional ? "functional" : "idle") + "; native bodies auto-hydrate on next tick)."), false);
+		return s;
+	}
+
+	private static int benchClear(com.mojang.brigadier.context.CommandContext<CommandSourceStack> ctx) {
+		CommandSourceStack src = ctx.getSource();
+		ServerLevel level = src.getServer().overworld();
+		PhysicsWorldManager mgr = PhysicsWorldManager.get(src.getServer());
+		int removed = 0;
+		for (java.util.UUID id : BENCH_VESSELS) {
+			net.minecraft.world.entity.Entity e = level.getEntity(id);
+			if (e instanceof com.mcphy.entity.PhysicsVesselEntity v) {
+				if (mgr != null && v.getBodyId() != 0L) {
+					mgr.removeVessel(v.getBodyId());
+				}
+				v.discard();
+				removed++;
+			}
+		}
+		BENCH_VESSELS.clear();
+		final int r = removed;
+		src.sendSuccess(() -> Component.literal("Cleared " + r + " bench vessels."), false);
+		return r;
 	}
 
 	private static String kindLabel(byte kind) {

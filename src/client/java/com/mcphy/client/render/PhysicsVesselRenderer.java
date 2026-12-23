@@ -318,7 +318,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 				int wg = (waterRgb >> 8) & 0xFF;
 				int wb = waterRgb & 0xFF;
 				var sprite = Minecraft.getInstance().getAtlasManager()
-					.getAtlasOrThrow(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS)
+					.getAtlasOrThrow(net.minecraft.data.AtlasIds.BLOCKS)
 					.getSprite(net.minecraft.resources.Identifier.withDefaultNamespace("block/water_still"));
 				float u0 = sprite.getU0(), u1 = sprite.getU1();
 				float v0 = sprite.getV0(), v1 = sprite.getV1();

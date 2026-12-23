@@ -30,9 +30,10 @@ public final class WeatherHudOverlay {
 		}
 
 		PhysicsVesselEntity aboard = findAboardVessel(mc);
+		DeckCollisionHandler.ClientLifelineStatus lifeline = DeckCollisionHandler.getLocalPlayerLifeline(mc.player);
 		boolean holdingCompass = mc.player.getMainHandItem().is(Items.COMPASS)
 			|| mc.player.getOffhandItem().is(Items.COMPASS);
-		if (aboard == null && !holdingCompass) {
+		if (aboard == null && lifeline == null && !holdingCompass) {
 			return;
 		}
 
@@ -100,12 +101,30 @@ public final class WeatherHudOverlay {
 			}
 		}
 
+		String line4 = null;
+		int line4Color = 0xFFAAD8FF;
+		if (lifeline != null) {
+			if (lifeline.reeling()) {
+				line4 = String.format(Locale.ROOT, "Lifeline: %.1f / %.1fm [REELING]", lifeline.dist(), lifeline.slackLen());
+				line4Color = 0xFFFFEE77;
+			} else if (lifeline.taut()) {
+				line4 = String.format(Locale.ROOT, "Lifeline: %.1f / %.1fm [TAUT - Jump to reel]", lifeline.dist(), lifeline.slackLen());
+				line4Color = lifeline.dist() > 14.0f ? 0xFFFF6655 : 0xFFFFBB55;
+			} else {
+				line4 = String.format(Locale.ROOT, "Lifeline: %.1f / %.1fm", lifeline.dist(), lifeline.slackLen());
+				line4Color = 0xFF99EECC;
+			}
+		}
+
 		Font font = mc.font;
 		int width = Math.max(font.width(line1), font.width(line2));
 		if (line3 != null) {
 			width = Math.max(width, font.width(line3));
 		}
-		int lines = line3 != null ? 3 : 2;
+		if (line4 != null) {
+			width = Math.max(width, font.width(line4));
+		}
+		int lines = 2 + (line3 != null ? 1 : 0) + (line4 != null ? 1 : 0);
 		int boxX = 8;
 		int boxY = 8;
 		int boxW = width + 12;
@@ -114,8 +133,13 @@ public final class WeatherHudOverlay {
 		gfx.fill(boxX, boxY, boxX + boxW, boxY + boxH, 0x88101822);
 		gfx.text(font, line1, boxX + 6, boxY + 5, 0xFFE8F4FF, true);
 		gfx.text(font, line2, boxX + 6, boxY + 16, pressureColor, true);
+		int nextY = boxY + 27;
 		if (line3 != null) {
-			gfx.text(font, line3, boxX + 6, boxY + 27, 0xFFB8F0C8, true);
+			gfx.text(font, line3, boxX + 6, nextY, 0xFFB8F0C8, true);
+			nextY += 11;
+		}
+		if (line4 != null) {
+			gfx.text(font, line4, boxX + 6, nextY, line4Color, true);
 		}
 	}
 

@@ -35,8 +35,19 @@ public final class StormRainRenderer {
 	private static final Identifier RAIN_TEX = Identifier.withDefaultNamespace("textures/environment/rain.png");
 
 	private static final Long2IntOpenHashMap ROOF_BY_COL = new Long2IntOpenHashMap();
+	// Cached per-column terrain height + biome precipitation weights:
+	// bits 0..15: terrainY (signed short), bits 16..23: biomeWeight*255, bit 24: colSnow, bit 25: colDust
+	private static final Long2IntOpenHashMap COL_CACHE = new Long2IntOpenHashMap();
+	private static int cacheAnchorX = Integer.MIN_VALUE;
+	private static int cacheAnchorZ = Integer.MIN_VALUE;
+	private static boolean cacheSnowState = false;
+	private static boolean cacheDustState = false;
+	private static int cacheAgeFrames = 0;
 
-	static { ROOF_BY_COL.defaultReturnValue(Integer.MIN_VALUE); }
+	static {
+		ROOF_BY_COL.defaultReturnValue(Integer.MIN_VALUE);
+		COL_CACHE.defaultReturnValue(Integer.MIN_VALUE);
+	}
 
 	private StormRainRenderer() {
 	}
@@ -154,22 +165,35 @@ public final class StormRainRenderer {
 		float vScroll = timeSec * vScrollRate;
 		float swirlSpeed = 0.65f + windSpeed * 0.14f;
 
-		// Continuous grid calibrated so standard OG Minecraft density sits around rain ~0.55-0.65,
-		// light showers (<0.40) are sparse, and only major storms (>0.75) push past OG density.
-		int nearRadius = 9;
-		int farRadius = 18;
-		float oddColFade = smoothstep(0.52f, 0.88f, rain);
+		// Continuous grid calibrated so light showers (<0.35) are sparse, normal fronts (0.35-0.65)
+		// match OG Minecraft density, and only severe storms (>0.68) bring in the outer far ring.
+		int nearRadius = 8;
+		int farRadius = 15;
 		int cx0 = (int) Math.floor(camX);
 		int cz0 = (int) Math.floor(camZ);
+		if (cacheAnchorX == Integer.MIN_VALUE
+			|| Math.abs(cx0 - cacheAnchorX) >= 4
+			|| Math.abs(cz0 - cacheAnchorZ) >= 4
+			|| cacheSnowState != isSnow
+			|| cacheDustState != isDust
+			|| ++cacheAgeFrames >= 20) {
+			COL_CACHE.clear();
+			cacheAnchorX = cx0;
+			cacheAnchorZ = cz0;
+			cacheSnowState = isSnow;
+			cacheDustState = isDust;
+			cacheAgeFrames = 0;
+		}
+		float activeFrac = 0.22f + 0.78f * smoothstep(0.15f, 0.90f, rain);
 		Matrix4f mat = pose.pose();
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
 		renderRainRing(mc, pose, vc, mat, cursor, camX, camY, camZ, rain, windX, windZ, windSpeed,
 			domKind, isSnow, isHail, isDust, leanX, leanZ, timeSec, vScroll, swirlSpeed,
-			cx0, cz0, 1, nearRadius, 1, oddColFade, false);
+			cx0, cz0, 1, nearRadius, 1, activeFrac, false);
 
-		if (rain > 0.50f) {
-			float farFade = smoothstep(0.50f, 0.92f, rain);
+		if (rain > 0.68f) {
+			float farFade = smoothstep(0.68f, 0.96f, rain);
 			int farCx0 = Math.floorDiv(cx0, 3) * 3;
 			int farCz0 = Math.floorDiv(cz0, 3) * 3;
 			renderRainRing(mc, pose, vc, mat, cursor, camX, camY, camZ, rain, windX, windZ, windSpeed,
@@ -229,52 +253,68 @@ public final class StormRainRenderer {
 				int wz = cz0 + dz;
 				float colDensity = 1.0f;
 				if (!isFarRing) {
-					if (((wx ^ wz) & 1) != 0) {
-						colDensity = densityFade;
-					} else if ((wx & 1) != 0) {
-						// Even-checkerboard columns fade in over light-to-moderate rain (0.18..0.48)
-						colDensity = smoothstep(0.18f, 0.48f, rain);
+					float h = colHash(wx, wz);
+					if (h > densityFade + 0.14f) {
+						continue;
 					}
+					colDensity = h <= densityFade ? 1.0f : (1.0f - (h - densityFade) / 0.14f);
 					if (colDensity <= 0.04f) {
 						continue;
 					}
 				} else {
 					colDensity = densityFade;
 				}
-				// 5-tap biome weather blending across +-8 blocks so biome borders fade smoothly
-				float rainWeight = 0.0f;
-				float snowWeight = 0.0f;
-				float dustWeight = 0.0f;
-				int seaLvl = mc.level.getSeaLevel();
+				long colKey = HullPocketHelper.packXZ(wx, wz);
+				int cached = COL_CACHE.get(colKey);
 				int camYi = (int) Math.floor(camY);
-				final int[] tapOx = { 0, -8, 8, 0, 0 };
-				final int[] tapOz = { 0, 0, 0, -8, 8 };
-				final float[] tapW = { 2.0f, 1.0f, 1.0f, 1.0f, 1.0f };
-				for (int t = 0; t < 5; t++) {
-					cursor.set(wx + tapOx[t], camYi, wz + tapOz[t]);
-					var b = mc.level.getBiome(cursor);
-					Biome.Precipitation p = b.value().getPrecipitationAt(cursor, seaLvl);
-					boolean sav = b.is(net.minecraft.tags.BiomeTags.IS_SAVANNA);
-					boolean hasP = b.value().hasPrecipitation();
-					float w = tapW[t] / 6.0f;
-					if (p == Biome.Precipitation.SNOW || (isSnow && hasP)) {
-						snowWeight += w;
-					} else if (p == Biome.Precipitation.RAIN || sav) {
-						rainWeight += w;
-					} else if (isDust && !hasP && !sav) {
-						dustWeight += w;
+				float biomeWeight;
+				boolean colSnow;
+				boolean colDust;
+				int terrainY;
+				if (cached != Integer.MIN_VALUE) {
+					terrainY = (short) (cached & 0xFFFF);
+					biomeWeight = ((cached >>> 16) & 0xFF) / 255.0f;
+					colSnow = (cached & (1 << 24)) != 0;
+					colDust = (cached & (1 << 25)) != 0;
+				} else {
+					// 5-tap biome weather blending across +-8 blocks so biome borders fade smoothly
+					float rainWeight = 0.0f;
+					float snowWeight = 0.0f;
+					float dustWeight = 0.0f;
+					int seaLvl = mc.level.getSeaLevel();
+					final int[] tapOx = { 0, -8, 8, 0, 0 };
+					final int[] tapOz = { 0, 0, 0, -8, 8 };
+					final float[] tapW = { 2.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+					for (int t = 0; t < 5; t++) {
+						cursor.set(wx + tapOx[t], camYi, wz + tapOz[t]);
+						var b = mc.level.getBiome(cursor);
+						Biome.Precipitation p = b.value().getPrecipitationAt(cursor, seaLvl);
+						boolean sav = b.is(net.minecraft.tags.BiomeTags.IS_SAVANNA);
+						boolean hasP = b.value().hasPrecipitation();
+						float w = tapW[t] / 6.0f;
+						if (p == Biome.Precipitation.SNOW || (isSnow && hasP)) {
+							snowWeight += w;
+						} else if (p == Biome.Precipitation.RAIN || sav) {
+							rainWeight += w;
+						} else if (isDust && !hasP && !sav) {
+							dustWeight += w;
+						}
 					}
+					biomeWeight = Math.max(rainWeight, Math.max(snowWeight, dustWeight));
+					colSnow = snowWeight >= rainWeight && snowWeight >= dustWeight;
+					colDust = !colSnow && dustWeight > rainWeight;
+					terrainY = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz);
+					int bwInt = Math.max(0, Math.min(255, Math.round(biomeWeight * 255.0f)));
+					int packed = (terrainY & 0xFFFF) | (bwInt << 16)
+						| (colSnow ? (1 << 24) : 0)
+						| (colDust ? (1 << 25) : 0);
+					COL_CACHE.put(colKey, packed);
 				}
-				float biomeWeight = Math.max(rainWeight, Math.max(snowWeight, dustWeight));
 				if (biomeWeight <= 0.02f) {
 					continue;
 				}
 				cursor.set(wx, camYi, wz);
-				boolean colSnow = snowWeight >= rainWeight && snowWeight >= dustWeight;
-				boolean colDust = !colSnow && dustWeight > rainWeight;
-
-				int terrainY = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz);
-				int roofY = ROOF_BY_COL.get(HullPocketHelper.packXZ(wx, wz));
+				int roofY = ROOF_BY_COL.get(colKey);
 				int bottomY = roofY != Integer.MIN_VALUE ? Math.max(terrainY, roofY) : terrainY;
 				float shelterFactor = 1.0f;
 				float yBot = Math.max(bottomY, camY - 9.0f);
@@ -308,10 +348,10 @@ public final class StormRainRenderer {
 				float bandAlpha = minBand + (1.0f - minBand) * smoothstep(0.28f, 0.78f, band);
 				float dist = (float) Math.sqrt(distSq);
 				float distFade = isFarRing
-					? smoothstep(6.5f, 10.0f, dist) * (1.0f - smoothstep(12.5f, maxRadius, dist)) * 0.62f
+					? smoothstep(6.5f, 9.5f, dist) * (1.0f - smoothstep(11.0f, maxRadius, dist)) * 0.55f
 					: 1.0f - smoothstep(maxRadius * 0.55f, maxRadius + 1.0f, dist);
-				float rainCurve = rain * (0.45f + 0.55f * rain);
-				int alpha = (int) Math.max(0, Math.min(185, (14 + rainCurve * 126) * bandAlpha * distFade * biomeWeight * colDensity * shelterFactor));
+				float rainCurve = rain * rain * (0.65f + 0.35f * rain);
+				int alpha = (int) Math.max(0, Math.min(165, (10 + rainCurve * 124) * bandAlpha * distFade * biomeWeight * colDensity * shelterFactor));
 				if (alpha < 10) {
 					continue;
 				}
@@ -380,6 +420,12 @@ public final class StormRainRenderer {
 		vc.addVertex(mat, x0, y0, z0).setColor(r, g, b, alphaBot).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
 		vc.addVertex(mat, x3, y3, z3).setColor(r, g, b, alphaTop).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
 		vc.addVertex(mat, x2, y2, z2).setColor(r, g, b, alphaTop).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(pose, 0, 1, 0);
+	}
+
+	private static float colHash(int x, int z) {
+		int h = x * 374761393 + z * 668265263;
+		h = (h ^ (h >>> 13)) * 1274126177;
+		return ((h ^ (h >>> 16)) & 0xFFFF) / 65535.0f;
 	}
 
 	private static float smoothstep(float edge0, float edge1, float x) {

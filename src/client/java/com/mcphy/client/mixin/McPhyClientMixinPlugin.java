@@ -26,6 +26,10 @@ public final class McPhyClientMixinPlugin implements IMixinConfigPlugin {
 		if (mixinClassName.endsWith("SodiumFluidRendererMixin")) {
 			return FabricLoader.getInstance().isModLoaded("sodium");
 		}
+		if (mixinClassName.endsWith("BetterCombatTargetFinderMixin")
+			|| mixinClassName.endsWith("BetterCombatOcclusionMixin")) {
+			return FabricLoader.getInstance().isModLoaded("bettercombat");
+		}
 		return true;
 	}
 

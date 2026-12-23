@@ -7,7 +7,9 @@
 		"LivingEntityClimbMixin",
 		"VesselSleepMixin",
 		"VesselLineOfSightMixin",
-		"VesselExplosionMixin"
+		"VesselExplosionMixin",
+		"WeatherCommandClearMixin",
+		"ServerLevelWeatherMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

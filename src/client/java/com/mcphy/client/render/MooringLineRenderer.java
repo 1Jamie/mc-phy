@@ -43,6 +43,9 @@ public final class MooringLineRenderer {
 
 	private static final Identifier WHITE_TEX_ID = Identifier.withDefaultNamespace("block/white_concrete");
 	private static volatile List<ModPayloads.TetherEntry> activeTethers = List.of();
+	private static volatile List<ModPayloads.LifelineEntry> activeLifelines = List.of();
+	private static long lastLifelineRevision = -1L;
+	private static Identifier lastLifelineDim = null;
 	private static final Map<Long, ClientAnchorDrop> CLIENT_ANCHOR_DROPS = new HashMap<>();
 
 	private MooringLineRenderer() {
@@ -50,6 +53,27 @@ public final class MooringLineRenderer {
 
 	public static void update(ModPayloads.TetherSyncPayload payload) {
 		activeTethers = payload != null ? payload.tethers() : List.of();
+	}
+
+	public static void updateLifelines(ModPayloads.LifelineSyncPayload payload) {
+		if (payload == null) {
+			return;
+		}
+		if (lastLifelineDim != null && !lastLifelineDim.equals(payload.dimension())) {
+			lastLifelineRevision = -1L;
+		}
+		if (payload.revision() <= lastLifelineRevision) {
+			return;
+		}
+		lastLifelineRevision = payload.revision();
+		lastLifelineDim = payload.dimension();
+		activeLifelines = payload.lifelines();
+	}
+
+	public static void clearLifelines() {
+		lastLifelineRevision = -1L;
+		lastLifelineDim = null;
+		activeLifelines = List.of();
 	}
 
 	public static void initialize() {
@@ -62,6 +86,8 @@ public final class MooringLineRenderer {
 			return;
 		}
 		List<ModPayloads.TetherEntry> list = activeTethers;
+		List<ModPayloads.LifelineEntry> lifelines = (lastLifelineDim != null && mc.level.dimension().identifier().equals(lastLifelineDim))
+			? activeLifelines : List.of();
 		List<PhysicsVesselEntity> nearbyVessels = mc.level.getEntitiesOfClass(
 			PhysicsVesselEntity.class,
 			mc.player.getBoundingBox().inflate(96.0)
@@ -77,7 +103,7 @@ public final class MooringLineRenderer {
 			}
 			if (hasAnyAnchor) break;
 		}
-		if (list.isEmpty() && !hasAnyAnchor) {
+		if (list.isEmpty() && lifelines.isEmpty() && !hasAnyAnchor) {
 			CLIENT_ANCHOR_DROPS.clear();
 			return;
 		}
@@ -100,6 +126,9 @@ public final class MooringLineRenderer {
 			(pose, vc) -> {
 				if (!list.isEmpty()) {
 					renderAllTethers(pose, vc, mc, list, u, v);
+				}
+				if (!lifelines.isEmpty()) {
+					renderAllLifelines(pose, vc, mc, lifelines, u, v);
 				}
 				if (drawAnchors) {
 					renderAllShipAnchors(pose, vc, mc, nearbyVessels, u, v);
@@ -125,35 +154,36 @@ public final class MooringLineRenderer {
 		Vector3f pB = new Vector3f();
 		Quaternionf rot = new Quaternionf();
 		BlockPos.MutableBlockPos lightPos = new BlockPos.MutableBlockPos();
+		float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
 
 		for (ModPayloads.TetherEntry t : list) {
 			if (!(mc.level.getEntity(t.entityIdA()) instanceof PhysicsVesselEntity vA)) {
 				continue;
 			}
-			vA.getInterpolatedRotation(1.0f, rot);
+			vA.getInterpolatedRotation(pt, rot);
 			pA.set(
 				t.lxA() - vA.getComLocal().x,
 				t.lyA() - vA.getComLocal().y,
 				t.lzA() - vA.getComLocal().z
 			).rotate(rot).add(
-				(float) vA.getInterpolatedX(1.0f),
-				(float) vA.getInterpolatedY(1.0f),
-				(float) vA.getInterpolatedZ(1.0f)
+				(float) vA.getInterpolatedX(pt),
+				(float) vA.getInterpolatedY(pt),
+				(float) vA.getInterpolatedZ(pt)
 			);
 
 			if (t.entityIdB() >= 0) {
 				if (!(mc.level.getEntity(t.entityIdB()) instanceof PhysicsVesselEntity vB)) {
 					continue;
 				}
-				vB.getInterpolatedRotation(1.0f, rot);
+				vB.getInterpolatedRotation(pt, rot);
 				pB.set(
 					t.lxB() - vB.getComLocal().x,
 					t.lyB() - vB.getComLocal().y,
 					t.lzB() - vB.getComLocal().z
 				).rotate(rot).add(
-					(float) vB.getInterpolatedX(1.0f),
-					(float) vB.getInterpolatedY(1.0f),
-					(float) vB.getInterpolatedZ(1.0f)
+					(float) vB.getInterpolatedX(pt),
+					(float) vB.getInterpolatedY(pt),
+					(float) vB.getInterpolatedZ(pt)
 				);
 			} else {
 				pB.set(t.worldBX(), t.worldBY(), t.worldBZ());
@@ -168,7 +198,84 @@ public final class MooringLineRenderer {
 			int blk = mc.level.getBrightness(LightLayer.BLOCK, lightPos);
 			int light = (sky << 20) | (blk << 4);
 
-			emitLeashStrip(pose, vc, mat, pA, pB, t.restLen(), light, false, 0.14f, u, v);
+			float dist = pA.distance(pB);
+			float minSag = dist >= t.restLen() ? 0.0f : 0.06f;
+			emitLeashStrip(pose, vc, mat, pA, pB, t.restLen(), light, false, minSag, u, v);
+		}
+	}
+
+	private static void renderAllLifelines(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		Minecraft mc,
+		List<ModPayloads.LifelineEntry> lifelines,
+		float u,
+		float v
+	) {
+		Matrix4f mat = pose.pose();
+		Vector3f pA = new Vector3f();
+		Vector3f pB = new Vector3f();
+		Quaternionf rot = new Quaternionf();
+		BlockPos.MutableBlockPos lightPos = new BlockPos.MutableBlockPos();
+		float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+
+		for (ModPayloads.LifelineEntry l : lifelines) {
+			if (!(mc.level.getEntity(l.playerEntityId()) instanceof net.minecraft.world.entity.player.Player player) || player.isRemoved()) {
+				continue;
+			}
+			Vec3 playerPos = player.getPosition(pt);
+			boolean localFirstPerson = (player == mc.player && mc.options.getCameraType().isFirstPerson());
+			float waistY = localFirstPerson ? 0.55f : 0.90f;
+			pB.set((float) playerPos.x, (float) playerPos.y + waistY, (float) playerPos.z);
+
+			if (l.bodyId() == 0L) {
+				pA.set(l.wrapX(), l.wrapY(), l.wrapZ());
+				lightPos.set((pA.x + pB.x) * 0.5f, (pA.y + pB.y) * 0.5f, (pA.z + pB.z) * 0.5f);
+				int sky = mc.level.getBrightness(LightLayer.SKY, lightPos);
+				int blk = mc.level.getBrightness(LightLayer.BLOCK, lightPos);
+				int light = (sky << 20) | (blk << 4);
+				float dist = pA.distance(pB);
+				float minSag = (l.taut() || dist >= l.slackLen()) ? 0.0f : 0.14f;
+				emitLeashStrip(pose, vc, mat, pA, pB, l.slackLen(), light, false, minSag, u, v);
+				if (l.reeling()) {
+					emitAnchorHead(pose, vc, mat, pA.x, pA.y - 0.08f, pA.z, light, u, v);
+				}
+				continue;
+			}
+			if (!(mc.level.getEntity(l.vesselEntityId()) instanceof PhysicsVesselEntity vessel) || vessel.isRemoved()) {
+				continue;
+			}
+			vessel.getInterpolatedRotation(pt, rot);
+			Vector3f com = vessel.getComLocal();
+			pA.set(l.lx() - com.x, l.ly() - com.y, l.lz() - com.z)
+				.rotate(rot)
+				.add((float) vessel.getInterpolatedX(pt), (float) vessel.getInterpolatedY(pt), (float) vessel.getInterpolatedZ(pt));
+
+			lightPos.set((pA.x + pB.x) * 0.5f, (pA.y + pB.y) * 0.5f, (pA.z + pB.z) * 0.5f);
+			int sky = mc.level.getBrightness(LightLayer.SKY, lightPos);
+			int blk = mc.level.getBrightness(LightLayer.BLOCK, lightPos);
+			int light = (sky << 20) | (blk << 4);
+
+			float dist;
+			if (l.hasWrap()) {
+				Vector3f pWrap = new Vector3f(l.wrapX() - com.x, l.wrapY() - com.y, l.wrapZ() - com.z)
+					.rotate(rot)
+					.add((float) vessel.getInterpolatedX(pt), (float) vessel.getInterpolatedY(pt), (float) vessel.getInterpolatedZ(pt));
+				float seg1 = pA.distance(pWrap);
+				float seg2 = pWrap.distance(pB);
+				dist = seg1 + seg2;
+				float remSlack = Math.max(0.5f, l.slackLen() - seg1);
+				float minSag = (l.taut() || seg2 >= remSlack) ? 0.02f : 0.14f;
+				emitLeashStrip(pose, vc, mat, pA, pWrap, seg1, light, false, 0.02f, u, v);
+				emitLeashStrip(pose, vc, mat, pWrap, pB, remSlack, light, false, minSag, u, v);
+			} else {
+				dist = pA.distance(pB);
+				float minSag = (l.taut() || dist >= l.slackLen()) ? 0.02f : 0.16f;
+				emitLeashStrip(pose, vc, mat, pA, pB, l.slackLen(), light, false, minSag, u, v);
+			}
+			if (l.reeling()) {
+				emitAnchorHead(pose, vc, mat, pA.x, pA.y - 0.08f, pA.z, light, u, v);
+			}
 		}
 	}
 
@@ -346,11 +453,15 @@ public final class MooringLineRenderer {
 		float dz = pB.z - pA.z;
 		float dist = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
 		float slack = Math.max(0.0f, restLen - dist);
-		float sag = Math.min(2.8f, minSag + slack * 0.35f);
+		float tension = dist > restLen
+			? Math.min(1.0f, (dist - restLen) / Math.max(1.5f, restLen * 0.35f))
+			: 0.0f;
+		float sag = tension > 0.0f ? 0.0f : Math.min(2.8f, minSag + slack * 0.35f);
+		float halfW = isChain ? 0.032f : (0.034f - 0.008f * tension);
 
 		float hLen = (float) Math.hypot(dx, dz);
-		float px = hLen > 1e-4f ? (-dz / hLen) * 0.032f : 0.032f;
-		float pz = hLen > 1e-4f ? (dx / hLen) * 0.032f : 0.0f;
+		float px = hLen > 1e-4f ? (-dz / hLen) * halfW : halfW;
+		float pz = hLen > 1e-4f ? (dx / hLen) * halfW : 0.0f;
 
 		final int segments = 16;
 		for (int i = 0; i < segments; i++) {
@@ -372,9 +483,17 @@ public final class MooringLineRenderer {
 			}
 
 			boolean dark = (i & 1) == 0;
-			int r = isChain ? (dark ? 48 : 74) : (dark ? 76 : 104);
-			int g = isChain ? (dark ? 52 : 78) : (dark ? 52 : 76);
-			int b = isChain ? (dark ? 58 : 88) : (dark ? 28 : 44);
+			int r, g, b;
+			if (isChain) {
+				r = dark ? 48 : 74;
+				g = dark ? 52 : 78;
+				b = dark ? 58 : 88;
+			} else {
+				// Subtle rope-strain tint: dark brown when slack, warmer taut tan under heavy load
+				r = (int) ((dark ? 76 : 104) + tension * 58.0f);
+				g = (int) ((dark ? 52 : 76) + tension * 22.0f);
+				b = (int) ((dark ? 28 : 44) - tension * 6.0f);
+			}
 
 			// Crossed horizontal + vertical ribbon planes so rope/chain is visible from any angle
 			emitQuadVtx(pose, vc, mat, x0 - px, y0, z0 - pz, r, g, b, light, u, v);
@@ -382,10 +501,10 @@ public final class MooringLineRenderer {
 			emitQuadVtx(pose, vc, mat, x1 + px, y1, z1 + pz, r, g, b, light, u, v);
 			emitQuadVtx(pose, vc, mat, x1 - px, y1, z1 - pz, r, g, b, light, u, v);
 
-			emitQuadVtx(pose, vc, mat, x0, y0 - 0.032f, z0, r, g, b, light, u, v);
-			emitQuadVtx(pose, vc, mat, x0, y0 + 0.032f, z0, r, g, b, light, u, v);
-			emitQuadVtx(pose, vc, mat, x1, y1 + 0.032f, z1, r, g, b, light, u, v);
-			emitQuadVtx(pose, vc, mat, x1, y1 - 0.032f, z1, r, g, b, light, u, v);
+			emitQuadVtx(pose, vc, mat, x0, y0 - halfW, z0, r, g, b, light, u, v);
+			emitQuadVtx(pose, vc, mat, x0, y0 + halfW, z0, r, g, b, light, u, v);
+			emitQuadVtx(pose, vc, mat, x1, y1 + halfW, z1, r, g, b, light, u, v);
+			emitQuadVtx(pose, vc, mat, x1, y1 - halfW, z1, r, g, b, light, u, v);
 		}
 	}
 }
