@@ -1,4 +1,4 @@
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use ndshape::{RuntimeShape, Shape};
 
 use crate::hull::HullGrid;
@@ -25,6 +25,62 @@ pub struct AnchorPoint {
     pub scope: f32,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CompartmentState {
+    pub flood_vol: f32,
+    pub ballast_vol: f32,
+    pub slosh_tilt: Vec2, // slope (dh/dx, dh/dz) in vessel local XZ
+    pub slosh_vel: Vec2,  // slope rate of change (1/s)
+}
+
+/// Computes normalized kinetic + potential energy of the 2-DOF slosh oscillator for a compartment.
+pub fn slosh_energy(comp: &crate::hull::Compartment, st: &CompartmentState) -> f32 {
+    let lx = comp.span_x.max(1.0);
+    let lz = comp.span_z.max(1.0);
+    let omega_x = (GRAVITY / lx).sqrt().clamp(0.8, 6.0);
+    let omega_z = (GRAVITY / lz).sqrt().clamp(0.8, 6.0);
+    0.5 * (st.slosh_vel.x * st.slosh_vel.x + omega_x * omega_x * st.slosh_tilt.x * st.slosh_tilt.x)
+        + 0.5
+            * (st.slosh_vel.y * st.slosh_vel.y
+                + omega_z * omega_z * st.slosh_tilt.y * st.slosh_tilt.y)
+}
+
+/// Deterministic 16-iteration bisection solving for scalar shift `lambda` such that
+/// `sum_i clamp(base + slope.dot(r_xz_i) + lambda, 0, 1) == target_vol`.
+pub fn solve_bisection_lambda(
+    comp: &crate::hull::Compartment,
+    base_fill: f32,
+    slope: Vec2,
+    target_vol: f32,
+) -> f32 {
+    let cx = comp.centroid_local.x;
+    let cz = comp.centroid_local.z;
+    let mut max_abs_off = 0.0f32;
+    for &[lx, _, lz] in &comp.cells {
+        let off = (slope.x * (lx as f32 - cx) + slope.y * (lz as f32 - cz)).abs();
+        if off > max_abs_off {
+            max_abs_off = off;
+        }
+    }
+    let mut lo = -(1.0 + max_abs_off);
+    let mut hi = 1.0 + max_abs_off;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let mut sum = 0.0f32;
+        for &[lx, _, lz] in &comp.cells {
+            let f = (base_fill + slope.x * (lx as f32 - cx) + slope.y * (lz as f32 - cz) + mid)
+                .clamp(0.0, 1.0);
+            sum += f;
+        }
+        if sum < target_vol {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 pub struct LocalFluid {
     pub origin_x: i32,
     pub origin_z: i32,
@@ -37,8 +93,16 @@ pub struct LocalFluid {
     pub source: Vec<f32>,
     pub hull_mask: Vec<bool>,
     pub initialized_sea: bool,
-    /// Per-compartment accumulated flood volume (in m^3 / blocks).
-    pub compartment_floods: Vec<f32>,
+    /// Authoritative per-compartment fluid state (flood, ballast, 2-DOF slosh).
+    pub compartments: Vec<CompartmentState>,
+    /// Last portal flow rates (m^3/s, signed from comp_a -> comp_b) for spill rendering.
+    pub portal_flows: Vec<f32>,
+    /// Active submerged hull breach cells (local coords + inflow head) recorded during the last step.
+    pub active_breaches: Vec<([i32; 3], f32)>,
+    /// Previous step rigid-body velocities for finite-difference translational/angular acceleration.
+    pub prev_lin_vel: Vec3,
+    pub prev_ang_vel: Vec3,
+    pub has_prev_vel: bool,
     pub last_water_world_y: f32,
     pub last_fill_fraction: f32,
     pub last_is_wreck: bool,
@@ -67,7 +131,12 @@ impl LocalFluid {
             source: vec![0.0; len],
             hull_mask: vec![false; len],
             initialized_sea: false,
-            compartment_floods: Vec::new(),
+            compartments: Vec::new(),
+            portal_flows: Vec::new(),
+            active_breaches: Vec::new(),
+            prev_lin_vel: Vec3::ZERO,
+            prev_ang_vel: Vec3::ZERO,
+            has_prev_vel: false,
             last_water_world_y: DEFAULT_SEA_LEVEL - 10.0,
             last_fill_fraction: 0.0,
             last_is_wreck: false,
@@ -76,7 +145,11 @@ impl LocalFluid {
     }
 
     pub fn total_flood_volume(&self) -> f32 {
-        self.compartment_floods.iter().sum()
+        self.compartments.iter().map(|c| c.flood_vol).sum()
+    }
+
+    pub fn total_ballast_volume(&self) -> f32 {
+        self.compartments.iter().map(|c| c.ballast_vol).sum()
     }
 
     fn recenter_grid(&mut self, body_pos: Vec3, ambient_sea_level: f32) {
@@ -497,113 +570,342 @@ impl LocalFluid {
             }
         }
 
-        // 1b. Per-compartment breach/rim ingress, draining above sea-level breaches,
-        // Archimedes buoyancy for dry volume, and unconditional downward water weight.
-        if self.compartment_floods.len() != hull.compartments.len() {
-            let total_prev = self.total_flood_volume();
-            self.compartment_floods = vec![0.0; hull.compartments.len()];
-            if !self.compartment_floods.is_empty() && total_prev > 0.0 {
-                let cap = hull.compartments[0].cells.len() as f32;
-                self.compartment_floods[0] = total_prev.min(cap);
-            }
+        // 1b. Per-compartment breach/drain/moon-pool/ballast exchange, 2-DOF slosh with exact
+        //     volume-preserving bisection lambda, two-pass portal transfer, and Archimedes forces.
+        if self.compartments.len() != hull.compartments.len() {
+            self.compartments = vec![CompartmentState::default(); hull.compartments.len()];
         }
+        if self.portal_flows.len() != hull.portals.len() {
+            self.portal_flows.resize(hull.portals.len(), 0.0);
+        }
+
+        // Finite-difference translational & angular acceleration (clamped against teleports/spawn impulses).
+        // Coriolis term is intentionally omitted in this reduced-order 2-DOF slosh model.
+        let (a_origin_world, alpha_local) = if self.has_prev_vel && sub_dt > 1e-4 {
+            let inv_dt = 1.0 / sub_dt;
+            let a_w = ((lin_vel - self.prev_lin_vel) * inv_dt).clamp_length_max(25.0);
+            let a_ang_w = ((ang_vel - self.prev_ang_vel) * inv_dt).clamp_length_max(12.0);
+            (a_w, inv_rot * a_ang_w)
+        } else {
+            (Vec3::ZERO, Vec3::ZERO)
+        };
+        let omega_local = inv_rot * ang_vel;
+        self.prev_lin_vel = lin_vel;
+        self.prev_ang_vel = ang_vel;
+        self.has_prev_vel = true;
 
         let mut total_vol = 0.0f32;
         let mut total_flood = 0.0f32;
         let mut max_water_world_y = ambient_sea_level - 10.0;
 
+        const BREACH_CD_IN: f32 = 0.03;
+        const BREACH_CD_OUT: f32 = 0.55;
+        const WAVE_LIP_FORGIVENESS: f32 = 0.08;
+
+        // Pass 1: Independent breach inflow, above-sea drain, moon-pool venting, and ballast rupture drain.
+        self.active_breaches.clear();
         for (ci, comp) in hull.compartments.iter().enumerate() {
-            let max_vol = comp.cells.len() as f32;
+            let max_vol = comp.capacity;
             if max_vol <= 0.0 {
                 continue;
             }
-            let flood = &mut self.compartment_floods[ci];
+            let st = &mut self.compartments[ci];
             let min_y_local = comp.min_y as f32 - 0.5;
             let max_y_local = comp.max_y as f32 + 0.5;
-            let cur_fill = (*flood / max_vol).clamp(0.0, 1.0);
+            let water_vol = (st.flood_vol + st.ballast_vol).clamp(0.0, max_vol);
+            let cur_fill = (water_vol / max_vol).clamp(0.0, 1.0);
             let cur_water_local_y = min_y_local + cur_fill * (max_y_local - min_y_local);
-            let cur_water_world =
-                body_pos + body_rot * (Vec3::new(0.0, cur_water_local_y, 0.0) - com_local);
+            let cur_water_world = body_pos
+                + body_rot
+                    * (Vec3::new(comp.centroid_local.x, cur_water_local_y, comp.centroid_local.z)
+                        - com_local);
 
-            let mut submerged_breaches = 0usize;
-            let mut max_head = 0.0f32;
-            let mut drain_breaches = 0usize;
-            let mut max_drain_head = 0.0f32;
+            let mut inflow_sum = 0.0f32;
+            let mut outflow_sum = 0.0f32;
+            let mut has_exterior_breach = false;
+            let mut max_breach_sea = f32::NEG_INFINITY;
 
             for &[bx, by, bz] in &comp.breach_cells {
+                has_exterior_breach = true;
                 let rel = Vec3::new(bx as f32, by as f32, bz as f32) - com_local;
                 let p_world = body_pos + body_rot * rel;
                 let breach_bottom = p_world.y - 0.5;
                 let local_sea = regional.sample_height(p_world.x, p_world.z, ambient_sea_level);
-                if local_sea > breach_bottom {
-                    submerged_breaches += 1;
-                    // Water only flows in while outside wave/sea level is above inside water level
-                    let effective_inside = if *flood > 0.01 {
+                // Per-breach inflow with small wave-lip forgiveness and no artificial gush floor.
+                if local_sea > breach_bottom + WAVE_LIP_FORGIVENESS {
+                    max_breach_sea = max_breach_sea.max(local_sea);
+                    let effective_inside = if water_vol > 0.01 {
                         cur_water_world.y.max(breach_bottom)
                     } else {
                         breach_bottom
                     };
                     let head = local_sea - effective_inside;
                     if head > 0.0 {
-                        max_head = max_head.max(head);
+                        inflow_sum += BREACH_CD_IN * head.sqrt() * sub_dt;
+                        self.active_breaches.push(([bx, by, bz], head));
                     }
                 }
-                if *flood > 0.01 {
+                // Independent drain lets a rolling hull shed water while another side gets splashed.
+                if water_vol > 0.01 {
                     let drain_head = cur_water_world.y - breach_bottom.max(local_sea);
                     if drain_head > 0.02 {
-                        drain_breaches += 1;
-                        max_drain_head = max_drain_head.max(drain_head);
+                        outflow_sum += BREACH_CD_OUT * drain_head.sqrt() * sub_dt;
                     }
                 }
             }
 
-            if submerged_breaches > 0 && max_head > 0.0 && *flood < max_vol {
-                let inflow =
-                    (submerged_breaches as f32) * 0.22 * max_head.sqrt().max(0.15) * sub_dt;
-                *flood = (*flood + inflow).min(max_vol);
-            } else if comp.has_bottom_opening && *flood < max_vol {
-                // Forgiving diving-bell capsize venting: only begins spilling air past ~68 deg tilt (up.y < 0.37)
+            // Moon-pool / diving-bell air venting evaluated from actual opening/ceiling geometry along world gravity.
+            if comp.has_bottom_opening && water_vol < max_vol {
                 let bell_up_y = (body_rot * Vec3::Y).y;
                 if bell_up_y < 0.37 {
-                    let bell_center_world =
-                        body_pos + body_rot * (Vec3::new(0.0, comp.max_y as f32, 0.0) - com_local);
+                    let bell_center_world = body_pos
+                        + body_rot
+                            * (Vec3::new(comp.centroid_local.x, comp.max_y as f32, comp.centroid_local.z)
+                                - com_local);
                     let local_sea =
                         regional.sample_height(bell_center_world.x, bell_center_world.z, ambient_sea_level);
                     if local_sea > bell_center_world.y - 0.5 {
                         let t = ((0.37 - bell_up_y) / 1.37).clamp(0.0, 1.0);
                         let spill_frac = t * t * (3.0 - 2.0 * t);
-                        let inflow = max_vol * 0.14 * spill_frac * sub_dt;
-                        *flood = (*flood + inflow).min(max_vol);
+                        inflow_sum += max_vol * 0.14 * spill_frac * sub_dt;
                     }
                 }
-            } else if drain_breaches > 0 && *flood > 0.0 {
-                let outflow = (drain_breaches as f32) * 0.65 * max_drain_head.sqrt() * sub_dt;
-                *flood = (*flood - outflow).max(0.0);
             }
 
-            let fill_frac = (*flood / max_vol).clamp(0.0, 1.0);
+            // Ballast rupture policy: breached ballast tanks drain alongside exterior exchange.
+            if has_exterior_breach && st.ballast_vol > 0.0 && outflow_sum > 0.0 {
+                let take_b = (outflow_sum * 0.5).min(st.ballast_vol);
+                st.ballast_vol -= take_b;
+                outflow_sum = (outflow_sum - take_b).max(0.0);
+            }
+
+            let mut new_flood = (st.flood_vol + inflow_sum - outflow_sum)
+                .clamp(0.0, (max_vol - st.ballast_vol).max(0.0));
+            // Never allow wave-driven breach inflow alone to push the interior water plane above
+            // the highest exterior waterline currently feeding the breach.
+            if inflow_sum > 0.0 && max_breach_sea.is_finite() {
+                let comp_h = (max_y_local - min_y_local).max(1.0);
+                let eq_local_y = (max_breach_sea - (body_pos + body_rot * (comp.centroid_local - com_local)).y)
+                    + comp.centroid_local.y;
+                let eq_fill = ((eq_local_y - min_y_local) / comp_h).clamp(0.0, 1.0);
+                let eq_flood = (eq_fill * max_vol - st.ballast_vol).max(0.0);
+                if new_flood > eq_flood {
+                    new_flood = new_flood.min(st.flood_vol.max(eq_flood));
+                }
+            }
+            st.flood_vol = new_flood;
+        }
+
+        // Pass 2: Two-pass conservative portal transfer solver (submerged sill + net delta-V limiter).
+        let num_portals = hull.portals.len();
+        let mut proposed = vec![0.0f32; num_portals];
+        const PORTAL_CD: f32 = 0.25;
+        for (pi, p) in hull.portals.iter().enumerate() {
+            if !p.is_open {
+                self.portal_flows[pi] = 0.0;
+                continue;
+            }
+            let h_a = if p.comp_a == usize::MAX {
+                let pw = body_pos + body_rot * (p.local_pos - com_local);
+                regional.sample_height(pw.x, pw.z, ambient_sea_level)
+            } else {
+                let comp = &hull.compartments[p.comp_a];
+                let st = &self.compartments[p.comp_a];
+                let fill = ((st.flood_vol + st.ballast_vol) / comp.capacity.max(1.0)).clamp(0.0, 1.0);
+                let base_y = (comp.min_y as f32 - 0.5) + fill * ((comp.max_y - comp.min_y + 1) as f32);
+                let slosh_off = st.slosh_tilt.x * (p.local_pos.x - comp.centroid_local.x)
+                    + st.slosh_tilt.y * (p.local_pos.z - comp.centroid_local.z);
+                (body_pos + body_rot * (Vec3::new(p.local_pos.x, base_y + slosh_off, p.local_pos.z) - com_local)).y
+            };
+            let h_b = if p.comp_b == usize::MAX {
+                let pw = body_pos + body_rot * (p.local_pos - com_local);
+                regional.sample_height(pw.x, pw.z, ambient_sea_level)
+            } else {
+                let comp = &hull.compartments[p.comp_b];
+                let st = &self.compartments[p.comp_b];
+                let fill = ((st.flood_vol + st.ballast_vol) / comp.capacity.max(1.0)).clamp(0.0, 1.0);
+                let base_y = (comp.min_y as f32 - 0.5) + fill * ((comp.max_y - comp.min_y + 1) as f32);
+                let slosh_off = st.slosh_tilt.x * (p.local_pos.x - comp.centroid_local.x)
+                    + st.slosh_tilt.y * (p.local_pos.z - comp.centroid_local.z);
+                (body_pos + body_rot * (Vec3::new(p.local_pos.x, base_y + slosh_off, p.local_pos.z) - com_local)).y
+            };
+            let sill_world_y = (body_pos + body_rot * (Vec3::new(p.local_pos.x, p.sill_y, p.local_pos.z) - com_local)).y;
+            let top_world_y = (body_pos + body_rot * (Vec3::new(p.local_pos.x, p.top_y, p.local_pos.z) - com_local)).y;
+            let max_h = (top_world_y - sill_world_y).abs().max(0.1);
+            let h_hi = h_a.max(h_b);
+            let h_sub = (h_hi - sill_world_y).clamp(0.0, max_h);
+            let dh = (h_a - h_b).abs();
+            if h_sub > 0.01 && dh > 0.01 {
+                let a_eff = p.width * h_sub;
+                let q = PORTAL_CD * a_eff * (2.0 * GRAVITY * dh).sqrt() * sub_dt;
+                proposed[pi] = if h_a > h_b { q } else { -q };
+            }
+        }
+        // Up to 4 iterative net-delta-V passes keeping every compartment in [0, capacity]
+        for _ in 0..4 {
+            let mut changed = false;
+            for ci in 0..hull.compartments.len() {
+                let st = &self.compartments[ci];
+                let cap = hull.compartments[ci].capacity;
+                let cur_f = st.flood_vol;
+                let max_f = (cap - st.ballast_vol).max(0.0);
+                let mut dv = 0.0f32;
+                let mut in_sum = 0.0f32;
+                let mut out_sum = 0.0f32;
+                for (pi, p) in hull.portals.iter().enumerate() {
+                    let q = proposed[pi];
+                    if p.comp_a == ci {
+                        // q > 0 flows out of A
+                        dv -= q;
+                        if q > 0.0 { out_sum += q; } else { in_sum += -q; }
+                    } else if p.comp_b == ci {
+                        // q > 0 flows into B
+                        dv += q;
+                        if q > 0.0 { in_sum += q; } else { out_sum += -q; }
+                    }
+                }
+                if cur_f + dv < 0.0 && out_sum > 1e-6 {
+                    let allowed_out = (cur_f + in_sum).max(0.0);
+                    let scale = (allowed_out / out_sum).clamp(0.0, 1.0);
+                    for (pi, p) in hull.portals.iter().enumerate() {
+                        if (p.comp_a == ci && proposed[pi] > 0.0) || (p.comp_b == ci && proposed[pi] < 0.0) {
+                            proposed[pi] *= scale;
+                        }
+                    }
+                    changed = true;
+                } else if cur_f + dv > max_f && in_sum > 1e-6 {
+                    let allowed_in = ((max_f - cur_f) + out_sum).max(0.0);
+                    let scale = (allowed_in / in_sum).clamp(0.0, 1.0);
+                    for (pi, p) in hull.portals.iter().enumerate() {
+                        if (p.comp_a == ci && proposed[pi] < 0.0) || (p.comp_b == ci && proposed[pi] > 0.0) {
+                            proposed[pi] *= scale;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let inv_sub_dt = if sub_dt > 1e-5 { 1.0 / sub_dt } else { 0.0 };
+        for (pi, p) in hull.portals.iter().enumerate() {
+            let q = proposed[pi];
+            self.portal_flows[pi] = q * inv_sub_dt;
+            if q.abs() <= 1e-7 {
+                continue;
+            }
+            if p.comp_a != usize::MAX {
+                let cap_a = (hull.compartments[p.comp_a].capacity - self.compartments[p.comp_a].ballast_vol).max(0.0);
+                self.compartments[p.comp_a].flood_vol = (self.compartments[p.comp_a].flood_vol - q).clamp(0.0, cap_a);
+            }
+            if p.comp_b != usize::MAX {
+                let cap_b = (hull.compartments[p.comp_b].capacity - self.compartments[p.comp_b].ballast_vol).max(0.0);
+                self.compartments[p.comp_b].flood_vol = (self.compartments[p.comp_b].flood_vol + q).clamp(0.0, cap_b);
+            }
+        }
+
+        // Pass 3: 2-DOF slosh oscillator + exact bisection volume distribution + Archimedes & reaction torque.
+        let g_local_grav = inv_rot * Vec3::new(0.0, -GRAVITY, 0.0);
+        let a_origin_local = inv_rot * a_origin_world;
+
+        for (ci, comp) in hull.compartments.iter().enumerate() {
+            let max_vol = comp.capacity;
+            if max_vol <= 0.0 {
+                continue;
+            }
+            let st = &mut self.compartments[ci];
+            let water_vol = (st.flood_vol + st.ballast_vol).clamp(0.0, max_vol);
+            let fill_frac = (water_vol / max_vol).clamp(0.0, 1.0);
+            let min_y_local = comp.min_y as f32 - 0.5;
+            let max_y_local = comp.max_y as f32 + 0.5;
 
             total_vol += max_vol;
-            total_flood += *flood;
+            total_flood += st.flood_vol;
             if fill_frac > 0.01 {
                 let water_local_y = min_y_local + fill_frac * (max_y_local - min_y_local);
-                let water_world =
-                    body_pos + body_rot * (Vec3::new(0.0, water_local_y, 0.0) - com_local);
+                let water_world = body_pos
+                    + body_rot
+                        * (Vec3::new(comp.centroid_local.x, water_local_y, comp.centroid_local.z)
+                            - com_local);
                 max_water_world_y = max_water_world_y.max(water_world.y);
             }
+
+            let mut slosh_acc = Vec2::ZERO;
+            let has_free_surface = water_vol > 1e-4 && water_vol < max_vol - 1e-4;
+            if has_free_surface {
+                let r_c = comp.centroid_local - com_local;
+                // Effective gravity at compartment centroid (Coriolis intentionally omitted).
+                let g_eff = g_local_grav
+                    - a_origin_local
+                    - alpha_local.cross(r_c)
+                    - omega_local.cross(omega_local.cross(r_c));
+                let down_y = (-g_eff.y).max(2.0);
+                let target_slope = Vec2::new(
+                    (g_eff.x / down_y).clamp(-0.65, 0.65),
+                    (g_eff.z / down_y).clamp(-0.65, 0.65),
+                );
+                let mean_depth = ((comp.max_y - comp.min_y + 1) as f32 * fill_frac).max(0.25);
+                let lx = comp.span_x.max(1.0);
+                let lz = comp.span_z.max(1.0);
+                let ox = ((GRAVITY / lx).sqrt() * (std::f32::consts::PI * mean_depth / lx).tanh().sqrt())
+                    .clamp(0.8, 5.5);
+                let oz = ((GRAVITY / lz).sqrt() * (std::f32::consts::PI * mean_depth / lz).tanh().sqrt())
+                    .clamp(0.8, 5.5);
+                let zeta = 0.22f32;
+                let acc_x = ox * ox * (target_slope.x - st.slosh_tilt.x) - 2.0 * zeta * ox * st.slosh_vel.x;
+                let acc_z = oz * oz * (target_slope.y - st.slosh_tilt.y) - 2.0 * zeta * oz * st.slosh_vel.y;
+                slosh_acc = Vec2::new(acc_x, acc_z);
+                // Symplectic semi-implicit Euler update
+                st.slosh_vel.x = (st.slosh_vel.x + acc_x * sub_dt).clamp(-4.0, 4.0);
+                st.slosh_vel.y = (st.slosh_vel.y + acc_z * sub_dt).clamp(-4.0, 4.0);
+                st.slosh_tilt.x = (st.slosh_tilt.x + st.slosh_vel.x * sub_dt).clamp(-0.65, 0.65);
+                st.slosh_tilt.y = (st.slosh_tilt.y + st.slosh_vel.y * sub_dt).clamp(-0.65, 0.65);
+            } else {
+                // Empty or full: zero free surface redistribution, decay slosh cleanly to zero.
+                let decay = (-4.0 * sub_dt).exp();
+                st.slosh_tilt *= decay;
+                st.slosh_vel *= decay;
+                if st.slosh_tilt.length_squared() < 1e-8 {
+                    st.slosh_tilt = Vec2::ZERO;
+                }
+                if st.slosh_vel.length_squared() < 1e-8 {
+                    st.slosh_vel = Vec2::ZERO;
+                }
+            }
+
+            // Solve exact volume-preserving shift lambda via deterministic 16-iter bisection
+            let slosh_tilt = st.slosh_tilt;
+            let use_slosh = has_free_surface && slosh_tilt.length_squared() > 1e-6;
+            let lambda = if use_slosh {
+                solve_bisection_lambda(comp, fill_frac, slosh_tilt, water_vol)
+            } else {
+                0.0
+            };
+            let cx = comp.centroid_local.x;
+            let cz = comp.centroid_local.z;
 
             for &[lx, ly, lz] in &comp.cells {
                 let rel = Vec3::new(lx as f32, ly as f32, lz as f32) - com_local;
                 let r_world = body_rot * rel;
                 let p_world = body_pos + r_world;
 
+                let cell_fill = if use_slosh {
+                    (fill_frac
+                        + slosh_tilt.x * (lx as f32 - cx)
+                        + slosh_tilt.y * (lz as f32 - cz)
+                        + lambda)
+                        .clamp(0.0, 1.0)
+                } else {
+                    fill_frac
+                };
+
                 // Net Archimedes force on a compartment cell:
                 // - Submerged exterior displacement (+alpha * rho * g)
-                // - Trapped interior water weight (-fill_frac * rho * g)
-                // When submerged and 100% full (alpha=1, fill=1), water-in-water is neutrally buoyant (0).
+                // - Trapped interior water weight (-cell_fill * rho * g)
                 let h_water = self.sample_height(p_world.x, p_world.z, regional, ambient_sea_level);
                 let alpha = (h_water - (p_world.y - 0.5)).clamp(0.0, 1.0);
-                let fy = (alpha - fill_frac) * WATER_DENSITY * GRAVITY;
+                let fy = (alpha - cell_fill) * WATER_DENSITY * GRAVITY;
 
                 if fy.abs() > 1e-5 {
                     let f = Vec3::new(0.0, fy, 0.0);
@@ -611,16 +913,22 @@ impl LocalFluid {
                     net_torque += r_world.cross(f);
                 }
             }
+
+            // Dynamic slosh reaction torque (clamped for stability)
+            if has_free_surface && slosh_acc.length_squared() > 1e-6 {
+                let m_slosh = water_vol * WATER_DENSITY * 0.20;
+                let rx_tau = (m_slosh * comp.span_x * slosh_acc.x).clamp(-120.0, 120.0);
+                let rz_tau = (m_slosh * comp.span_z * slosh_acc.y).clamp(-120.0, 120.0);
+                net_torque += body_rot * Vec3::new(rz_tau, 0.0, -rx_tau);
+            }
         }
 
         if total_vol > 0.0 {
             let agg_fill = (total_flood / total_vol).clamp(0.0, 1.0);
             self.last_fill_fraction = agg_fill;
             self.last_water_world_y = max_water_world_y;
-            // Keep our own interior water sim active until the hull itself is fully submerged
-            // below sea level, avoiding jarring handoffs to static vanilla chunk water.
             let any_rim_above_sea = hull.compartments.iter().any(|c| {
-                let top_rel = Vec3::new(0.0, c.max_y as f32 + 0.5, 0.0) - com_local;
+                let top_rel = Vec3::new(c.centroid_local.x, c.max_y as f32 + 0.5, c.centroid_local.z) - com_local;
                 let top_world = body_pos + body_rot * top_rel;
                 top_world.y > ambient_sea_level + 0.05
             });

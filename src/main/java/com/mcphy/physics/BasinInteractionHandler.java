@@ -60,8 +60,45 @@ public final class BasinInteractionHandler {
 					return InteractionResult.PASS;
 				}
 			}
+			java.util.List<com.mcphy.entity.PhysicsVesselEntity> nearbyVessels = serverLevel.getEntitiesOfClass(
+				com.mcphy.entity.PhysicsVesselEntity.class,
+				player.getBoundingBox().inflate(reach + 4.0)
+			);
+			org.joml.Vector3f vProbe = new org.joml.Vector3f();
+			org.joml.Quaternionf vInvRot = new org.joml.Quaternionf();
 			for (double t = 0.5; t <= reach; t += 0.5) {
 				Vec3 p = eye.add(dir.scale(t));
+				// Check vessel interior hull pockets BEFORE the ocean surface so looking through a hatch
+				// scoops/bails the flooded hull instead of the removed ocean plane underneath it.
+				for (com.mcphy.entity.PhysicsVesselEntity v : nearbyVessels) {
+					if (v.isRemoved() || v.isWreck() || v.getDryPockets().dryColumns().isEmpty()) {
+						continue;
+					}
+					if (!v.getBoundingBox().inflate(0.5).contains(p)) {
+						continue;
+					}
+					vInvRot.set(v.getRotation()).invert();
+					vProbe.set(
+						(float) (p.x - v.getX()),
+						(float) (p.y - v.getY()),
+						(float) (p.z - v.getZ())
+					).rotate(vInvRot).add(v.getComLocal().x + 0.5f, v.getComLocal().y + 0.5f, v.getComLocal().z + 0.5f);
+					for (HullPocketHelper.DryColumn col : v.getDryPockets().dryColumns()) {
+						if (vProbe.x >= col.lx() && vProbe.x <= col.lx() + 1.0f
+							&& vProbe.z >= col.lz() && vProbe.z <= col.lz() + 1.0f
+							&& vProbe.y >= col.minDryY() - 0.1f && vProbe.y <= col.maxDryY() + 1.0f) {
+							if (isScoop && v.getFloodFraction() > 0.01f && mgr.bailVessel(v.getBodyId(), 1.0f) > 0.01f) {
+								serverLevel.playSound(null, BlockPos.containing(p), SoundEvents.BUCKET_FILL, SoundSource.PLAYERS, 1.0f, 1.0f);
+								if (!player.getAbilities().instabuild) {
+									player.setItemInHand(hand, ItemUtils.createFilledResult(held, player, new ItemStack(Items.WATER_BUCKET)));
+								}
+								player.sendOverlayMessage(net.minecraft.network.chat.Component.literal("Bailed 1 bucket of water"));
+								return InteractionResult.SUCCESS;
+							}
+							return InteractionResult.PASS;
+						}
+					}
+				}
 				float waveY = mgr.sampleWetWaveHeight(p.x, p.z, -999.0f);
 				if (waveY > -900.0f && p.y <= waveY + 0.15) {
 					if (player.isShiftKeyDown()) {

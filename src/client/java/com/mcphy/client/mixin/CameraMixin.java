@@ -152,7 +152,26 @@ public abstract class CameraMixin {
 				if (Math.abs(probe.x - (col.lx() + 0.5f)) <= 0.95f
 					&& Math.abs(probe.z - (col.lz() + 0.5f)) <= 0.95f
 					&& probe.y >= col.minDryY() - 0.1f && probe.y <= col.maxDryY() + 0.95f) {
-					boolean flooded = v.getFloodFraction() > 0.01f && pos.y < v.getInteriorWaterY();
+					boolean flooded;
+					var comps = v.getCompartmentVisuals();
+					if (!comps.isEmpty()) {
+						flooded = false;
+						for (int ci = 0; ci < comps.size(); ci++) {
+							var cv = comps.get(ci);
+							if (cv.fillFrac() > 0.01f
+								&& col.lx() >= cv.minX() && col.lx() <= cv.maxX()
+								&& col.lz() >= cv.minZ() && col.lz() <= cv.maxZ()
+								&& col.maxDryY() >= cv.minY() && col.minDryY() <= cv.maxY()) {
+								float waterLocalY = cv.planeYLocal() + 0.5f;
+								if (probe.y < waterLocalY - 0.08f) {
+									flooded = true;
+								}
+								break;
+							}
+						}
+					} else {
+						flooded = v.getFloodFraction() > 0.01f && pos.y < v.getInteriorWaterY() - 0.08f;
+					}
 					cir.setReturnValue(flooded ? FogType.WATER : FogType.NONE);
 					return;
 				}

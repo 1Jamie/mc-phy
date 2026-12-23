@@ -31,6 +31,10 @@ pub const FLAG_BALLOON: u32 = 1 << 15;
 pub const FLAG_TRIM_BALLAST: u32 = 1 << 20;
 pub const FLAG_ANCHOR_DEPLOYED: u32 = 1 << 25;
 pub const FLAG_SHIP_ANCHOR: u32 = 1 << 26;
+/// Doorways and trapdoors always carry FLAG_PORTAL whether open or closed (bits 27..29 are WIRE_ATTACH_SHIFT).
+pub const FLAG_PORTAL: u32 = 1 << 31;
+/// Non-sealant fixtures (only interpreted when FLAG_TRIM_BALLAST is unset).
+pub const FLAG_NON_SEALANT: u32 = 1 << 24;
 
 // Material toughness tiers (2 bits at 21..22 when FLAG_TRIM_BALLAST is unset; 0 = Timber default)
 pub const TIER_TIMBER: u8 = 0;

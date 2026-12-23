@@ -140,6 +140,8 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		state.dryColumns = entity.getDryPockets().dryColumns();
 		state.floodFraction = entity.getFloodFraction();
 		state.interiorWaterY = entity.getInteriorWaterY();
+		state.compartmentVisuals = entity.getInterpolatedCompartmentVisuals();
+		state.portalSpills = entity.getPortalSpills();
 		state.isWreck = entity.isWreck();
 		state.linVel.set(entity.getLinVel());
 		state.angVel.set(entity.getAngVel());
@@ -619,6 +621,7 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 	}
 
 	private static final Identifier WATER_STILL_ID = Identifier.withDefaultNamespace("block/water_still");
+	private static final Identifier WATER_FLOW_ID = Identifier.withDefaultNamespace("block/water_flow");
 
 	private static void renderInteriorFloodWater(
 		PoseStack.Pose pose,
@@ -662,55 +665,336 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 
 		float invUpY = Math.abs(upLocal.y) > 0.15f ? (1.0f / upLocal.y) : (1.0f / 0.15f);
 		Matrix4f mat = pose.pose();
+		boolean useCompVisuals = !state.compartmentVisuals.isEmpty();
 		for (HullPocketHelper.DryColumn col : state.dryColumns) {
 			float x0 = col.lx();
 			float x1 = col.lx() + 1.0f;
 			float z0 = col.lz();
 			float z1 = col.lz() + 1.0f;
 
-			float y00 = clampColumnY(centerLocal, upLocal, invUpY, x0, z0, col);
-			float y01 = clampColumnY(centerLocal, upLocal, invUpY, x0, z1, col);
-			float y11 = clampColumnY(centerLocal, upLocal, invUpY, x1, z1, col);
-			float y10 = clampColumnY(centerLocal, upLocal, invUpY, x1, z0, col);
+			float y00, y01, y11, y10;
+			float nx = upLocal.x, ny = upLocal.y, nz = upLocal.z;
+			int wr = 63, wg = 118, wb = 228, wa = 195;
+
+			if (useCompVisuals) {
+				ModPayloads.CompartmentVisual matched = null;
+				for (int ci = 0; ci < state.compartmentVisuals.size(); ci++) {
+					ModPayloads.CompartmentVisual cv = state.compartmentVisuals.get(ci);
+					if (col.lx() >= cv.minX() && col.lx() <= cv.maxX()
+						&& col.lz() >= cv.minZ() && col.lz() <= cv.maxZ()
+						&& col.maxDryY() >= cv.minY() && col.minDryY() <= cv.maxY()) {
+						matched = cv;
+						break;
+					}
+				}
+				if (matched == null || matched.fillFrac() <= 0.005f) {
+					continue;
+				}
+				float cx = (matched.minX() + matched.maxX() + 1) * 0.5f;
+				float cz = (matched.minZ() + matched.maxZ() + 1) * 0.5f;
+				float baseLocalY = matched.planeYLocal() + 0.5f;
+				float sx = matched.sloshX();
+				float sz = matched.sloshZ();
+				float maxY = col.maxDryY() + 1.0f;
+				float r00 = baseLocalY + sx * (x0 - cx) + sz * (z0 - cz);
+				float r01 = baseLocalY + sx * (x0 - cx) + sz * (z1 - cz);
+				float r11 = baseLocalY + sx * (x1 - cx) + sz * (z1 - cz);
+				float r10 = baseLocalY + sx * (x1 - cx) + sz * (z0 - cz);
+				// Skip columns whose floor/obstacle sits completely above the water plane (prevents floating quads over beds/chests)
+				if (r00 <= col.minDryY() + 0.005f && r01 <= col.minDryY() + 0.005f
+					&& r11 <= col.minDryY() + 0.005f && r10 <= col.minDryY() + 0.005f) {
+					continue;
+				}
+				y00 = Math.max(col.minDryY(), Math.min(maxY, r00));
+				y01 = Math.max(col.minDryY(), Math.min(maxY, r01));
+				y11 = Math.max(col.minDryY(), Math.min(maxY, r11));
+				y10 = Math.max(col.minDryY(), Math.min(maxY, r10));
+				float nLen = (float) Math.sqrt(sx * sx + 1.0f + sz * sz);
+				nx = -sx / nLen;
+				ny = 1.0f / nLen;
+				nz = -sz / nLen;
+				// Subtle depth shading: shallow puddle is clearer/lighter, deep flooded hold is darker/richer.
+				float df = Math.max(0.0f, Math.min(1.0f, matched.fillFrac()));
+				wr = Math.round(72 - 16 * df);
+				wg = Math.round(138 - 22 * df);
+				wb = Math.round(238 - 14 * df);
+				wa = Math.round(115 + 55 * df);
+			} else {
+				y00 = clampColumnY(centerLocal, upLocal, invUpY, x0, z0, col);
+				y01 = clampColumnY(centerLocal, upLocal, invUpY, x0, z1, col);
+				y11 = clampColumnY(centerLocal, upLocal, invUpY, x1, z1, col);
+				y10 = clampColumnY(centerLocal, upLocal, invUpY, x1, z0, col);
+			}
 
 			if (y00 < col.minDryY() && y01 < col.minDryY() && y11 < col.minDryY() && y10 < col.minDryY()) {
 				continue;
 			}
 
-			vc.addVertex(mat, x0, y00, z0).setColor(63, 118, 228, 195).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, upLocal.x, upLocal.y, upLocal.z);
-			vc.addVertex(mat, x0, y01, z1).setColor(63, 118, 228, 195).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, upLocal.x, upLocal.y, upLocal.z);
-			vc.addVertex(mat, x1, y11, z1).setColor(63, 118, 228, 195).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, upLocal.x, upLocal.y, upLocal.z);
-			vc.addVertex(mat, x1, y10, z0).setColor(63, 118, 228, 195).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, upLocal.x, upLocal.y, upLocal.z);
+			vc.addVertex(mat, x0, y00, z0).setColor(wr, wg, wb, wa).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, nx, ny, nz);
+			vc.addVertex(mat, x0, y01, z1).setColor(wr, wg, wb, wa).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, nx, ny, nz);
+			vc.addVertex(mat, x1, y11, z1).setColor(wr, wg, wb, wa).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, nx, ny, nz);
+			vc.addVertex(mat, x1, y10, z0).setColor(wr, wg, wb, wa).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(state.lightCoords).setNormal(pose, nx, ny, nz);
+		}
 
-			// Fill any vertical step between interior water and exterior seaLevel at open-hole edges
-			// with a single-sided inward-facing water-edge quad (plus a 3mm-offset outward face)
-			// so rocking/filling never shows an invisible gap or coplanar Z-fighting.
-			int holeY = col.minDryY();
-			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx(), col.lz() - 1))
-				&& !solid.contains(HullPocketHelper.packPos(col.lx(), holeY, col.lz() - 1))) {
-				float sy0 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z0, col), y00 + 0.06f);
-				float sy1 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z0, col), y10 + 0.06f);
-				addWaterEdgeQuad(vc, mat, pose, x0, y00, z0, x0, sy0, z0, x1, sy1, z0, x1, y10, z0, 0.0f, 0.003f, u0, u1, v0, v1, state.lightCoords);
-			}
-			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx(), col.lz() + 1))
-				&& !solid.contains(HullPocketHelper.packPos(col.lx(), holeY, col.lz() + 1))) {
-				float sy1 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z1, col), y11 + 0.06f);
-				float sy0 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z1, col), y01 + 0.06f);
-				addWaterEdgeQuad(vc, mat, pose, x1, y11, z1, x1, sy1, z1, x0, sy0, z1, x0, y01, z1, 0.0f, -0.003f, u0, u1, v0, v1, state.lightCoords);
-			}
-			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx() - 1, col.lz()))
-				&& !solid.contains(HullPocketHelper.packPos(col.lx() - 1, holeY, col.lz()))) {
-				float sy1 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z1, col), y01 + 0.06f);
-				float sy0 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x0, z0, col), y00 + 0.06f);
-				addWaterEdgeQuad(vc, mat, pose, x0, y01, z1, x0, sy1, z1, x0, sy0, z0, x0, y00, z0, 0.003f, 0.0f, u0, u1, v0, v1, state.lightCoords);
-			}
-			if (!dryColSet.contains(HullPocketHelper.packXZ(col.lx() + 1, col.lz()))
-				&& !solid.contains(HullPocketHelper.packPos(col.lx() + 1, holeY, col.lz()))) {
-				float sy0 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z0, col), y10 + 0.06f);
-				float sy1 = Math.min(clampColumnY(seaCenterLocal, seaUpLocal, invSeaUpY, x1, z1, col), y11 + 0.06f);
-				addWaterEdgeQuad(vc, mat, pose, x1, y10, z0, x1, sy0, z0, x1, sy1, z1, x1, y11, z1, -0.003f, 0.0f, u0, u1, v0, v1, state.lightCoords);
+		// Render authoritative breach/portal inflow streams as smooth curved pouring sheets
+		// using Minecraft's animated water_flow sprite (no atlas-bleeding UV scroll, no crossed-X panes).
+		if (!state.portalSpills.isEmpty()) {
+			TextureAtlasSprite flowSprite = Minecraft.getInstance()
+				.getAtlasManager()
+				.getAtlasOrThrow(AtlasIds.BLOCKS)
+				.getSprite(WATER_FLOW_ID);
+			float fu0 = flowSprite.getU0();
+			float fu1 = flowSprite.getU1();
+			float fv0 = flowSprite.getV0();
+			float fv1 = flowSprite.getV1();
+			float fSpanV = fv1 - fv0;
+			int[][] cardinals = { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+			for (int si = 0; si < state.portalSpills.size(); si++) {
+				ModPayloads.PortalSpill ps = state.portalSpills.get(si);
+				int bx = Math.round(ps.localX());
+				int by = Math.round(ps.localY());
+				int bz = Math.round(ps.localZ());
+				float flow = Math.abs(ps.flowRate());
+				float cx = bx + 0.5f;
+				float cz = bz + 0.5f;
+
+				// Find the best interior dryColumn neighbor to determine inward pour direction & landing height.
+				int inX = 0, inZ = 0;
+				HullPocketHelper.DryColumn inCol = null;
+				for (int[] d : cardinals) {
+					int nx = bx + d[0];
+					int nz = bz + d[1];
+					for (int ci = 0; ci < state.dryColumns.size(); ci++) {
+						HullPocketHelper.DryColumn col = state.dryColumns.get(ci);
+						if (col.lx() == nx && col.lz() == nz && col.minDryY() <= by && col.maxDryY() >= by) {
+							if (inCol == null || col.minDryY() < inCol.minDryY()) {
+								inCol = col;
+								inX = d[0];
+								inZ = d[1];
+							}
+							break;
+						}
+					}
+				}
+
+				float targetY = by - 0.95f;
+				if (inCol != null) {
+					targetY = inCol.minDryY() + 0.02f;
+					for (int ci = 0; ci < state.compartmentVisuals.size(); ci++) {
+						ModPayloads.CompartmentVisual cv = state.compartmentVisuals.get(ci);
+						if (inCol.lx() >= cv.minX() && inCol.lx() <= cv.maxX()
+							&& inCol.lz() >= cv.minZ() && inCol.lz() <= cv.maxZ()
+							&& inCol.maxDryY() >= cv.minY() && inCol.minDryY() <= cv.maxY()) {
+							targetY = Math.max(targetY, Math.min(inCol.maxDryY() + 0.95f, cv.planeYLocal() + 0.5f));
+							break;
+						}
+					}
+				}
+
+				int aBody = Math.min(185, Math.round(135 + flow * 20.0f));
+				int aLip = Math.min(205, aBody + 28);
+				int aFoot = Math.min(145, Math.round(92 + flow * 18.0f));
+
+				if (inCol != null) {
+					float sideX = -inZ;
+					float sideZ = inX;
+					float hwBase = Math.min(0.47f, 0.34f + flow * 0.08f);
+					float holeH = Math.min(0.72f, 0.24f + flow * 0.22f);
+					float sillY = by + 0.01f;
+					float endY = Math.min(sillY - 0.04f, targetY);
+					float shelfLipOff = 0.50f;
+					float dropReach = 0.42f + Math.min(0.32f, flow * 0.14f);
+
+					// Build a continuous 9-point volumetric stream spline:
+					// 0..3: weir drawdown through the hole and across the shelf
+					// 4..8: parabolic cascade off the shelf lip down to targetY
+					int nPts = 9;
+					int lipIdx = 3;
+					float[] off = new float[nPts];
+					float[] yTop = new float[nPts];
+					float[] yBot = new float[nPts];
+					float[] hw = new float[nPts];
+					float[] arcV = new float[nPts];
+					float lipTopY = sillY + holeH * 0.40f;
+					for (int i = 0; i < nPts; i++) {
+						if (i <= lipIdx) {
+							float u = i / (float) lipIdx;
+							off[i] = -0.48f + (shelfLipOff + 0.48f) * u;
+							yBot[i] = sillY;
+							yTop[i] = sillY + holeH * (1.0f - 0.60f * u * u);
+							hw[i] = hwBase;
+						} else {
+							float t = (i - lipIdx) / (float) (nPts - 1 - lipIdx);
+							off[i] = shelfLipOff + dropReach * t;
+							yTop[i] = lipTopY - (lipTopY - endY) * (t * t);
+							float rawBot = sillY - (sillY - endY) * (t * t);
+							yBot[i] = Math.min(yTop[i] - 0.03f, rawBot);
+							hw[i] = hwBase * (1.0f - 0.14f * t);
+						}
+						if (i == 0) {
+							arcV[i] = 0.0f;
+						} else {
+							float dOff = off[i] - off[i - 1];
+							float dY = yTop[i] - yTop[i - 1];
+							arcV[i] = arcV[i - 1] + (float) Math.sqrt(dOff * dOff + dY * dY);
+						}
+					}
+					float totalArc = Math.max(0.001f, arcV[nPts - 1]);
+
+					// Outer exterior water face across the full breach opening up to real local sea level
+					// (so the breach reads as the outside ocean pressing in instead of clear air).
+					{
+						float faceOff = -0.48f;
+						float fx0 = cx + inX * faceOff - sideX * 0.50f;
+						float fz0 = cz + inZ * faceOff - sideZ * 0.50f;
+						float fx1 = cx + inX * faceOff + sideX * 0.50f;
+						float fz1 = cz + inZ * faceOff + sideZ * 0.50f;
+						float seaY0 = seaCenterLocal.y - ((fx0 - seaCenterLocal.x) * seaUpLocal.x + (fz0 - seaCenterLocal.z) * seaUpLocal.z) * invSeaUpY;
+						float seaY1 = seaCenterLocal.y - ((fx1 - seaCenterLocal.x) * seaUpLocal.x + (fz1 - seaCenterLocal.z) * seaUpLocal.z) * invSeaUpY;
+						float faceTop0 = Math.max(yTop[0], Math.min(by + 1.0f, seaY0));
+						float faceTop1 = Math.max(yTop[0], Math.min(by + 1.0f, seaY1));
+						float faceBot = by;
+						addDoubleSidedWaterQuad(vc, mat, pose, state.lightCoords,
+							fx0, faceTop0, fz0, fx0, faceBot, fz0, fx1, faceBot, fz1, fx1, faceTop1, fz1,
+							u0, v0, u1, v1,
+							56, 114, 224, 178, 44, 96, 206, 192,
+							inX, 0.0f, inZ);
+					}
+
+					// Continuous top surface, underside (airborne arc), and left/right side cheeks
+					for (int i = 0; i < nPts - 1; i++) {
+						float u0t = arcV[i] / totalArc;
+						float u1t = arcV[i + 1] / totalArc;
+						float sv0 = fv0 + fSpanV * u0t;
+						float sv1 = fv0 + fSpanV * u1t;
+
+						// Color profile: ocean blue through hole -> bright foamy crest at shelf lip -> deeper blue at foot
+						int r0, g0, b0, a0, r1, g1, b1, a1;
+						if (i < lipIdx) {
+							float k0 = i / (float) lipIdx;
+							float k1 = (i + 1) / (float) lipIdx;
+							r0 = Math.round(74 + 92 * k0 * k0);
+							g0 = Math.round(138 + 78 * k0 * k0);
+							b0 = Math.round(238 + 17 * k0 * k0);
+							a0 = Math.round(aBody + (aLip - aBody) * k0);
+							r1 = Math.round(74 + 92 * k1 * k1);
+							g1 = Math.round(138 + 78 * k1 * k1);
+							b1 = Math.round(238 + 17 * k1 * k1);
+							a1 = Math.round(aBody + (aLip - aBody) * k1);
+						} else {
+							float k0 = (i - lipIdx) / (float) (nPts - 1 - lipIdx);
+							float k1 = (i + 1 - lipIdx) / (float) (nPts - 1 - lipIdx);
+							r0 = Math.round(166 - 108 * k0);
+							g0 = Math.round(216 - 94 * k0);
+							b0 = Math.round(255 - 24 * k0);
+							a0 = Math.round(aLip + (aFoot - aLip) * k0);
+							r1 = Math.round(166 - 108 * k1);
+							g1 = Math.round(216 - 94 * k1);
+							b1 = Math.round(255 - 24 * k1);
+							a1 = Math.round(aLip + (aFoot - aLip) * k1);
+						}
+
+						float x0L = cx + inX * off[i] - sideX * hw[i];
+						float z0L = cz + inZ * off[i] - sideZ * hw[i];
+						float x0R = cx + inX * off[i] + sideX * hw[i];
+						float z0R = cz + inZ * off[i] + sideZ * hw[i];
+						float x1L = cx + inX * off[i + 1] - sideX * hw[i + 1];
+						float z1L = cz + inZ * off[i + 1] - sideZ * hw[i + 1];
+						float x1R = cx + inX * off[i + 1] + sideX * hw[i + 1];
+						float z1R = cz + inZ * off[i + 1] + sideZ * hw[i + 1];
+
+						// Top surface
+						addDoubleSidedWaterQuad(vc, mat, pose, state.lightCoords,
+							x0L, yTop[i], z0L, x1L, yTop[i + 1], z1L, x1R, yTop[i + 1], z1R, x0R, yTop[i], z0R,
+							fu0, sv0, fu1, sv1,
+							r0, g0, b0, a0, r1, g1, b1, a1,
+							inX * 0.45f, 0.89f, inZ * 0.45f);
+
+						// Underside surface for airborne cascade (gives genuine depth from below)
+						if (i >= lipIdx) {
+							addDoubleSidedWaterQuad(vc, mat, pose, state.lightCoords,
+								x0L, yBot[i], z0L, x1L, yBot[i + 1], z1L, x1R, yBot[i + 1], z1R, x0R, yBot[i], z0R,
+								fu0, sv0, fu1, sv1,
+								Math.max(45, r0 - 22), Math.max(95, g0 - 26), Math.max(200, b0 - 12), Math.max(70, a0 - 22),
+								Math.max(45, r1 - 22), Math.max(95, g1 - 26), Math.max(200, b1 - 12), Math.max(70, a1 - 22),
+								-inX * 0.45f, -0.89f, -inZ * 0.45f);
+						}
+
+						// Left side cheek (solid volume)
+						addDoubleSidedWaterQuad(vc, mat, pose, state.lightCoords,
+							x0L, yTop[i], z0L, x1L, yTop[i + 1], z1L, x1L, yBot[i + 1], z1L, x0L, yBot[i], z0L,
+							fu0, sv0, fu0 + (fu1 - fu0) * 0.35f, sv1,
+							Math.max(50, r0 - 12), Math.max(106, g0 - 14), b0, Math.max(75, a0 - 18),
+							Math.max(50, r1 - 12), Math.max(106, g1 - 14), b1, Math.max(75, a1 - 18),
+							-sideX, 0.0f, -sideZ);
+
+						// Right side cheek (solid volume)
+						addDoubleSidedWaterQuad(vc, mat, pose, state.lightCoords,
+							x0R, yTop[i], z0R, x1R, yTop[i + 1], z1R, x1R, yBot[i + 1], z1R, x0R, yBot[i], z0R,
+							fu0, sv0, fu0 + (fu1 - fu0) * 0.35f, sv1,
+							Math.max(50, r0 - 12), Math.max(106, g0 - 14), b0, Math.max(75, a0 - 18),
+							Math.max(50, r1 - 12), Math.max(106, g1 - 14), b1, Math.max(75, a1 - 18),
+							sideX, 0.0f, sideZ);
+					}
+
+					// Soft splash foam collar where the waterfall hits the cabin water/floor
+					float impOff = off[nPts - 1];
+					float impX = cx + inX * impOff;
+					float impZ = cz + inZ * impOff;
+					float splashR = hwBase * 1.32f;
+					float splashY = endY + 0.018f;
+					addDoubleSidedWaterQuad(vc, mat, pose, state.lightCoords,
+						impX - sideX * splashR - inX * (splashR * 0.55f), splashY, impZ - sideZ * splashR - inZ * (splashR * 0.55f),
+						impX - sideX * splashR + inX * (splashR * 0.55f), splashY, impZ - sideZ * splashR + inZ * (splashR * 0.55f),
+						impX + sideX * splashR + inX * (splashR * 0.55f), splashY, impZ + sideZ * splashR + inZ * (splashR * 0.55f),
+						impX + sideX * splashR - inX * (splashR * 0.55f), splashY, impZ + sideZ * splashR - inZ * (splashR * 0.55f),
+						u0, v0, u1, v1,
+						172, 218, 255, Math.min(165, aFoot + 30),
+						130, 192, 250, Math.max(55, aFoot - 35),
+						0.0f, 1.0f, 0.0f);
+				} else {
+					// Fallback for vertical floor/trapdoor spills with no horizontal dryColumn neighbor
+					float hww = 0.24f;
+					float pyTop = by + 0.95f;
+					float pyBot = by - 0.95f;
+					addDoubleSidedWaterQuad(vc, mat, pose, state.lightCoords,
+						cx - hww, pyTop, cz, cx - hww, pyBot, cz, cx + hww, pyBot, cz, cx + hww, pyTop, cz,
+						fu0, fv0, fu1, fv1,
+						128, 186, 250, aBody, 82, 145, 238, aFoot,
+						0.0f, 0.0f, 1.0f);
+					addDoubleSidedWaterQuad(vc, mat, pose, state.lightCoords,
+						cx, pyTop, cz - hww, cx, pyBot, cz - hww, cx, pyBot, cz + hww, cx, pyTop, cz + hww,
+						fu0, fv0, fu1, fv1,
+						128, 186, 250, aBody, 82, 145, 238, aFoot,
+						1.0f, 0.0f, 0.0f);
+				}
 			}
 		}
+	}
+
+	private static void addDoubleSidedWaterQuad(
+		VertexConsumer vc,
+		Matrix4f mat,
+		PoseStack.Pose pose,
+		int lightCoords,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		float x2, float y2, float z2,
+		float x3, float y3, float z3,
+		float u0, float v0, float u1, float v1,
+		int rTop, int gTop, int bTop, int aTop,
+		int rBot, int gBot, int bBot, int aBot,
+		float nx, float ny, float nz
+	) {
+		vc.addVertex(mat, x0, y0, z0).setColor(rTop, gTop, bTop, aTop).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, nx, ny, nz);
+		vc.addVertex(mat, x1, y1, z1).setColor(rBot, gBot, bBot, aBot).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, nx, ny, nz);
+		vc.addVertex(mat, x2, y2, z2).setColor(rBot, gBot, bBot, aBot).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, nx, ny, nz);
+		vc.addVertex(mat, x3, y3, z3).setColor(rTop, gTop, bTop, aTop).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, nx, ny, nz);
+
+		vc.addVertex(mat, x3, y3, z3).setColor(rTop, gTop, bTop, aTop).setUv(u1, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, -nx, -ny, -nz);
+		vc.addVertex(mat, x2, y2, z2).setColor(rBot, gBot, bBot, aBot).setUv(u1, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, -nx, -ny, -nz);
+		vc.addVertex(mat, x1, y1, z1).setColor(rBot, gBot, bBot, aBot).setUv(u0, v1).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, -nx, -ny, -nz);
+		vc.addVertex(mat, x0, y0, z0).setColor(rTop, gTop, bTop, aTop).setUv(u0, v0).setOverlay(OverlayTexture.NO_OVERLAY).setLight(lightCoords).setNormal(pose, -nx, -ny, -nz);
 	}
 
 	private static void addWaterEdgeQuad(
@@ -982,6 +1266,8 @@ public class PhysicsVesselRenderer extends EntityRenderer<PhysicsVesselEntity, P
 		public List<HullPocketHelper.DryColumn> dryColumns = List.of();
 		public float floodFraction;
 		public float interiorWaterY;
+		public List<ModPayloads.CompartmentVisual> compartmentVisuals = List.of();
+		public List<ModPayloads.PortalSpill> portalSpills = List.of();
 		public float seaLevel = 62.8889f;
 		public boolean isWreck;
 		public final Vector3f linVel = new Vector3f();

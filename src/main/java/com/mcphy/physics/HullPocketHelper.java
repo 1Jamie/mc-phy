@@ -158,7 +158,9 @@ public final class HullPocketHelper {
 		}
 
 		// Mirror Rust HullGrid: propagate pocket membership downward under intact upper
-		// rims/decks so a side-wall breach keeps minDryY at the floor instead of snapping up.
+		// rims/decks so a side-wall breach keeps minDryY at the floor instead of snapping up,
+		// AND upward under an intact ceiling so breaking an upper wall plank keeps the cabin
+		// height, camera fog, waterfall breach sheet, and compartment capacity stable.
 		for (int x = minX; x <= maxX; x++) {
 			for (int z = minZ; z <= maxZ; z++) {
 				boolean enclosedAbove = false;
@@ -174,6 +176,30 @@ public final class HullPocketHelper {
 						if (pocket.contains(pos)) {
 							enclosedAbove = true;
 						} else if (enclosedAbove) {
+							pocket.add(pos);
+						}
+					}
+				}
+				// Upward pass for roofed cabin columns: if a column has a pocket cell below and
+				// a solid ceiling above, keep the upper breached slice in the cabin pocket.
+				boolean hasCeiling = false;
+				int ceilingY = minY - 1;
+				for (int y = maxY; y >= minY; y--) {
+					if (solid.contains(packPos(x, y, z))) {
+						hasCeiling = true;
+						ceilingY = y;
+						break;
+					}
+				}
+				if (hasCeiling) {
+					boolean pocketBelow = false;
+					for (int y = minY; y < ceilingY; y++) {
+						long pos = packPos(x, y, z);
+						if (solid.contains(pos)) {
+							pocketBelow = false;
+						} else if (pocket.contains(pos)) {
+							pocketBelow = true;
+						} else if (pocketBelow) {
 							pocket.add(pos);
 						}
 					}

@@ -111,6 +111,8 @@ public final class PhysicsWorldManager {
 	private final MemorySegment weatherMetaAngleSeg;
 	private final MemorySegment tetherIdsSeg;
 	private final MemorySegment tetherLensSeg;
+	private final MemorySegment compVisualsSeg;
+	private final MemorySegment portalSpillsSeg;
 	private final Map<Integer, ModPayloads.TetherEntry> activeTethers = new HashMap<>();
 	private final Map<Integer, Long> tetherBodyA = new HashMap<>();
 	private final Map<Integer, Long> tetherBodyB = new HashMap<>();
@@ -355,6 +357,8 @@ public final class PhysicsWorldManager {
 		this.weatherMetaAngleSeg = arena.allocate(ValueLayout.JAVA_FLOAT);
 		this.tetherIdsSeg = arena.allocate(ValueLayout.JAVA_INT, 128);
 		this.tetherLensSeg = arena.allocate(ValueLayout.JAVA_FLOAT, 128);
+		this.compVisualsSeg = arena.allocate(PhysicsNative.COMPARTMENT_VISUAL_LAYOUT, 16);
+		this.portalSpillsSeg = arena.allocate(PhysicsNative.PORTAL_SPILL_LAYOUT, 16);
 		this.perfTimingsSeg = arena.allocate(PhysicsNative.SIM_PERF_TIMINGS_LAYOUT);
 		this.farGeoSeg = arena.allocate(ValueLayout.JAVA_BYTE, (long) FAR_GEO_SIZE * FAR_GEO_SIZE);
 		java.util.Arrays.fill(lastClusterOx, Integer.MAX_VALUE);
@@ -1550,6 +1554,41 @@ public final class PhysicsWorldManager {
 			boolean isWreck = outBodiesSeg.get(ValueLayout.JAVA_BYTE, base + 96) != 0;
 
 			float seaLevel = boundaryHeightSeg.get(ValueLayout.JAVA_FLOAT, 0);
+			if (floodFrac > 0.005f || isWreck) {
+				int cc = PhysicsNative.simReadCompartments(simWorld, bodyId, compVisualsSeg, 16);
+				List<ModPayloads.CompartmentVisual> compList = cc > 0 ? new ArrayList<>(cc) : List.of();
+				long cStride = PhysicsNative.COMPARTMENT_VISUAL_LAYOUT.byteSize();
+				for (int ci = 0; ci < cc; ci++) {
+					long cb = ci * cStride;
+					compList.add(new ModPayloads.CompartmentVisual(
+						compVisualsSeg.get(ValueLayout.JAVA_SHORT, cb),
+						compVisualsSeg.get(ValueLayout.JAVA_SHORT, cb + 2),
+						compVisualsSeg.get(ValueLayout.JAVA_SHORT, cb + 4),
+						compVisualsSeg.get(ValueLayout.JAVA_SHORT, cb + 6),
+						compVisualsSeg.get(ValueLayout.JAVA_SHORT, cb + 8),
+						compVisualsSeg.get(ValueLayout.JAVA_SHORT, cb + 10),
+						compVisualsSeg.get(ValueLayout.JAVA_FLOAT, cb + 12),
+						compVisualsSeg.get(ValueLayout.JAVA_FLOAT, cb + 16),
+						compVisualsSeg.get(ValueLayout.JAVA_FLOAT, cb + 20),
+						compVisualsSeg.get(ValueLayout.JAVA_FLOAT, cb + 24)
+					));
+				}
+				int sc = PhysicsNative.simReadPortalSpills(simWorld, bodyId, portalSpillsSeg, 16);
+				List<ModPayloads.PortalSpill> spillList = sc > 0 ? new ArrayList<>(sc) : List.of();
+				long sStride = PhysicsNative.PORTAL_SPILL_LAYOUT.byteSize();
+				for (int si = 0; si < sc; si++) {
+					long sb = si * sStride;
+					spillList.add(new ModPayloads.PortalSpill(
+						portalSpillsSeg.get(ValueLayout.JAVA_FLOAT, sb),
+						portalSpillsSeg.get(ValueLayout.JAVA_FLOAT, sb + 4),
+						portalSpillsSeg.get(ValueLayout.JAVA_FLOAT, sb + 8),
+						portalSpillsSeg.get(ValueLayout.JAVA_FLOAT, sb + 12)
+					));
+				}
+				vessel.setFloodVisuals(compList, spillList);
+			} else if (!vessel.getCompartmentVisuals().isEmpty() || !vessel.getPortalSpills().isEmpty()) {
+				vessel.setFloodVisuals(List.of(), List.of());
+			}
 			vessel.applySimState(
 				px, py, pz,
 				qx, qy, qz, qw,

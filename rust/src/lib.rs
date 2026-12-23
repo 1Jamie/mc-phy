@@ -535,8 +535,13 @@ pub unsafe extern "C" fn sim_update_voxels(
     };
 
     if let Some(body) = world.bodies.get_mut(&body_id) {
-        let prev_floods = std::mem::take(&mut body.fluid.compartment_floods);
-        let prev_total: f32 = prev_floods.iter().sum();
+        let old_hull = std::mem::replace(
+            &mut body.hull,
+            HullGrid::classify(validated.min_bounds, validated.max_bounds, voxel_slice),
+        );
+        let old_states = std::mem::take(&mut body.fluid.compartments);
+        let (remapped, _report) =
+            hull::rebuild_remap_volumes(&old_hull, &old_states, &body.hull);
         body.collider_handle = new_ch;
         body.com_local = validated.com_local;
         body.mass = validated.total_mass.max(0.1);
@@ -544,17 +549,13 @@ pub unsafe extern "C" fn sim_update_voxels(
         body.solid_voxels = validated.solid_voxels;
         body.solid_voxel_index = validated.solid_voxel_index;
         body.collider_boxes = validated.collider_boxes;
-        body.hull = HullGrid::classify(validated.min_bounds, validated.max_bounds, voxel_slice);
         body.fluid = LocalFluid::new(origin_now, validated.min_bounds, validated.max_bounds);
-        if !body.hull.compartments.is_empty() && prev_total > 0.0 {
-            let cap = body.hull.compartments[0].cells.len() as f32;
-            body.fluid.compartment_floods = vec![0.0; body.hull.compartments.len()];
-            body.fluid.compartment_floods[0] = prev_total.min(cap);
-            let max_vol = body.hull.total_interior_volume() as f32;
-            if max_vol > 0.0 {
-                body.fluid.last_fill_fraction =
-                    (body.fluid.total_flood_volume() / max_vol).clamp(0.0, 1.0);
-            }
+        body.fluid.compartments = remapped;
+        body.fluid.portal_flows = vec![0.0; body.hull.portals.len()];
+        let max_vol = body.hull.total_interior_volume() as f32;
+        if max_vol > 0.0 {
+            body.fluid.last_fill_fraction =
+                (body.fluid.total_flood_volume() / max_vol).clamp(0.0, 1.0);
         }
     }
     0
@@ -602,12 +603,12 @@ pub unsafe extern "C" fn sim_bail_water(world: *mut SimWorld, body_id: u64, amou
     };
     let mut remaining = amount;
     let mut removed = 0.0f32;
-    for flood in &mut body.fluid.compartment_floods {
+    for st in &mut body.fluid.compartments {
         if remaining <= 0.0 {
             break;
         }
-        let take = flood.min(remaining);
-        *flood -= take;
+        let take = st.flood_vol.min(remaining);
+        st.flood_vol -= take;
         remaining -= take;
         removed += take;
     }
@@ -2373,8 +2374,8 @@ pub unsafe extern "C" fn sim_pour_water(world: *mut SimWorld, body_id: u64, amou
     let Some(body) = world.bodies.get_mut(&body_id) else {
         return 0.0;
     };
-    if body.fluid.compartment_floods.len() != body.hull.compartments.len() {
-        body.fluid.compartment_floods = vec![0.0; body.hull.compartments.len()];
+    if body.fluid.compartments.len() != body.hull.compartments.len() {
+        body.fluid.compartments = vec![fluid::CompartmentState::default(); body.hull.compartments.len()];
     }
     let mut remaining = amount;
     let mut added = 0.0f32;
@@ -2382,11 +2383,11 @@ pub unsafe extern "C" fn sim_pour_water(world: *mut SimWorld, body_id: u64, amou
         if remaining <= 0.0 {
             break;
         }
-        let cap = comp.cells.len() as f32;
-        let flood = &mut body.fluid.compartment_floods[ci];
-        let space = (cap - *flood).max(0.0);
+        let cap = comp.capacity;
+        let st = &mut body.fluid.compartments[ci];
+        let space = (cap - st.ballast_vol - st.flood_vol).max(0.0);
         let put = space.min(remaining);
-        *flood += put;
+        st.flood_vol += put;
         remaining -= put;
         added += put;
     }
@@ -2399,6 +2400,131 @@ pub unsafe extern "C" fn sim_pour_water(world: *mut SimWorld, body_id: u64, amou
     };
     body.fluid.last_is_wreck = body.fluid.last_fill_fraction >= 0.92;
     added
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompartmentVisualC {
+    pub min_x: i16,
+    pub min_y: i16,
+    pub min_z: i16,
+    pub max_x: i16,
+    pub max_y: i16,
+    pub max_z: i16,
+    pub fill_frac: f32,
+    pub plane_y_local: f32,
+    pub slosh_x: f32,
+    pub slosh_z: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PortalSpillC {
+    pub local_x: f32,
+    pub local_y: f32,
+    pub local_z: f32,
+    pub flow_rate: f32,
+}
+
+/// Reads per-compartment flood presentation snapshots (up to `max_count`, 28 bytes each).
+///
+/// # Safety
+/// `world` and `out_ptr` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn sim_read_compartments(
+    world: *const SimWorld,
+    body_id: u64,
+    out_ptr: *mut CompartmentVisualC,
+    max_count: u32,
+) -> u32 {
+    if world.is_null() || out_ptr.is_null() || max_count == 0 {
+        return 0;
+    }
+    let world = &*world;
+    let Some(body) = world.bodies.get(&body_id) else {
+        return 0;
+    };
+    let mut written = 0u32;
+    let limit = max_count as usize;
+    for (ci, comp) in body.hull.compartments.iter().enumerate() {
+        if written as usize >= limit {
+            break;
+        }
+        let Some(st) = body.fluid.compartments.get(ci) else {
+            continue;
+        };
+        let fill_frac = ((st.flood_vol + st.ballast_vol) / comp.capacity.max(1.0)).clamp(0.0, 1.0);
+        if fill_frac <= 0.005 {
+            continue;
+        }
+        let plane_y_local =
+            (comp.min_y as f32 - 0.5) + fill_frac * ((comp.max_y - comp.min_y + 1) as f32);
+        *out_ptr.add(written as usize) = CompartmentVisualC {
+            min_x: comp.min_x as i16,
+            min_y: comp.min_y as i16,
+            min_z: comp.min_z as i16,
+            max_x: comp.max_x as i16,
+            max_y: comp.max_y as i16,
+            max_z: comp.max_z as i16,
+            fill_frac,
+            plane_y_local,
+            slosh_x: st.slosh_tilt.x,
+            slosh_z: st.slosh_tilt.y,
+        };
+        written += 1;
+    }
+    written
+}
+
+/// Reads active open-portal spill records (`|flow_rate| > 0.02`, 16 bytes each).
+///
+/// # Safety
+/// `world` and `out_ptr` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn sim_read_portal_spills(
+    world: *const SimWorld,
+    body_id: u64,
+    out_ptr: *mut PortalSpillC,
+    max_count: u32,
+) -> u32 {
+    if world.is_null() || out_ptr.is_null() || max_count == 0 {
+        return 0;
+    }
+    let world = &*world;
+    let Some(body) = world.bodies.get(&body_id) else {
+        return 0;
+    };
+    let mut written = 0u32;
+    let limit = max_count as usize;
+    for (pi, p) in body.hull.portals.iter().enumerate() {
+        if written as usize >= limit {
+            break;
+        }
+        let flow_rate = body.fluid.portal_flows.get(pi).copied().unwrap_or(0.0);
+        if !p.is_open || flow_rate.abs() <= 0.02 {
+            continue;
+        }
+        *out_ptr.add(written as usize) = PortalSpillC {
+            local_x: p.local_pos.x,
+            local_y: p.sill_y,
+            local_z: p.local_pos.z,
+            flow_rate,
+        };
+        written += 1;
+    }
+    for &([bx, by, bz], head) in &body.fluid.active_breaches {
+        if written as usize >= limit {
+            break;
+        }
+        *out_ptr.add(written as usize) = PortalSpillC {
+            local_x: bx as f32,
+            local_y: by as f32,
+            local_z: bz as f32,
+            flow_rate: (0.15 + head.sqrt() * 0.65).min(2.5),
+        };
+        written += 1;
+    }
+    written
 }
 
 /// # Safety
@@ -5783,5 +5909,372 @@ mod tests {
                 "overdrive pull should lift at least as strongly as normal (normal={normal_y}, boost={boost_y})"
             );
         }
+    }
+
+    fn make_two_room_hull(door_open: bool) -> (Vec<VoxelInput>, [i32; 3], [i32; 3]) {
+        // Two 3x2x3 sealed rooms separated by a bulkhead at x = 0 with a portal door at (0, 1, 0) & (0, 2, 0).
+        let mut voxels = Vec::new();
+        for x in -4..=4i16 {
+            for y in 0..=3i16 {
+                for z in -2..=2i16 {
+                    let is_shell = x == -4 || x == 4 || y == 0 || y == 3 || z == -2 || z == 2;
+                    let is_bulkhead = x == 0;
+                    let is_door = is_bulkhead && z == 0 && (y == 1 || y == 2);
+                    if is_door {
+                        let flags = validator::FLAG_PORTAL
+                            | if door_open { 0 } else { validator::FLAG_SOLID };
+                        voxels.push(VoxelInput {
+                            local_x: x,
+                            local_y: y,
+                            local_z: z,
+                            block_state_id: 1,
+                            density: 1.0,
+                            flags,
+                        });
+                    } else if is_shell || is_bulkhead {
+                        voxels.push(VoxelInput {
+                            local_x: x,
+                            local_y: y,
+                            local_z: z,
+                            block_state_id: 1,
+                            density: 1.0,
+                            flags: validator::FLAG_SOLID,
+                        });
+                    }
+                }
+            }
+        }
+        (voxels, [-4, 0, -2], [4, 3, 2])
+    }
+
+    #[test]
+    fn portal_door_isolates_closed_and_transfers_open() {
+        let (closed_vox, mn, mx) = make_two_room_hull(false);
+        let closed_hull = HullGrid::classify(mn, mx, &closed_vox);
+        assert_eq!(closed_hull.compartments.len(), 2, "expected 2 isolated rooms separated by portal bulkhead");
+        assert_eq!(closed_hull.portals.len(), 1, "stacked 2-high door should merge into 1 portal");
+        assert!(!closed_hull.portals[0].is_open);
+
+        let (open_vox, _, _) = make_two_room_hull(true);
+        let open_hull = HullGrid::classify(mn, mx, &open_vox);
+        assert_eq!(open_hull.compartments.len(), 2, "opening a portal must NOT merge rooms");
+        assert_eq!(open_hull.portals.len(), 1);
+        assert!(open_hull.portals[0].is_open);
+
+        // Deterministic rebuild remap preserves exact flood + ballast volume across door toggle.
+        let mut st_closed = vec![fluid::CompartmentState::default(); 2];
+        st_closed[0].flood_vol = 10.0;
+        st_closed[0].ballast_vol = 2.0;
+        let (remapped, report) = hull::rebuild_remap_volumes(&closed_hull, &st_closed, &open_hull);
+        assert!((remapped[0].flood_vol - 10.0).abs() < 1e-4);
+        assert!((remapped[0].ballast_vol - 2.0).abs() < 1e-4);
+        assert!(remapped[1].flood_vol.abs() < 1e-4);
+        assert!(report.lost_to_exterior_flood.abs() < 1e-4);
+
+        // Step open hull via LocalFluid: water transfers progressively from room 0 -> room 1 conserving total.
+        let mut lf = LocalFluid::new([0, 63, 0], mn, mx);
+        lf.compartments = remapped;
+        lf.portal_flows = vec![0.0; open_hull.portals.len()];
+        let reg = regional_water::RegionalWaterManager::new();
+        let ctrl = ControlInput { body_id: 1, throttle: 0.0, rudder: 0.0, vertical_lift: 0.0 };
+        let start_total = lf.total_flood_volume();
+        for _ in 0..40 {
+            let _ = lf.substep(
+                0.025,
+                Vec3::new(0.0, 65.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                &open_vox,
+                &open_hull,
+                &ctrl,
+                63.0,
+                Vec3::ZERO,
+                1.0,
+                &reg,
+            );
+        }
+        assert!(lf.compartments[1].flood_vol > 0.25, "open doorway should progressively flood room 1");
+        assert!(lf.compartments[0].flood_vol > lf.compartments[1].flood_vol, "transfer should be progressive, not instant");
+        assert!((lf.total_flood_volume() - start_total).abs() < 1e-3, "portal transfer must conserve total flood volume");
+
+        // Closing the door halts further transfer.
+        let mid_0 = lf.compartments[0].flood_vol;
+        let mid_1 = lf.compartments[1].flood_vol;
+        for _ in 0..20 {
+            let _ = lf.substep(
+                0.025,
+                Vec3::new(0.0, 65.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                &closed_vox,
+                &closed_hull,
+                &ctrl,
+                63.0,
+                Vec3::ZERO,
+                1.0,
+                &reg,
+            );
+        }
+        assert!((lf.compartments[0].flood_vol - mid_0).abs() < 1e-4);
+        assert!((lf.compartments[1].flood_vol - mid_1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bisection_slosh_conserves_volume_under_saturation() {
+        let (vox, mn, mx) = make_two_room_hull(false);
+        let hull = HullGrid::classify(mn, mx, &vox);
+        let comp = &hull.compartments[0];
+        let target = comp.capacity * 0.35;
+        let slope = glam::Vec2::new(0.65, -0.55);
+        let base = target / comp.capacity;
+        let lam = fluid::solve_bisection_lambda(comp, base, slope, target);
+        let cx = comp.centroid_local.x;
+        let cz = comp.centroid_local.z;
+        let sum: f32 = comp
+            .cells
+            .iter()
+            .map(|&[lx, _, lz]| {
+                (base + slope.x * (lx as f32 - cx) + slope.y * (lz as f32 - cz) + lam).clamp(0.0, 1.0)
+            })
+            .sum();
+        assert!(
+            (sum - target).abs() < 1e-2,
+            "bisection volume mismatch: sum={sum} target={target}"
+        );
+    }
+
+    #[test]
+    fn slosh_energy_decays_monotonically_unforced() {
+        let (vox, mn, mx) = make_two_room_hull(false);
+        let hull = HullGrid::classify(mn, mx, &vox);
+        let mut lf = LocalFluid::new([0, 63, 0], mn, mx);
+        lf.compartments = vec![fluid::CompartmentState::default(); hull.compartments.len()];
+        lf.compartments[0].flood_vol = hull.compartments[0].capacity * 0.5;
+        lf.compartments[0].slosh_tilt = glam::Vec2::new(0.4, 0.0);
+        lf.compartments[0].slosh_vel = glam::Vec2::ZERO;
+        lf.portal_flows = vec![0.0; hull.portals.len()];
+        let reg = regional_water::RegionalWaterManager::new();
+        let ctrl = ControlInput { body_id: 1, throttle: 0.0, rudder: 0.0, vertical_lift: 0.0 };
+        let e0 = fluid::slosh_energy(&hull.compartments[0], &lf.compartments[0]);
+        for _ in 0..80 {
+            let _ = lf.substep(
+                0.025,
+                Vec3::new(0.0, 65.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                &vox,
+                &hull,
+                &ctrl,
+                63.0,
+                Vec3::ZERO,
+                1.0,
+                &reg,
+            );
+        }
+        let e1 = fluid::slosh_energy(&hull.compartments[0], &lf.compartments[0]);
+        assert!(e1 < e0 * 0.5, "unforced damped slosh energy must decay (e0={e0}, e1={e1})");
+    }
+
+    #[test]
+    fn rebuild_remap_is_deterministic_and_conserves_volume() {
+        let (vox, mn, mx) = make_two_room_hull(false);
+        let hull_a = HullGrid::classify(mn, mx, &vox);
+        let hull_b = HullGrid::classify(mn, mx, &vox);
+        assert_eq!(hull_a.compartments.len(), hull_b.compartments.len());
+        for (a, b) in hull_a.compartments.iter().zip(hull_b.compartments.iter()) {
+            assert_eq!(a.cells, b.cells, "compartment cell ordering must be deterministic");
+            assert_eq!(a.min_x, b.min_x);
+            assert_eq!(a.min_y, b.min_y);
+            assert_eq!(a.min_z, b.min_z);
+        }
+
+        // Place a solid block inside room 0: water must displace into surviving cells of room 0 (not vanish).
+        let mut st = vec![fluid::CompartmentState::default(); hull_a.compartments.len()];
+        st[0].flood_vol = 6.5;
+        st[0].ballast_vol = 2.5;
+        let mut vox_placed = vox.clone();
+        vox_placed.push(VoxelInput {
+            local_x: -2,
+            local_y: 1,
+            local_z: 0,
+            block_state_id: 1,
+            density: 1.0,
+            flags: validator::FLAG_SOLID,
+        });
+        let hull_c = HullGrid::classify(mn, mx, &vox_placed);
+        let (remapped, report) = hull::rebuild_remap_volumes(&hull_a, &st, &hull_c);
+        assert!(
+            (remapped[0].flood_vol - 6.5).abs() < 1e-4,
+            "flood volume must be conserved on interior block placement (got {})",
+            remapped[0].flood_vol
+        );
+        assert!(
+            (remapped[0].ballast_vol - 2.5).abs() < 1e-4,
+            "ballast volume must be conserved on interior block placement (got {})",
+            remapped[0].ballast_vol
+        );
+        assert!(report.lost_to_exterior_flood.abs() < 1e-4);
+        assert!(report.lost_to_exterior_ballast.abs() < 1e-4);
+    }
+
+    #[test]
+    fn raised_sill_spills_only_when_slosh_clears_sill() {
+        // Two rooms separated by a bulkhead with a raised portal sill at y = 2 only (y = 1 is solid).
+        let mut vox = Vec::new();
+        for x in -4..=4i16 {
+            for y in 0..=3i16 {
+                for z in -2..=2i16 {
+                    let is_shell = x == -4 || x == 4 || y == 0 || y == 3 || z == -2 || z == 2;
+                    let is_bulkhead = x == 0;
+                    let is_high_portal = is_bulkhead && z == 0 && y == 2;
+                    if is_high_portal {
+                        vox.push(VoxelInput {
+                            local_x: x,
+                            local_y: y,
+                            local_z: z,
+                            block_state_id: 1,
+                            density: 1.0,
+                            flags: validator::FLAG_PORTAL,
+                        });
+                    } else if is_shell || is_bulkhead {
+                        vox.push(VoxelInput {
+                            local_x: x,
+                            local_y: y,
+                            local_z: z,
+                            block_state_id: 1,
+                            density: 1.0,
+                            flags: validator::FLAG_SOLID,
+                        });
+                    }
+                }
+            }
+        }
+        let hull = HullGrid::classify([-4, 0, -2], [4, 3, 2], &vox);
+        assert_eq!(hull.compartments.len(), 2);
+        assert_eq!(hull.portals.len(), 1);
+        let reg = regional_water::RegionalWaterManager::new();
+        let ctrl = ControlInput { body_id: 1, throttle: 0.0, rudder: 0.0, vertical_lift: 0.0 };
+
+        // Level water below sill: zero spill.
+        let mut lf_level = LocalFluid::new([0, 63, 0], [-4, 0, -2], [4, 3, 2]);
+        lf_level.compartments = vec![fluid::CompartmentState::default(); 2];
+        lf_level.compartments[0].flood_vol = hull.compartments[0].capacity * 0.42;
+        lf_level.portal_flows = vec![0.0];
+        let _ = lf_level.substep(
+            0.025, Vec3::new(0.0, 65.0, 0.0), Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO,
+            &vox, &hull, &ctrl, 63.0, Vec3::ZERO, 1.0, &reg,
+        );
+        assert!(lf_level.compartments[1].flood_vol.abs() < 1e-4, "level water below sill must not spill");
+
+        // Strong positive slosh tilt toward x = 0 pushes surface over the raised sill.
+        let mut lf_tilt = LocalFluid::new([0, 63, 0], [-4, 0, -2], [4, 3, 2]);
+        lf_tilt.compartments = vec![fluid::CompartmentState::default(); 2];
+        lf_tilt.compartments[0].flood_vol = hull.compartments[0].capacity * 0.42;
+        lf_tilt.compartments[0].slosh_tilt = glam::Vec2::new(0.45, 0.0);
+        lf_tilt.portal_flows = vec![0.0];
+        for _ in 0..10 {
+            let _ = lf_tilt.substep(
+                0.025, Vec3::new(0.0, 65.0, 0.0), Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO,
+                &vox, &hull, &ctrl, 63.0, Vec3::ZERO, 1.0, &reg,
+            );
+        }
+        assert!(lf_tilt.compartments[1].flood_vol > 0.02, "heeled/sloshed water clearing sill must spill");
+    }
+
+    #[test]
+    fn passthrough_portal_network_stays_bounded_and_conservative() {
+        // Three rooms in series: large room 0 -> tiny middle room 1 -> large room 2.
+        let mut vox = Vec::new();
+        for x in -5..=5i16 {
+            for y in 0..=3i16 {
+                for z in -2..=2i16 {
+                    let is_shell = x == -5 || x == 5 || y == 0 || y == 3 || z == -2 || z == 2;
+                    let is_bulkhead = x == -1 || x == 1;
+                    let is_portal = is_bulkhead && z == 0 && (y == 1 || y == 2);
+                    if is_portal {
+                        vox.push(VoxelInput {
+                            local_x: x,
+                            local_y: y,
+                            local_z: z,
+                            block_state_id: 1,
+                            density: 1.0,
+                            flags: validator::FLAG_PORTAL,
+                        });
+                    } else if is_shell || is_bulkhead {
+                        vox.push(VoxelInput {
+                            local_x: x,
+                            local_y: y,
+                            local_z: z,
+                            block_state_id: 1,
+                            density: 1.0,
+                            flags: validator::FLAG_SOLID,
+                        });
+                    }
+                }
+            }
+        }
+        let hull = HullGrid::classify([-5, 0, -2], [5, 3, 2], &vox);
+        assert_eq!(hull.compartments.len(), 3);
+        assert_eq!(hull.portals.len(), 2);
+
+        let mut lf = LocalFluid::new([0, 63, 0], [-5, 0, -2], [5, 3, 2]);
+        lf.compartments = vec![fluid::CompartmentState::default(); 3];
+        lf.compartments[0].flood_vol = hull.compartments[0].capacity;
+        let start_total = lf.total_flood_volume();
+        lf.portal_flows = vec![0.0; hull.portals.len()];
+        let reg = regional_water::RegionalWaterManager::new();
+        let ctrl = ControlInput { body_id: 1, throttle: 0.0, rudder: 0.0, vertical_lift: 0.0 };
+
+        for _ in 0..120 {
+            let _ = lf.substep(
+                0.025, Vec3::new(0.0, 65.0, 0.0), Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO,
+                &vox, &hull, &ctrl, 63.0, Vec3::ZERO, 1.0, &reg,
+            );
+            for (ci, comp) in hull.compartments.iter().enumerate() {
+                let v = lf.compartments[ci].flood_vol;
+                assert!(v >= -1e-4 && v <= comp.capacity + 1e-4, "comp {ci} out of bounds: {v}");
+            }
+        }
+        assert!(lf.compartments[2].flood_vol > 0.5, "downstream room 2 should receive water through middle room");
+        assert!(
+            (lf.total_flood_volume() - start_total).abs() < 1e-2,
+            "3-room pass-through must conserve total flood volume"
+        );
+    }
+
+    #[test]
+    fn portal_flooding_substep_convergence() {
+        let (vox, mn, mx) = make_two_room_hull(true);
+        let hull = HullGrid::classify(mn, mx, &vox);
+        let reg = regional_water::RegionalWaterManager::new();
+        let ctrl = ControlInput { body_id: 1, throttle: 0.0, rudder: 0.0, vertical_lift: 0.0 };
+
+        let run = |dt: f32, steps: usize| -> f32 {
+            let mut lf = LocalFluid::new([0, 63, 0], mn, mx);
+            lf.compartments = vec![fluid::CompartmentState::default(); 2];
+            lf.compartments[0].flood_vol = 10.0;
+            lf.portal_flows = vec![0.0; hull.portals.len()];
+            for _ in 0..steps {
+                let _ = lf.substep(
+                    dt, Vec3::new(0.0, 65.0, 0.0), Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO,
+                    &vox, &hull, &ctrl, 63.0, Vec3::ZERO, 1.0, &reg,
+                );
+            }
+            lf.compartments[1].flood_vol
+        };
+
+        let v_coarse = run(0.05, 20);
+        let v_mid = run(0.025, 40);
+        let v_fine = run(0.0125, 80);
+        assert!(
+            (v_coarse - v_mid).abs() < 0.35 && (v_mid - v_fine).abs() < 0.25,
+            "substep convergence diverged: coarse={v_coarse} mid={v_mid} fine={v_fine}"
+        );
     }
 }

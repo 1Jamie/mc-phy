@@ -69,6 +69,10 @@ public class PhysicsHelmBlock extends Block {
 	public static final int FLAG_SHIP_ANCHOR = 1 << 26;
 	public static final int WIRE_ATTACH_SHIFT = 27;
 	public static final int FLAG_REDSTONE_TRIGGER = 1 << 30;
+	/** Doorways and trapdoors always carry FLAG_PORTAL whether open or closed (bits 27..29 are WIRE_ATTACH_SHIFT). */
+	public static final int FLAG_PORTAL = 1 << 31;
+	/** Non-sealant fixtures (only interpreted when FLAG_TRIM_BALLAST is unset). */
+	public static final int FLAG_NON_SEALANT = 1 << 24;
 
 	public static final byte TIER_TIMBER = 0;
 	public static final byte TIER_SOFT = 1;
@@ -307,10 +311,15 @@ public class PhysicsHelmBlock extends Block {
 	}
 
 	public static int flagsFor(BlockState state, int ly, BlockState belowState) {
+		boolean isPortalBlock = state.getBlock() instanceof TrapDoorBlock
+			|| state.getBlock() instanceof net.minecraft.world.level.block.DoorBlock;
 		boolean openPortal = (state.getBlock() instanceof TrapDoorBlock && state.getValue(TrapDoorBlock.OPEN))
 			|| (state.getBlock() instanceof net.minecraft.world.level.block.DoorBlock && state.getValue(net.minecraft.world.level.block.DoorBlock.OPEN));
 		boolean noCollision = state.getCollisionShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty();
 		int flags = (openPortal || noCollision) ? 0 : FLAG_SOLID;
+		if (isPortalBlock) {
+			flags |= FLAG_PORTAL;
+		}
 		if (state.is(ModBlocks.PHYSICS_HELM)) {
 			flags |= FLAG_HELM;
 		}
@@ -741,6 +750,7 @@ public class PhysicsHelmBlock extends Block {
 					flags |= FLAG_REDSTONE_TRIGGER;
 				}
 			} else if (bs.getBlock() instanceof DoorBlock) {
+				flags |= FLAG_PORTAL;
 				if (pwrLevel > 0) {
 					bs = bs.setValue(DoorBlock.OPEN, true);
 					flags = (flags & ~FLAG_SOLID) | (1 << 12);
@@ -749,6 +759,7 @@ public class PhysicsHelmBlock extends Block {
 					flags = (flags | FLAG_SOLID) & ~(1 << 12);
 				}
 			} else if (bs.getBlock() instanceof TrapDoorBlock) {
+				flags |= FLAG_PORTAL;
 				if (pwrLevel > 0) {
 					bs = bs.setValue(TrapDoorBlock.OPEN, true);
 					flags = (flags & ~FLAG_SOLID) | (1 << 12);

@@ -1,24 +1,57 @@
 use std::collections::{HashMap, VecDeque};
 
+use glam::{Vec2, Vec3};
 use ndshape::{RuntimeShape, Shape};
 
-use crate::validator::FLAG_SOLID;
+use crate::validator::{FLAG_NON_SEALANT, FLAG_PORTAL, FLAG_SOLID, FLAG_TRIM_BALLAST};
 use crate::VoxelInput;
 
+#[derive(Clone, Debug)]
 pub struct Compartment {
     pub cells: Vec<[i32; 3]>,
     pub breach_cells: Vec<[i32; 3]>,
+    pub min_x: i32,
+    pub max_x: i32,
     pub min_y: i32,
     pub max_y: i32,
+    pub min_z: i32,
+    pub max_z: i32,
+    pub centroid_local: Vec3,
+    pub capacity: f32,
+    pub span_x: f32,
+    pub span_z: f32,
     pub has_bottom_opening: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Portal {
+    pub comp_a: usize,
+    /// `usize::MAX` for exterior sea.
+    pub comp_b: usize,
+    pub local_pos: Vec3,
+    pub normal: Vec3,
+    pub sill_y: f32,
+    pub top_y: f32,
+    pub width: f32,
+    pub is_open: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RemapReport {
+    pub lost_to_exterior_flood: f32,
+    pub lost_to_exterior_ballast: f32,
+    pub overflow_to_exterior_flood: f32,
+    pub overflow_to_exterior_ballast: f32,
 }
 
 pub struct HullGrid {
     pub origin: [i32; 3],
     pub shape: RuntimeShape<u32, 3>,
     pub is_solid: Vec<bool>,
+    pub is_portal: Vec<bool>,
     pub is_exterior: Vec<bool>,
     pub compartments: Vec<Compartment>,
+    pub portals: Vec<Portal>,
     /// Precomputed 6-face bluntness multipliers (0.62 = tapered wedge, 1.0 = chine, 2.1 = flat wall)
     /// indexed by the same 3D grid as `is_solid`.
     pub face_bluntness: Vec<[f32; 6]>,
@@ -37,18 +70,29 @@ impl HullGrid {
         let shape = RuntimeShape::<u32, 3>::new([sx, sy, sz]);
         let len = shape.usize();
         let mut is_solid = vec![false; len];
+        let mut is_portal = vec![false; len];
+        let mut portal_open = vec![false; len];
         let mut is_exterior = vec![false; len];
 
         for v in voxels {
-            if (v.flags & FLAG_SOLID) == 0 {
-                continue;
-            }
+            let is_non_sealant =
+                (v.flags & FLAG_TRIM_BALLAST) == 0 && (v.flags & FLAG_NON_SEALANT) != 0;
             let gx = (v.local_x as i32 - origin[0]) as u32;
             let gy = (v.local_y as i32 - origin[1]) as u32;
             let gz = (v.local_z as i32 - origin[2]) as u32;
             let idx = shape.linearize([gx, gy, gz]) as usize;
+            if (v.flags & FLAG_PORTAL) != 0 {
+                // Topology invariant: portals always separate compartments whether open or closed.
+                is_portal[idx] = true;
+                portal_open[idx] = (v.flags & FLAG_SOLID) == 0;
+                continue;
+            }
+            if (v.flags & FLAG_SOLID) == 0 || is_non_sealant {
+                continue;
+            }
             is_solid[idx] = true;
         }
+        let is_barrier = |idx: usize| -> bool { is_solid[idx] || is_portal[idx] };
 
         // 3D BFS from [0, 0, 0] to mark true exterior cells.
         let mut queue = VecDeque::new();
@@ -81,7 +125,7 @@ impl HullGrid {
             for (nx, ny, nz) in neighbors {
                 if let (Some(nx), Some(ny), Some(nz)) = (nx, ny, nz) {
                     let nidx = shape.linearize([nx, ny, nz]) as usize;
-                    if !is_solid[nidx] && !is_exterior[nidx] {
+                    if !is_barrier(nidx) && !is_exterior[nidx] {
                         is_exterior[nidx] = true;
                         queue.push_back([nx, ny, nz]);
                     }
@@ -108,7 +152,7 @@ impl HullGrid {
             for (nx, ny, nz) in neighbors {
                 if let (Some(nx), Some(ny), Some(nz)) = (nx, ny, nz) {
                     let nidx = shape.linearize([nx, ny, nz]) as usize;
-                    if !is_solid[nidx] && !is_bell_exterior[nidx] {
+                    if !is_barrier(nidx) && !is_bell_exterior[nidx] {
                         is_bell_exterior[nidx] = true;
                         queue.push_back([nx, ny, nz]);
                     }
@@ -135,7 +179,7 @@ impl HullGrid {
                     if let (Some(nx), Some(nz)) = (nx, nz) {
                         let k = (nx * sz + nz) as usize;
                         let idx3 = shape.linearize([nx, gy, nz]) as usize;
-                        if !ext_xz[k] && !is_solid[idx3] {
+                        if !ext_xz[k] && !is_barrier(idx3) {
                             ext_xz[k] = true;
                             q2.push_back([nx, nz]);
                         }
@@ -146,14 +190,14 @@ impl HullGrid {
             for gx in 1..(sx - 1) {
                 for gz in 1..(sz - 1) {
                     let idx3 = shape.linearize([gx, gy, gz]) as usize;
-                    if is_solid[idx3] {
+                    if is_barrier(idx3) {
                         continue;
                     }
                     let enclosed_3d = !is_exterior[idx3];
                     let enclosed_bell = !is_bell_exterior[idx3];
                     let enclosed_xz = !ext_xz[(gx * sz + gz) as usize];
                     let has_floor =
-                        (1..gy).any(|yy| is_solid[shape.linearize([gx, yy, gz]) as usize]);
+                        (1..gy).any(|yy| is_barrier(shape.linearize([gx, yy, gz]) as usize));
 
                     if enclosed_3d || enclosed_bell || (enclosed_xz && has_floor) {
                         is_pocket[idx3] = true;
@@ -163,21 +207,40 @@ impl HullGrid {
         }
 
         // Propagate pocket membership downward inside columns that are enclosed above
-        // (e.g. a side-wall breach at gy=1 under an intact rim at gy=2) so breaking a
-        // side block creates a gradual breach instead of snapping the entire slice away.
+        // AND upward inside columns capped by a solid ceiling, so breaking an upper wall plank
+        // keeps the full cabin compartment capacity intact instead of shrinking and snapping on patch.
         for gx in 1..(sx - 1) {
             for gz in 1..(sz - 1) {
                 let mut enclosed_above = false;
                 for gy in (1..(sy - 1)).rev() {
                     let idx3 = shape.linearize([gx, gy, gz]) as usize;
-                    if is_solid[idx3] {
+                    if is_barrier(idx3) {
                         enclosed_above = false;
                     } else if is_pocket[idx3] {
                         enclosed_above = true;
                     } else if enclosed_above {
                         let has_floor = (1..gy)
-                            .any(|yy| is_solid[shape.linearize([gx, yy, gz]) as usize]);
+                            .any(|yy| is_barrier(shape.linearize([gx, yy, gz]) as usize));
                         if has_floor {
+                            is_pocket[idx3] = true;
+                        }
+                    }
+                }
+                let ceiling_gy = (1..(sy - 1))
+                    .rev()
+                    .find(|&gy| is_barrier(shape.linearize([gx, gy, gz]) as usize));
+                if let Some(ceil_y) = ceiling_gy {
+                    let mut pocket_below = false;
+                    for gy in 1..ceil_y {
+                        let idx3 = shape.linearize([gx, gy, gz]) as usize;
+                        if is_barrier(idx3) {
+                            // Keep pocket_below active across interior furniture (furnace/bed/chest/shelf)
+                            // so the air directly above raised cabin blocks stays inside the room pocket
+                            // instead of becoming a fake exterior breach_cell.
+                            continue;
+                        } else if is_pocket[idx3] {
+                            pocket_below = true;
+                        } else if pocket_below {
                             is_pocket[idx3] = true;
                         }
                     }
@@ -212,8 +275,13 @@ impl HullGrid {
 
                     let mut cells = Vec::new();
                     let mut breach_map: HashMap<usize, [i32; 3]> = HashMap::new();
+                    let mut min_x = i32::MAX;
+                    let mut max_x = i32::MIN;
                     let mut min_y = i32::MAX;
                     let mut max_y = i32::MIN;
+                    let mut min_z = i32::MAX;
+                    let mut max_z = i32::MIN;
+                    let mut sum_pos = Vec3::ZERO;
 
                     let mut has_bottom_opening = false;
                     while let Some([cx, cy, cz]) = q.pop_front() {
@@ -221,8 +289,13 @@ impl HullGrid {
                         let ly = origin[1] + cy as i32;
                         let lz = origin[2] + cz as i32;
                         cells.push([lx, ly, lz]);
+                        min_x = min_x.min(lx);
+                        max_x = max_x.max(lx);
                         min_y = min_y.min(ly);
                         max_y = max_y.max(ly);
+                        min_z = min_z.min(lz);
+                        max_z = max_z.max(lz);
+                        sum_pos += Vec3::new(lx as f32, ly as f32, lz as f32);
 
                         for d in DIRS {
                             let nx_i = cx as i32 + d[0];
@@ -247,8 +320,8 @@ impl HullGrid {
                                     visited_pocket[nidx] = true;
                                     q.push_back([nx, ny, nz]);
                                 }
-                            } else if !is_solid[nidx] {
-                                if d == [0, -1, 0] && is_exterior[nidx] {
+                            } else if !is_solid[nidx] && !is_portal[nidx] && is_exterior[nidx] {
+                                if d == [0, -1, 0] {
                                     // Bottom-only opening traps air while upright (diving bell); only vents on capsize
                                     has_bottom_opening = true;
                                 } else {
@@ -260,7 +333,38 @@ impl HullGrid {
                         }
                     }
 
-                    let mut breach_cells: Vec<[i32; 3]> = breach_map.into_values().collect();
+                    cells.sort_unstable();
+                    // Keep only breach cells that actually touch open ocean outside the hull floor
+                    // (a neighbor cell with NO solid hull floor beneath it, or off the grid edge).
+                    // Interior air above beds, furnaces, chests, crafting tables, and shelves ALWAYS
+                    // has a solid hull bottom below it, so it can never become a false breach — and
+                    // deck overhangs above real wall breaches still flood accurately.
+                    let has_floor = |lx_i: i32, ly_i: i32, lz_i: i32| -> bool {
+                        let gx_i = lx_i - origin[0];
+                        let gz_i = lz_i - origin[2];
+                        if gx_i < 0 || gz_i < 0 || gx_i >= sx as i32 || gz_i >= sz as i32 {
+                            return false;
+                        }
+                        let end_gy = (ly_i - origin[1]).clamp(0, sy as i32) as u32;
+                        (0..end_gy).any(|yy| is_barrier(shape.linearize([gx_i as u32, yy, gz_i as u32]) as usize))
+                    };
+                    let mut breach_cells: Vec<[i32; 3]> = breach_map
+                        .into_values()
+                        .filter(|&[bx, by, bz]| {
+                            !has_floor(bx, by, bz)
+                                || [[1, 0], [-1, 0], [0, 1], [0, -1]].iter().any(|&[dx, dz]| {
+                                    let nx = bx + dx - origin[0];
+                                    let ny = by - origin[1];
+                                    let nz = bz + dz - origin[2];
+                                    if nx < 0 || ny < 0 || nz < 0 || nx >= sx as i32 || ny >= sy as i32 || nz >= sz as i32 {
+                                        return true;
+                                    }
+                                    let nidx = shape.linearize([nx as u32, ny as u32, nz as u32]) as usize;
+                                    !is_barrier(nidx) && is_exterior[nidx] && !has_floor(bx + dx, by, bz + dz)
+                                })
+                        })
+                        .collect();
+                    breach_cells.sort_unstable();
                     // A sealed cabin/diving bell whose only exterior openings lie at or below its
                     // lowest interior level (e.g. a floor moon-pool breach with roof & trapdoor closed)
                     // traps its air bubble while upright and only vents on capsize.
@@ -271,17 +375,142 @@ impl HullGrid {
                         has_bottom_opening = true;
                         breach_cells.clear();
                     }
+                    let capacity = cells.len() as f32;
+                    let centroid_local = if capacity > 0.0 {
+                        sum_pos / capacity
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let span_x = (max_x - min_x + 1).max(1) as f32;
+                    let span_z = (max_z - min_z + 1).max(1) as f32;
 
                     compartments.push(Compartment {
                         cells,
                         breach_cells,
+                        min_x,
+                        max_x,
                         min_y,
                         max_y,
+                        min_z,
+                        max_z,
+                        centroid_local,
+                        capacity,
+                        span_x,
+                        span_z,
                         has_bottom_opening,
                     });
                 }
             }
         }
+
+        // Deterministic compartment ordering by (min_y, min_x, min_z)
+        compartments.sort_by_key(|c| (c.min_y, c.min_x, c.min_z));
+
+        // Build cell -> compartment index map for portal discovery
+        let mut cell_to_comp: HashMap<[i32; 3], usize> = HashMap::new();
+        for (ci, comp) in compartments.iter().enumerate() {
+            for &c in &comp.cells {
+                cell_to_comp.insert(c, ci);
+            }
+        }
+
+        // Discover doorway/trapdoor portals connecting compartments (or compartment <-> exterior)
+        // along cardinal axes, merging vertically stacked door halves into one opening.
+        let mut portal_groups: HashMap<(usize, usize, i32, i32, [i32; 3]), (i32, i32, bool)> =
+            HashMap::new();
+        for gx in 1..(sx - 1) {
+            for gy in 1..(sy - 1) {
+                for gz in 1..(sz - 1) {
+                    let pidx = shape.linearize([gx, gy, gz]) as usize;
+                    if !is_portal[pidx] {
+                        continue;
+                    }
+                    let lx = origin[0] + gx as i32;
+                    let ly = origin[1] + gy as i32;
+                    let lz = origin[2] + gz as i32;
+                    let open = portal_open[pidx];
+                    // Check the 3 axis pairs: X, Y (trapdoors), Z
+                    for axis in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+                        let a_pos = [lx - axis[0], ly - axis[1], lz - axis[2]];
+                        let b_pos = [lx + axis[0], ly + axis[1], lz + axis[2]];
+                        let a_gx = (a_pos[0] - origin[0]) as u32;
+                        let a_gy = (a_pos[1] - origin[1]) as u32;
+                        let a_gz = (a_pos[2] - origin[2]) as u32;
+                        let b_gx = (b_pos[0] - origin[0]) as u32;
+                        let b_gy = (b_pos[1] - origin[1]) as u32;
+                        let b_gz = (b_pos[2] - origin[2]) as u32;
+                        let a_idx = shape.linearize([a_gx, a_gy, a_gz]) as usize;
+                        let b_idx = shape.linearize([b_gx, b_gy, b_gz]) as usize;
+                        let side_a = cell_to_comp.get(&a_pos).copied().or_else(|| {
+                            if is_exterior[a_idx] {
+                                Some(usize::MAX)
+                            } else {
+                                None
+                            }
+                        });
+                        let side_b = cell_to_comp.get(&b_pos).copied().or_else(|| {
+                            if is_exterior[b_idx] {
+                                Some(usize::MAX)
+                            } else {
+                                None
+                            }
+                        });
+                        if let (Some(ca), Some(cb)) = (side_a, side_b) {
+                            if ca == cb || (ca == usize::MAX && cb == usize::MAX) {
+                                continue;
+                            }
+                            let (c0, c1, norm) = if ca < cb {
+                                (ca, cb, axis)
+                            } else {
+                                (cb, ca, [-axis[0], -axis[1], -axis[2]])
+                            };
+                            let key = if axis[1] != 0 {
+                                // Trapdoor: keep distinct per Y level
+                                (c0, c1, lx, lz, [norm[0], ly, norm[2]])
+                            } else {
+                                // Horizontal doorway: merge stacked door blocks sharing (x, z, normal)
+                                (c0, c1, lx, lz, norm)
+                            };
+                            let entry = portal_groups.entry(key).or_insert((ly, ly, open));
+                            entry.0 = entry.0.min(ly);
+                            entry.1 = entry.1.max(ly);
+                            entry.2 = entry.2 || open;
+                        }
+                    }
+                }
+            }
+        }
+        let mut portals: Vec<Portal> = portal_groups
+            .into_iter()
+            .map(|((ca, cb, lx, lz, nkey), (y_min, y_max, is_open))| {
+                let is_trapdoor = nkey[0] == 0 && nkey[2] == 0;
+                let (normal, sill_y, top_y, local_y) = if is_trapdoor {
+                    let y = nkey[1];
+                    (Vec3::Y, y as f32 - 0.5, y as f32 + 0.5, y as f32)
+                } else {
+                    (
+                        Vec3::new(nkey[0] as f32, nkey[1] as f32, nkey[2] as f32),
+                        y_min as f32 - 0.5,
+                        y_max as f32 + 0.5,
+                        (y_min + y_max) as f32 * 0.5,
+                    )
+                };
+                Portal {
+                    comp_a: ca,
+                    comp_b: cb,
+                    local_pos: Vec3::new(lx as f32, local_y, lz as f32),
+                    normal,
+                    sill_y,
+                    top_y,
+                    width: 1.0,
+                    is_open,
+                }
+            })
+            .collect();
+        portals.sort_by(|a, b| {
+            (a.comp_a, a.comp_b, a.local_pos.y.to_bits(), a.local_pos.x.to_bits(), a.local_pos.z.to_bits())
+                .cmp(&(b.comp_a, b.comp_b, b.local_pos.y.to_bits(), b.local_pos.x.to_bits(), b.local_pos.z.to_bits()))
+        });
 
         let bbox_x = (max_bounds[0] - min_bounds[0] + 1).max(1) as f32;
         let bbox_z = (max_bounds[2] - min_bounds[2] + 1).max(1) as f32;
@@ -367,8 +596,10 @@ impl HullGrid {
             origin,
             shape,
             is_solid,
+            is_portal,
             is_exterior,
             compartments,
+            portals,
             face_bluntness: vec![[1.0; 6]; len],
             lateral_track_x,
             lateral_track_z,
@@ -496,4 +727,140 @@ impl HullGrid {
     pub fn is_solid_exposed_to_exterior(&self, local_x: i32, local_y: i32, local_z: i32) -> bool {
         self.exposed_exterior_faces_mask(local_x, local_y, local_z) != 0
     }
+}
+
+/// Conservatively remaps per-compartment `(flood_vol, ballast_vol, slosh)` across a hull topology rebuild.
+/// Each old cell contributes an equal fractional share of its old compartment's volume:
+/// - Surviving cell in `C_j`: adds share to `C_j`.
+/// - Displaced (now-solid) cell: routes share to nearest new compartment deterministically, else exterior.
+/// - Cell now exterior: recorded in `RemapReport.lost_to_exterior_*`.
+/// - Overflow beyond `C_j.capacity`: routed deterministically to connected compartments via portals with headroom,
+///   else recorded in `RemapReport.overflow_to_exterior_*`.
+pub fn rebuild_remap_volumes(
+    old_hull: &HullGrid,
+    old_states: &[crate::fluid::CompartmentState],
+    new_hull: &HullGrid,
+) -> (Vec<crate::fluid::CompartmentState>, RemapReport) {
+    let mut out = vec![crate::fluid::CompartmentState::default(); new_hull.compartments.len()];
+    let mut report = RemapReport::default();
+    if new_hull.compartments.is_empty() {
+        for (oi, oc) in old_hull.compartments.iter().enumerate() {
+            if let Some(st) = old_states.get(oi) {
+                report.lost_to_exterior_flood += st.flood_vol.max(0.0);
+                report.lost_to_exterior_ballast += st.ballast_vol.max(0.0);
+                let _ = oc;
+            }
+        }
+        return (out, report);
+    }
+
+    let mut new_cell_map: HashMap<[i32; 3], usize> = HashMap::new();
+    for (ni, nc) in new_hull.compartments.iter().enumerate() {
+        for &c in &nc.cells {
+            new_cell_map.insert(c, ni);
+        }
+    }
+
+    let mut weight_sum = vec![0.0f32; new_hull.compartments.len()];
+
+    for (oi, oc) in old_hull.compartments.iter().enumerate() {
+        let Some(st) = old_states.get(oi) else {
+            continue;
+        };
+        let f_tot = st.flood_vol.max(0.0);
+        let b_tot = st.ballast_vol.max(0.0);
+        if oc.capacity <= 0.0 || (f_tot <= 1e-6 && b_tot <= 1e-6) {
+            continue;
+        }
+        let inv_cap = 1.0 / oc.capacity;
+        let f_share = f_tot * inv_cap;
+        let b_share = b_tot * inv_cap;
+        for &cell in &oc.cells {
+            if let Some(&ni) = new_cell_map.get(&cell) {
+                out[ni].flood_vol += f_share;
+                out[ni].ballast_vol += b_share;
+                out[ni].slosh_tilt += st.slosh_tilt * f_share;
+                out[ni].slosh_vel += st.slosh_vel * f_share;
+                weight_sum[ni] += f_share;
+            } else if new_hull.is_cell_solid(cell[0], cell[1], cell[2]) {
+                // Displaced by a newly placed block: find nearest new compartment deterministically.
+                let cv = Vec3::new(cell[0] as f32, cell[1] as f32, cell[2] as f32);
+                let mut best: Option<(f32, usize)> = None;
+                for (ni, nc) in new_hull.compartments.iter().enumerate() {
+                    let d2 = (nc.centroid_local - cv).length_squared();
+                    let cand = (d2, ni);
+                    if best.map_or(true, |(bd2, bni)| {
+                        cand.0 < bd2 - 1e-6 || ((cand.0 - bd2).abs() <= 1e-6 && cand.1 < bni)
+                    }) {
+                        best = Some(cand);
+                    }
+                }
+                if let Some((_, ni)) = best {
+                    out[ni].flood_vol += f_share;
+                    out[ni].ballast_vol += b_share;
+                } else {
+                    report.lost_to_exterior_flood += f_share;
+                    report.lost_to_exterior_ballast += b_share;
+                }
+            } else {
+                report.lost_to_exterior_flood += f_share;
+                report.lost_to_exterior_ballast += b_share;
+            }
+        }
+    }
+
+    for (ni, st) in out.iter_mut().enumerate() {
+        let w = weight_sum[ni];
+        if w > 1e-6 {
+            st.slosh_tilt /= w;
+            st.slosh_vel /= w;
+        } else {
+            st.slosh_tilt = Vec2::ZERO;
+            st.slosh_vel = Vec2::ZERO;
+        }
+    }
+
+    // Deterministic overflow pass across portals when V_j > C_j.capacity
+    for ni in 0..new_hull.compartments.len() {
+        let cap = new_hull.compartments[ni].capacity;
+        let total = out[ni].flood_vol + out[ni].ballast_vol;
+        if total <= cap {
+            continue;
+        }
+        let mut excess_f = (total - cap).min(out[ni].flood_vol);
+        let mut excess_b = (total - cap - excess_f).max(0.0).min(out[ni].ballast_vol);
+        out[ni].flood_vol -= excess_f;
+        out[ni].ballast_vol -= excess_b;
+        for p in &new_hull.portals {
+            if excess_f <= 1e-6 && excess_b <= 1e-6 {
+                break;
+            }
+            let nbr = if p.comp_a == ni {
+                p.comp_b
+            } else if p.comp_b == ni {
+                p.comp_a
+            } else {
+                continue;
+            };
+            if nbr == usize::MAX {
+                continue;
+            }
+            let ncap = new_hull.compartments[nbr].capacity;
+            let headroom = (ncap - (out[nbr].flood_vol + out[nbr].ballast_vol)).max(0.0);
+            if headroom <= 1e-6 {
+                continue;
+            }
+            let move_f = excess_f.min(headroom);
+            out[nbr].flood_vol += move_f;
+            excess_f -= move_f;
+            let rem_head = (headroom - move_f).max(0.0);
+            let move_b = excess_b.min(rem_head);
+            out[nbr].ballast_vol += move_b;
+            excess_b -= move_b;
+        }
+        report.overflow_to_exterior_flood += excess_f;
+        report.overflow_to_exterior_ballast += excess_b;
+    }
+
+    (out, report)
 }

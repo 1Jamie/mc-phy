@@ -133,6 +133,28 @@ public final class PhysicsNative {
 	private static MethodHandle simUpdateVoxels;
 	private static MethodHandle simSetBodyState;
 	private static MethodHandle simReadFloodState;
+	private static MethodHandle simReadCompartments;
+	private static MethodHandle simReadPortalSpills;
+
+	public static final StructLayout COMPARTMENT_VISUAL_LAYOUT = MemoryLayout.structLayout(
+		ValueLayout.JAVA_SHORT.withName("min_x"),
+		ValueLayout.JAVA_SHORT.withName("min_y"),
+		ValueLayout.JAVA_SHORT.withName("min_z"),
+		ValueLayout.JAVA_SHORT.withName("max_x"),
+		ValueLayout.JAVA_SHORT.withName("max_y"),
+		ValueLayout.JAVA_SHORT.withName("max_z"),
+		ValueLayout.JAVA_FLOAT.withName("fill_frac"),
+		ValueLayout.JAVA_FLOAT.withName("plane_y_local"),
+		ValueLayout.JAVA_FLOAT.withName("slosh_x"),
+		ValueLayout.JAVA_FLOAT.withName("slosh_z")
+	);
+
+	public static final StructLayout PORTAL_SPILL_LAYOUT = MemoryLayout.structLayout(
+		ValueLayout.JAVA_FLOAT.withName("local_x"),
+		ValueLayout.JAVA_FLOAT.withName("local_y"),
+		ValueLayout.JAVA_FLOAT.withName("local_z"),
+		ValueLayout.JAVA_FLOAT.withName("flow_rate")
+	);
 	private static MethodHandle simBailWater;
 	private static MethodHandle simPourWater;
 	private static MethodHandle simGetWeatherCells;
@@ -458,6 +480,26 @@ public final class PhysicsNative {
 				ValueLayout.ADDRESS,
 				ValueLayout.ADDRESS,
 				ValueLayout.ADDRESS
+			)
+		);
+		simReadCompartments = linker.downcallHandle(
+			lookup.find("sim_read_compartments").orElseThrow(),
+			FunctionDescriptor.of(
+				ValueLayout.JAVA_INT,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_LONG,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT
+			)
+		);
+		simReadPortalSpills = linker.downcallHandle(
+			lookup.find("sim_read_portal_spills").orElseThrow(),
+			FunctionDescriptor.of(
+				ValueLayout.JAVA_INT,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_LONG,
+				ValueLayout.ADDRESS,
+				ValueLayout.JAVA_INT
 			)
 		);
 		simBailWater = linker.downcallHandle(
@@ -1187,6 +1229,22 @@ public final class PhysicsNative {
 	) {
 		try {
 			return (int) simReadFloodState.invokeExact(world, bodyId, outFillFraction, outWaterWorldY, outIsWreck);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static int simReadCompartments(MemorySegment world, long bodyId, MemorySegment outPtr, int maxCount) {
+		try {
+			return (int) simReadCompartments.invokeExact(world, bodyId, outPtr, maxCount);
+		} catch (Throwable t) {
+			throw new RuntimeException(t);
+		}
+	}
+
+	public static int simReadPortalSpills(MemorySegment world, long bodyId, MemorySegment outPtr, int maxCount) {
+		try {
+			return (int) simReadPortalSpills.invokeExact(world, bodyId, outPtr, maxCount);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}

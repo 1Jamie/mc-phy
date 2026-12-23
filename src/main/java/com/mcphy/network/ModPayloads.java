@@ -20,6 +20,17 @@ public final class ModPayloads {
 	public record VoxelEntry(short lx, short ly, short lz, int blockStateId, int flags) {
 	}
 
+	public record CompartmentVisual(
+		short minX, short minY, short minZ,
+		short maxX, short maxY, short maxZ,
+		float fillFrac, float planeYLocal,
+		float sloshX, float sloshZ
+	) {
+	}
+
+	public record PortalSpill(float localX, float localY, float localZ, float flowRate) {
+	}
+
 	public record VesselSyncPayload(
 		int entityId,
 		long bodyId,
@@ -34,7 +45,9 @@ public final class ModPayloads {
 		float interiorWaterY,
 		float seaLevel,
 		boolean isWreck,
-		List<VoxelEntry> voxels
+		List<VoxelEntry> voxels,
+		List<CompartmentVisual> compartments,
+		List<PortalSpill> portalSpills
 	) implements CustomPacketPayload {
 		public static final Type<VesselSyncPayload> TYPE = new Type<>(McPhyMod.id("vessel_sync"));
 
@@ -79,6 +92,26 @@ public final class ModPayloads {
 				buf.writeShort(v.lz);
 				buf.writeVarInt(v.blockStateId);
 				buf.writeVarInt(v.flags);
+			}
+			buf.writeVarInt(p.compartments.size());
+			for (CompartmentVisual cv : p.compartments) {
+				buf.writeShort(cv.minX);
+				buf.writeShort(cv.minY);
+				buf.writeShort(cv.minZ);
+				buf.writeShort(cv.maxX);
+				buf.writeShort(cv.maxY);
+				buf.writeShort(cv.maxZ);
+				buf.writeFloat(cv.fillFrac);
+				buf.writeFloat(cv.planeYLocal);
+				buf.writeFloat(cv.sloshX);
+				buf.writeFloat(cv.sloshZ);
+			}
+			buf.writeVarInt(p.portalSpills.size());
+			for (PortalSpill ps : p.portalSpills) {
+				buf.writeFloat(ps.localX);
+				buf.writeFloat(ps.localY);
+				buf.writeFloat(ps.localZ);
+				buf.writeFloat(ps.flowRate);
 			}
 		}
 
@@ -125,13 +158,31 @@ public final class ModPayloads {
 					buf.readVarInt()
 				));
 			}
+			int compCount = buf.readVarInt();
+			List<CompartmentVisual> compartments = compCount > 0 ? new ArrayList<>(compCount) : List.of();
+			for (int i = 0; i < compCount; i++) {
+				compartments.add(new CompartmentVisual(
+					buf.readShort(), buf.readShort(), buf.readShort(),
+					buf.readShort(), buf.readShort(), buf.readShort(),
+					buf.readFloat(), buf.readFloat(),
+					buf.readFloat(), buf.readFloat()
+				));
+			}
+			int spillCount = buf.readVarInt();
+			List<PortalSpill> portalSpills = spillCount > 0 ? new ArrayList<>(spillCount) : List.of();
+			for (int i = 0; i < spillCount; i++) {
+				portalSpills.add(new PortalSpill(
+					buf.readFloat(), buf.readFloat(), buf.readFloat(), buf.readFloat()
+				));
+			}
 			return new VesselSyncPayload(
 				entityId, bodyId,
 				x, y, z, qx, qy, qz, qw,
 				vx, vy, vz, wx, wy, wz,
 				comX, comY, comZ,
 				hfOriginX, hfOriginZ, hfSizeX, hfSizeZ,
-				hf, floodFraction, interiorWaterY, seaLevel, isWreck, voxels
+				hf, floodFraction, interiorWaterY, seaLevel, isWreck, voxels,
+				compartments, portalSpills
 			);
 		}
 

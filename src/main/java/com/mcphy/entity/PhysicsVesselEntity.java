@@ -131,6 +131,69 @@ public class PhysicsVesselEntity extends Entity {
 	private float floodFraction;
 	private float interiorWaterY = 53.0f;
 	private float seaLevel = 62.8889f;
+	private List<ModPayloads.CompartmentVisual> compartmentVisuals = List.of();
+	private List<ModPayloads.CompartmentVisual> prevCompartmentVisuals = List.of();
+	private final List<ModPayloads.CompartmentVisual> interpCompartmentVisuals = new ArrayList<>();
+	private long lastFloodSyncNanos = 0L;
+	private List<ModPayloads.PortalSpill> portalSpills = List.of();
+
+	public void setFloodVisuals(List<ModPayloads.CompartmentVisual> compartments, List<ModPayloads.PortalSpill> spills) {
+		this.prevCompartmentVisuals = this.compartmentVisuals;
+		this.compartmentVisuals = compartments != null ? compartments : List.of();
+		this.lastFloodSyncNanos = System.nanoTime();
+		this.portalSpills = spills != null ? spills : List.of();
+	}
+
+	public List<ModPayloads.CompartmentVisual> getCompartmentVisuals() {
+		return compartmentVisuals;
+	}
+
+	public List<ModPayloads.CompartmentVisual> getInterpolatedCompartmentVisuals() {
+		List<ModPayloads.CompartmentVisual> cur = this.compartmentVisuals;
+		if (cur.isEmpty()) {
+			return List.of();
+		}
+		List<ModPayloads.CompartmentVisual> prev = this.prevCompartmentVisuals;
+		if (prev.isEmpty()) {
+			return cur;
+		}
+		float alpha = (System.nanoTime() - this.lastFloodSyncNanos) / 50_000_000.0f;
+		if (alpha >= 1.0f) {
+			return cur;
+		}
+		if (alpha < 0.0f) {
+			alpha = 0.0f;
+		}
+		interpCompartmentVisuals.clear();
+		for (int i = 0; i < cur.size(); i++) {
+			ModPayloads.CompartmentVisual c = cur.get(i);
+			ModPayloads.CompartmentVisual p = null;
+			for (int j = 0; j < prev.size(); j++) {
+				ModPayloads.CompartmentVisual cand = prev.get(j);
+				if (cand.minX() == c.minX() && cand.minY() == c.minY() && cand.minZ() == c.minZ()
+					&& cand.maxX() == c.maxX() && cand.maxY() == c.maxY() && cand.maxZ() == c.maxZ()) {
+					p = cand;
+					break;
+				}
+			}
+			if (p == null) {
+				interpCompartmentVisuals.add(c);
+			} else {
+				interpCompartmentVisuals.add(new ModPayloads.CompartmentVisual(
+					c.minX(), c.minY(), c.minZ(), c.maxX(), c.maxY(), c.maxZ(),
+					p.fillFrac() + (c.fillFrac() - p.fillFrac()) * alpha,
+					p.planeYLocal() + (c.planeYLocal() - p.planeYLocal()) * alpha,
+					p.sloshX() + (c.sloshX() - p.sloshX()) * alpha,
+					p.sloshZ() + (c.sloshZ() - p.sloshZ()) * alpha
+				));
+			}
+		}
+		return interpCompartmentVisuals;
+	}
+
+	public List<ModPayloads.PortalSpill> getPortalSpills() {
+		return portalSpills;
+	}
 	private boolean isWreck;
 	private long clientSplashUntilNanos = 0L;
 	private boolean dirtyPalette = true;
@@ -383,6 +446,10 @@ public class PhysicsVesselEntity extends Entity {
 		this.interiorWaterY = payload.interiorWaterY();
 		this.seaLevel = payload.seaLevel();
 		this.isWreck = payload.isWreck();
+		this.prevCompartmentVisuals = this.compartmentVisuals;
+		this.compartmentVisuals = payload.compartments();
+		this.lastFloodSyncNanos = System.nanoTime();
+		this.portalSpills = payload.portalSpills();
 		if (!payload.voxels().isEmpty()) {
 			this.voxels.clear();
 		this.cachedMapFootprint = null;
@@ -467,7 +534,9 @@ public class PhysicsVesselEntity extends Entity {
 			interiorWaterY,
 			seaLevel,
 			isWreck,
-			includePalette ? voxels : List.of()
+			includePalette ? voxels : List.of(),
+			compartmentVisuals,
+			portalSpills
 		);
 	}
 
@@ -1375,6 +1444,7 @@ public class PhysicsVesselEntity extends Entity {
 		} else if (bs.getBlock() instanceof TrapDoorBlock) {
 			boolean nextOpen = !bs.getValue(TrapDoorBlock.OPEN);
 			bs = bs.setValue(TrapDoorBlock.OPEN, nextOpen);
+			flags |= PhysicsHelmBlock.FLAG_PORTAL;
 			if (nextOpen) {
 				flags &= ~PhysicsHelmBlock.FLAG_SOLID;
 			} else {
@@ -1389,6 +1459,7 @@ public class PhysicsVesselEntity extends Entity {
 		} else if (bs.getBlock() instanceof net.minecraft.world.level.block.DoorBlock) {
 			boolean nextOpen = !bs.getValue(net.minecraft.world.level.block.DoorBlock.OPEN);
 			bs = bs.setValue(net.minecraft.world.level.block.DoorBlock.OPEN, nextOpen);
+			flags |= PhysicsHelmBlock.FLAG_PORTAL;
 			if (nextOpen) {
 				flags &= ~PhysicsHelmBlock.FLAG_SOLID;
 			} else {
@@ -1401,7 +1472,7 @@ public class PhysicsVesselEntity extends Entity {
 				BlockState otherBs = Block.stateById(other.blockStateId());
 				if (otherBs.getBlock() instanceof net.minecraft.world.level.block.DoorBlock) {
 					otherBs = otherBs.setValue(net.minecraft.world.level.block.DoorBlock.OPEN, nextOpen);
-					int otherFlags = nextOpen ? (other.flags() & ~PhysicsHelmBlock.FLAG_SOLID) : (other.flags() | PhysicsHelmBlock.FLAG_SOLID);
+					int otherFlags = (nextOpen ? (other.flags() & ~PhysicsHelmBlock.FLAG_SOLID) : (other.flags() | PhysicsHelmBlock.FLAG_SOLID)) | PhysicsHelmBlock.FLAG_PORTAL;
 					voxels.set(otherIdx, new ModPayloads.VoxelEntry(other.lx(), other.ly(), other.lz(), Block.getId(otherBs), otherFlags));
 				}
 			}
